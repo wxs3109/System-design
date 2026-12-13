@@ -1,0 +1,310 @@
+# Notification System: the main line of progressive design
+
+This article is the only knowledge thread of the case. Each step answers:
+
+> Pressure or failure → Why the current solution fails → Minimum new mechanism → Guarantee obtained → Cost and boundary
+
+Assumptions come from the [README](README.md#3-non-functional-assumptions): 10 billion delivery tasks per day, 500,000/s peak, three priority classes, `critical` P99 hand-off within 10 s, preference changes effective within 60 s.
+
+## 1. Requirements and the external contract
+
+Clarify first, in this order, because each answer changes the architecture:
+
+1. **Who calls?** Internal services, not end users. So authentication is service identity plus tenant, and the API can be asynchronous.
+2. **What does success mean?** The provider (email relay, SMS aggregator, APNs/FCM) is the last hop we control. We cannot promise the phone displayed it.
+3. **Which traffic is urgent?** Security codes and fraud alerts expire in minutes; marketing does not. This creates priority classes.
+4. **Who owns consent?** The user. Consent can change between request and send.
+
+The contract:
+
+```text
+POST /v1/notifications
+  { tenant, category, priority, template_id, variables,
+    audience: {user_ids[] | segment_id}, channels[], send_at?, expires_at?,
+    idempotency_key }
+→ 202 { request_id }            durably accepted, not yet sent
+→ 202 { request_id }            same idempotency_key and same body: returns the original request_id (a replay, not an error)
+→ 409                          same idempotency_key with a different body
+→ 400 / 403 / 429               invalid, not authorized, tenant quota exceeded
+
+DELETE /v1/notifications/{request_id}   cancel unsent tasks (best effort)
+GET    /v1/notifications/{request_id}   aggregate status
+GET    /v1/notifications/{request_id}/users/{user_id}  per-channel status
+```
+
+What each status proves:
+
+| Status | Proves | Does not prove |
+|---|---|---|
+| `202 Accepted` | Request is durable and will be processed | Anything was sent |
+| `SENT` | A provider accepted the hand-off and returned a message ID | The user received it |
+| `DELIVERED` | Receipt said delivered (email accepted by recipient MX, SMS carrier delivery receipt, push: only if the app reports a client-side receipt — APNs/FCM acceptance alone is `SENT`) | The user read it |
+| `SUPPRESSED` | Preference, opt-out or frequency cap blocked it | An error happened |
+| `EXPIRED` | `expires_at` passed before a successful hand-off | Provider was down (could be backlog) |
+| `DEAD` | Retries exhausted; moved to DLQ | Permanent invalidity (could be outage) |
+
+Note that push "delivered" semantics are weak: APNs and FCM accepting a message does not mean the device was online, so without an app-side receipt push tasks stay `SENT`. Interviewers like candidates who say this explicitly.
+
+## 2. Back-of-the-envelope estimates that change decisions
+
+| Quantity | Estimate | Decision it drives |
+|---|---|---|
+| Delivery tasks | 10 B/day ≈ 115 k/s average, 500 k/s peak | Must be horizontally partitioned queues; one database queue table cannot absorb 500 k writes/s plus state updates |
+| API requests | Most tasks come from fan-out: assume 5 k requests/s carrying user lists or segments | The accept path is small; the fan-out path is the heavy one |
+| Task record | ~300 B status row (IDs, channel, status, timestamps, provider message ID) | 10 B × 300 B ≈ 3 TB/day; 30 days ≈ 90 TB of status → wide-column / sharded store with TTL, not one relational table |
+| Status writes | 2–3 writes per task (queued, sent, receipt) → 1–1.5 M writes/s peak | Status writes must be batched and partitioned by task ID; status is off the critical path |
+| SMS | 2% × 10 B = 200 M/day; at ~$0.005–$0.05 each, cost is $1–10 M/day | Cost, not compute, bounds SMS; dedup and frequency caps are money |
+| Provider limits | Each provider account typically allows thousands to tens of thousands of requests/s per channel | Provider throughput, not our workers, is the bottleneck; we need a per-provider token bucket and multiple providers/accounts |
+| `critical` share | Say 1% of tasks, ~5 k/s at peak | Small enough to reserve dedicated capacity cheaply |
+| Dispatcher worker | A provider HTTP call takes 50–300 ms; with async I/O one worker handles ~1–2 k in-flight calls | 500 k/s × 0.2 s ≈ 100 k in flight → on the order of 100 dispatcher processes; compute is cheap |
+
+The conclusion is: **the system is bounded by external providers and by state writes, not CPU**. That pushes the design towards queues that absorb bursts, isolation so that bursts do not starve urgent traffic, and a status store designed for high write volume.
+
+## 3. Minimal design: synchronous send inside the caller
+
+```mermaid
+sequenceDiagram
+    participant Order as Order service
+    participant NS as Notification library
+    participant P as Email provider
+    Order->>NS: send(user, template)
+    NS->>P: HTTP send
+    P-->>NS: 200 message_id
+    NS-->>Order: ok
+```
+
+It works for one service and one channel. It breaks under three pressures:
+
+- **Coupling of latency and availability.** A provider at P99 3 s or down makes checkout slow or failing. The business event (order paid) should not depend on an email relay.
+- **No retry owner.** If the caller crashes after the provider accepted but before recording it, nobody knows whether to resend.
+- **Every team reimplements** templates, preferences, provider credentials and opt-out handling; consent compliance becomes inconsistent.
+
+## 4. Pressure: decouple accept from delivery
+
+### Mechanism
+
+A shared Notification API validates, stores the request durably and returns `202`. Delivery happens asynchronously from a durable queue.
+
+```mermaid
+flowchart LR
+    Caller --> API[Notification API]
+    API -->|1 insert request| DB[(Request store)]
+    API -->|2 enqueue| Q[(Durable queue)]
+    API -->|3 202| Caller
+    Q --> W[Workers]
+    W --> Prov[Providers]
+```
+
+### Failure window: the dual write
+
+Inserting into the request store and enqueueing are two systems. If the API inserts and crashes before enqueueing, the request is durable but never processed; if it enqueues first and the insert fails, a worker processes a request nobody can query.
+
+Options:
+
+- **Outbox:** write the request and an outbox row in the same database transaction; a relay publishes outbox rows to the queue. See [reliable event publishing](../../../05-general-design-patterns/03-reliable-event-publishing-path/README.md).
+- **Queue as the record:** make the durable log (for example Kafka with replication factor 3 and `acks=all`) the source of truth for acceptance; the request store becomes a derived view written by a consumer. This removes the dual write but makes "query by request ID immediately after 202" eventually consistent.
+
+This case chooses the outbox for single requests (callers often check status immediately) and accepts that the relay adds tens of milliseconds. The guarantee: `202` implies durable, and every durable request is eventually enqueued.
+
+**Callers must also use an outbox.** If the order service publishes "send receipt" after committing the order, it has the same dual-write problem one level up. The notification system can only promise durability after its own `202`.
+
+### Cost and boundary
+
+Callers lose synchronous "sent" knowledge; they must accept `202` semantics and query status or subscribe to status events. The system now owns retries, which forces the next step.
+
+## 5. Pressure: duplicates
+
+Duplicates arrive from three places:
+
+1. **Caller retries:** the caller timed out waiting for `202` and resends.
+2. **Queue redelivery:** a worker crashed after the provider call but before acknowledging the message; at-least-once queues redeliver.
+3. **Provider ambiguity:** the provider call timed out; the provider may or may not have sent it.
+
+### Mechanism
+
+- **Request-level idempotency key.** `(tenant, idempotency_key)` has a unique constraint in the request store with a retention window (for example 24 h). A repeat returns the original `request_id`. If the body differs, return `409` with a mismatch error; never silently accept a different payload under the same key.
+- **Deterministic task ID.** `task_id = hash(request_id, user_id, channel)`. Fan-out may be re-run after a crash; it produces the same task IDs.
+- **Task state check before send.** The dispatcher performs a conditional transition `QUEUED → SENDING` (compare-and-set on the status row with a lease expiry). Only the lease holder calls the provider; a `SENT` task is skipped.
+- **Provider-side idempotency where it exists.** Some providers accept a client reference or idempotency header; pass `task_id`. Where they do not, the window between "provider accepted" and "we recorded `SENT`" can still produce a duplicate.
+
+### Invariant and honest boundary
+
+Within the dedup window, at most one recorded successful hand-off per task. We **cannot** promise zero duplicates at the user's device: a provider timeout followed by a retry may send twice. The design picks the side per category: for OTP codes, a duplicate is harmless and a miss is harmful, so retry; for a "you were charged" SMS, prefer one retry at most and rely on the receipt to reconcile. Details in [Delivery state machine and deduplication](optional/optional-delivery-state-machine-and-deduplication.md).
+
+Also deduplicate **semantically** at the user level: a frequency cap such as "at most 1 marketing push per user per 4 hours" is a separate per-user counter, not an idempotency key. See [message idempotency and deduplication](../../../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md).
+
+## 6. Pressure: a campaign delays security codes
+
+### What fails
+
+Marketing submits a 20-million-user campaign at 09:00. With one FIFO queue, a 2FA code submitted at 09:01 waits behind 20 million tasks. At 500 k/s that is 40 s in the best case; with SMS provider limits of a few thousand per second it is hours. The `critical` 10 s target is broken by a perfectly healthy system.
+
+### Mechanism: priority bulkheads
+
+Separate everything that can be exhausted, per priority class:
+
+```mermaid
+flowchart LR
+    Fan[Fan-out] --> QC[(critical queues)]
+    Fan --> QT[(transactional queues)]
+    Fan --> QB[(bulk queues)]
+    QC --> DC[critical dispatchers]
+    QT --> DT[transactional dispatchers]
+    QB --> DB[bulk dispatchers]
+    DC --> RL[Provider token buckets with reserved share]
+    DT --> RL
+    DB --> RL
+```
+
+- **Separate queues** (topics or partitions) per channel × priority, so backlog in one never blocks the head of another.
+- **Separate worker pools** so `bulk` cannot occupy all dispatcher concurrency.
+- **Reserved provider capacity.** The provider limit is shared, so split the token bucket: for example, `critical` may use up to 100% but has a guaranteed 20%; `bulk` may only use what is left after reservations. Rejecting `bulk` locally is better than letting the provider return 429 for everyone. See [Rate Limiter](../04-rate-limiter/README.md).
+- **Optionally separate provider accounts** (a dedicated SMS sender ID or account for OTP) so that the provider itself does not throttle urgent traffic because of our campaign.
+
+Strict priority scheduling across one shared queue is an alternative, but it starves `bulk` under sustained `critical` load and still shares partitions and consumer offsets. Physical separation is simpler to reason about.
+
+### Guarantee and cost
+
+`critical` latency depends only on `critical` load and provider health. Cost: more queues and pools to operate, and reserved capacity sits idle on quiet days. Tenant isolation within `bulk` (one tenant's campaign should not starve another's) uses per-tenant quotas at accept time and weighted fair dequeueing; that is enough here.
+
+## 7. Pressure: large-audience fan-out
+
+### What fails
+
+A request with `segment_id` of 20 M users cannot be expanded inside the API call (minutes of work) or by one worker (one crash restarts everything, and memory holds 20 M IDs).
+
+### Mechanism: staged fan-out
+
+1. The API stores the request with `segment_id` and returns `202`.
+2. A **planner** reads segment metadata and splits it into chunks, for example 10,000 users each → 2,000 chunk jobs, each `(request_id, segment_id, chunk_no)`.
+3. **Fan-out workers** process chunks: read user IDs, batch-load preferences and contacts, compute deterministic task IDs, write tasks to channel × priority queues, mark the chunk done.
+4. A chunk re-run after a crash regenerates the same task IDs; the dispatcher's state check removes duplicates.
+
+At 500 k tasks/s peak and 10 k users per chunk, about 50 chunks/s complete; preference lookups must be batched (multi-get of 10 k keys) from a cache, not 10 k individual database reads.
+
+Also **pace bulk fan-out deliberately**. A campaign should be released at a rate the providers and the downstream (app servers hit by users opening the push) can absorb. "Send 20 M pushes in 40 s" can create a self-inflicted traffic spike on the product's own backend. Pacing is a tenant-configurable rate on the planner.
+
+See [fan-out and aggregation](../../../05-general-design-patterns/05-fan-out-and-aggregation/README.md) and [long-running task submission](../../../05-general-design-patterns/04-long-running-task-submission-and-execution/README.md).
+
+## 8. Pressure: preferences change after accept
+
+### What fails
+
+The user opts out of marketing at 09:05; the campaign's chunk for that user is processed at 09:30. If preferences were checked only at fan-out time (09:00), the user is messaged after opting out, which is a compliance problem (for example unsubscribe laws for email and SMS) and a trust problem.
+
+### Mechanism
+
+- Check preferences **at fan-out** to avoid creating useless tasks (cheap filter).
+- Re-check **at dispatch**, immediately before the provider call, against a preference cache with bounded staleness.
+- Preference writes go to the preference store (source of truth) and publish a change event; dispatcher caches are invalidated by the event, with a TTL of 60 s as a backstop. This is how "effective within 60 s" is met. See [cache read path](../../../05-general-design-patterns/01-cache-read-path/README.md).
+- Global suppression lists (hard bounces, carrier STOP replies, invalid device tokens returned by APNs/FCM) are checked at dispatch too; they are fed by the receipt ingester.
+- Quiet hours: a `bulk` task inside the user's quiet window is rescheduled, not dropped; `critical` ignores quiet hours by policy.
+
+Fail-closed or fail-open if the preference cache and store are unavailable? For `bulk`: fail closed (delay; sending marketing without consent is worse than late marketing). For `critical`: send, because security codes are user-initiated and transactional by nature. This is declared per category, not guessed during an incident.
+
+## 9. Pressure: provider throttling and outages
+
+### What fails
+
+The SMS provider returns 429 at 3,000/s or has a regional outage. Naive retries amplify load, workers block on timeouts, queues back up, and `critical` traffic on that channel stops.
+
+### Mechanism
+
+- **Per-provider token bucket** set below the contractual limit; dispatchers acquire tokens before calling.
+- **Timeouts and bounded retries** with exponential backoff and jitter, and only for retryable errors (timeout, 5xx, 429). Permanent errors (invalid number, unregistered device token, hard bounce) go straight to a terminal status and update the suppression list.
+- **Circuit breaker per provider and region.** When error rate passes a threshold, stop calling for a cool-down window and probe with a small share. See [bulkheads and circuit breakers](../../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/02-bulkhead-circuit-breaker-and-graceful-degradation.md).
+- **Failover within a channel** to a second provider (two email relays, two SMS aggregators). Push has no alternative provider for a given platform: iOS devices are reachable only through APNs. The fallback there is a different channel (SMS for a `critical` code), which is a product decision declared per category.
+- **Retries go back to a delay queue**, not a sleeping worker, so a stuck provider does not hold worker capacity.
+- **Expiry and DLQ.** A task past `expires_at` becomes `EXPIRED`; a task past max attempts becomes `DEAD` in the DLQ with the last error, replayable after the incident.
+
+Failover introduces a duplicate window: provider A timed out but may have sent; provider B sends again. For `critical`, accept it. Details in [Provider routing, failover and quotas](optional/optional-provider-routing-failover-and-quotas.md).
+
+### Failure walkthrough: SMS provider A is down for 15 minutes
+
+```mermaid
+sequenceDiagram
+    participant D as SMS dispatcher
+    participant CB as Breaker A
+    participant A as Provider A
+    participant B as Provider B
+    participant DQ as Delay queue
+    D->>A: send (timeout 2 s)
+    A--xD: timeout
+    D->>CB: record failure
+    Note over CB: error rate over threshold, open
+    D->>B: critical tasks fail over
+    D->>DQ: bulk tasks delayed with backoff
+    CB->>A: half-open probe after cool-down
+    A-->>CB: ok, close
+```
+
+User-visible outcome: OTPs arrive within seconds through B (maybe a few duplicates); marketing SMS is late by the outage duration, or expires if its window is short. Recovery: drain delay queue at a controlled rate, replay DLQ after review.
+
+## 10. Delivery receipts and status
+
+Providers report outcomes asynchronously: email bounces and complaints, SMS carrier delivery receipts, APNs/FCM token invalidation responses. A **receipt ingester** exposes webhooks, verifies signatures, maps `provider_message_id` → `task_id` (stored at `SENT`), and updates status.
+
+- Receipts may arrive out of order or before our `SENT` write commits. Status transitions are monotonic by rank (`DELIVERED` and `BOUNCED` beat `SENT`; `SENT` never overwrites `DELIVERED`), so order does not matter.
+- Receipts may never arrive. After a timeout the status stays `SENT`; this is truthful.
+- The status store is partitioned by `task_id` with request-level aggregates maintained as counters; it is a [derived view](../../../03-data-and-storage/05-source-of-truth-and-derived-view/README.md), not on the send path. If the status store is degraded, dispatch continues and status writes buffer in a log.
+
+Status events are also published to a stream so callers (for example an order service that falls back to SMS when email bounces) can react, instead of polling.
+
+## 11. Storage choices
+
+| Data | Access pattern | Choice |
+|---|---|---|
+| Requests and idempotency keys | Point lookup by request ID and `(tenant, key)`; low write rate | Relational or key-value with unique constraint, sharded by tenant |
+| Queues | Append, consume, partitioned, replayable | Durable log (for example Kafka) or managed queue (for example SQS); delay queue for retries |
+| Preferences | Very read-heavy, small, per user | Key-value store with cache, change events |
+| Tasks and status | 1–1.5 M writes/s, point reads, TTL 30 days | Wide-column store (for example Cassandra) keyed by `task_id`, with a secondary table by `request_id` |
+| Templates | Tiny, versioned, read on every task | In-memory snapshot in workers, versioned; a request pins the template version at accept time |
+
+Pinning the template version at accept time avoids a half-campaign rendered with the old template and half with the new one.
+
+## 12. Final architecture and where to stop
+
+```mermaid
+flowchart TB
+    Caller --> API[Notification API: authn, quota, validate, idempotency]
+    API --> RS[(Request store + outbox)]
+    RS --> Relay[Outbox relay]
+    Relay --> IQ[(Intake queue)]
+    Sch[Scheduler for send_at] --> IQ
+    IQ --> Plan[Planner: chunk segments]
+    Plan --> FW[Fan-out workers]
+    FW --> PC[(Preference cache)]
+    FW --> CQ[(Channel x priority queues)]
+    CQ --> Disp[Dispatchers: render, re-check prefs, CAS lease]
+    Disp --> TB[Per-provider token bucket + breaker]
+    TB --> Prov[Providers]
+    Disp --> DQ[(Delay queue)]
+    DQ --> CQ
+    Disp --> DLQ[(DLQ)]
+    Prov -.webhooks.-> RI[Receipt ingester]
+    Disp --> ST[(Status store)]
+    RI --> ST
+    RI --> Sup[(Suppression list)]
+```
+
+Scheduled sends: the scheduler is a time-indexed store scanned per minute bucket; cancel marks the request cancelled and dispatchers check it. See the [Job Scheduler](../06-job-scheduler/README.md) case for the mechanics.
+
+Stop here. The remaining questions (multi-region active-active, rich inbox, campaign tooling, per-user ML send-time optimization) do not change the invariants above; they are in the [Parking Lot](PARKING-LOT.md).
+
+## 13. Trade-off summary
+
+| Decision | Chosen | Rejected | Why |
+|---|---|---|---|
+| Accept semantics | Async `202` after durable write | Synchronous send | Provider latency and outages must not leak into callers |
+| Delivery guarantee | At-least-once + task-level dedup | Exactly-once | External providers make exactly-once impossible; dedup bounds duplicates |
+| Isolation | Physical queues and pools per priority, reserved provider share | One queue with priority field | Backlog and consumer lag cannot block urgent work |
+| Preference check | Fan-out filter + dispatch re-check | Accept-time only | Consent can change during long campaigns |
+| Retry location | Delay queue | In-worker sleep | Stuck providers must not hold worker capacity |
+| Status | Derived, asynchronous, monotonic | Synchronous on send path | Status store outage must not stop delivery |
+
+## 14. Verification signals
+
+- Per class: accept-to-hand-off latency P99, queue age of the oldest message.
+- Per provider: success rate, 429 rate, breaker state, token bucket utilization.
+- Duplicate rate measured as more than one `SENT` per task, and suppression hits after opt-out timestamps (should be near zero after 60 s).
+- Failure drills: kill a dispatcher mid-batch; block a provider; inject a 20 M campaign while measuring OTP latency.

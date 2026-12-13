@@ -17,6 +17,7 @@ This part treats common basic components as complete system design issues. They 
 | 📋 | [Web Crawler](09-web-crawler/) | Discover, schedule and crawl web content | URL Frontier, courtesy strategy, deduplication and incremental crawling | Search, archiving, data platform |
 | 📋 | [Metrics Monitoring](10-metrics-monitoring/) | Collect, query indicators and trigger alarms | Time series storage, High Cardinality, Downsampling (downsampling) and alarm calculation | All production systems |
 | 🚧 | [Message Queue / Event Stream](11-message-queue-event-stream/) | Reliable delivery of tasks, broadcasting events to subscribers, or retaining replayable partition logs | Contract boundaries of Work Queue, Pub/Sub, Partitioned Log; Ack, subscription progress, Ordering, Replay and Backpressure | Asynchronous tasks, notifications, Feeds, payments, searches, flow analysis |
+| ✅ | [Key-Value Store](12-key-value-store/) | Store and fetch opaque values by key with tunable consistency | Consistent Hashing, replication, Quorum, conflict resolution, failure detection, LSM storage | Sessions, carts, profiles, metadata, feature stores |
 
 ✅ full reading path &nbsp;·&nbsp; 🚧 partial content &nbsp;·&nbsp; 📋 skeleton only.
 Markers are derived from the tree by `node .tools/case-status.mjs`; do not edit them by hand.

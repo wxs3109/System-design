@@ -23,6 +23,10 @@ This index is used to review concepts when doing cases. First find the symptoms 
 | I don’t know where to switch after a Region failure | Failover, Fencing, Cell, disaster recovery drills | [Multi-tenant platform evolution](../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/12-evolution-route-and-current-boundary.md) |
 | Duplicate or missing records when turning pages | Stable sorting, Cursor, Snapshot | [News Feed home page reading](../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/04-home-page-reading-and-feeditem.md) |
 | After the Worker lease expires, the old Worker is restored | Lease, fencing token, Attempt | [Operation scheduling domain](../06-case-design/03-platform-system/01-multi-tenant-data-platform/02-business-domain-design/05-operation-and-job-scheduling-domain.md) |
+| Adding one node reshuffles almost all keys | Consistent Hashing, virtual nodes, Rebalancing | [Key-Value Store](../06-case-design/01-common-basic-system/12-key-value-store/README.md) |
+| Two replicas accepted different writes for the same key | Quorum, Vector Clock, Last-Writer-Wins, Read Repair | [Key-Value Store](../06-case-design/01-common-basic-system/12-key-value-store/README.md) |
+| A 2-D "near me" query is slow on two 1-D indexes | Spatial index, Geohash, derived index | [Proximity Service](../06-case-design/02-specific-application-system/16-proximity-service/README.md) |
+| Rank of a user requires counting millions of rows | Sorted Set, derived read model, Hot Key cache | [Leaderboard](../06-case-design/02-specific-application-system/17-leaderboard/README.md) |
 
 ## 2. Back-check by case
 
@@ -92,6 +96,18 @@ Key concepts:
 - Cell, fault domain and cross-region recovery.
 
 Entrance: [Multi-tenant data platform](../06-case-design/03-platform-system/01-multi-tenant-data-platform/README.md).
+
+### Key-Value Store, Proximity Service and Leaderboard
+
+Key concepts:
+
+- Consistent Hashing, virtual nodes and Rebalancing;
+- Replication, Quorum, Sloppy Quorum, conflict resolution and anti-entropy;
+- Spatial cell index as a derived view with versioned updates;
+- In-memory ranking rebuilt from an Idempotent event log;
+- Hot Key reads, read replicas and short-TTL caching.
+
+Entrances: [Key-Value Store](../06-case-design/01-common-basic-system/12-key-value-store/README.md), [Proximity Service](../06-case-design/02-specific-application-system/16-proximity-service/README.md), [Leaderboard](../06-case-design/02-specific-application-system/17-leaderboard/README.md).
 
 ## 3. Review problem
 

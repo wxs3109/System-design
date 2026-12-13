@@ -1,33 +1,153 @@
-# Design ticket booking system
+# Design a Ticket Booking System
 
-## Case portrait
+This case trains how to start from "one database row per seat, update it when someone buys" and let on-sale bursts, contention on the same seats, payment uncertainty, bots and partial failures force the next mechanisms: conditional updates with seat holds and TTL, an idempotent order state machine, a waiting room that admits buyers at the rate the inventory core can serve, reconciliation with the payment provider, and read/write isolation. It does not rebuild any specific ticketing product.
 
-| Dimensions | Focus |
+The default learning path has three documents:
+
+1. This article: case portrait, scope, external semantics, architecture map and completion conditions.
+2. [Progressive Design Mainline](01-ticket-booking-progressive-design-mainline.md): from a seat table to an on-sale-ready booking system.
+3. [Review and Practice](02-ticket-booking-review-and-practice.md): 45-minute walkthrough, follow-ups, mistakes, variations and self-checks.
+
+Waiting-room fairness and the payment state machine are deepened in [`optional/`](optional/); dynamic pricing, resale marketplace and multi-region active-active stay in the [Parking Lot](PARKING-LOT.md).
+
+## 1. Case portrait
+
+| Dimension | Focus |
 |---|---|
-| Primary Archetype | Scarce-resource Transaction |
-| Core Invariants | The same seat cannot be successfully sold twice; the status of Hold, Order, Payment and Ticket must evolve legally |
-| Quality attribute priority | Correctness → Fairness → Peak Availability |
-| Traffic / Data Shape | Extreme bursts at the time of sale, a small number of events form a Hotspot, many reads and concentrated write competition |
-| Failure strategy | Fail-closed when the inventory cannot be confirmed; Hold has a clear TTL; query instead of blindly retrying when the payment status is unknown |
-| Security Boundaries | Bots, Scalpers, Account Takeovers, Payment Data, PII and Fair Queuing |
-| Key Patterns | Waiting Room、Conditional Update、Hold、Idempotency、State Machine、Saga、Reconciliation |
+| Primary archetype | Scarce-resource Transaction (Specific Application System) |
+| Core invariants | The same seat cannot be successfully sold twice; Hold, Order, Payment and Ticket evolve only through legal state transitions |
+| Quality-attribute priority | Correctness → Fairness → Peak availability → Latency |
+| Traffic / data shape | Extreme bursts at on-sale time; a few events form hot spots; reads ≫ writes; writes concentrate on a few thousand seats of one event |
+| Failure strategy | Fail-closed when inventory cannot be confirmed; holds have explicit TTL; unknown payment status goes to Pending and is queried and reconciled, never blindly retried |
+| Security boundaries | Bots, scalpers, account takeover, payment data (tokenized, out of our scope), PII, auditable queue fairness |
+| Key patterns | Waiting Room, Conditional Update, Hold with TTL, Idempotency key, State Machine, Saga, Reconciliation, CQRS-style read model |
 
-## Functional boundaries
-- Search for events, select seats, lock seats, pay, issue tickets and refund.
-- Payment is used as an external system call; this case only designs relevant states, idempotence, callbacks and compensation, and does not repeatedly expand the internal Ledger.
+## 2. Functional scope
 
-## Acceptable NFR (Design Assumptions)
+Core functions:
 
-- The peak reading of the popular launch is 1,000,000 QPS, and the locking attempt is 100,000 QPS; core writing is controlled through the Waiting Room.
-- The same seat cannot be successfully sold twice under any concurrency and retries; Fail-closed when inventory is uncertain.
-- Hold TTL example is 5 minutes and can be reallocated within 30 seconds after expiration; queue order and purchase limit rules are auditable.
-- The search is allowed to be stale at the second level, and the lock result P99 < 1 second; the payment in unknown status enters Pending and is queried/reconciled.
+- Browse and search events; view the seat map with availability.
+- Select seats (reserved seating) or a quantity (general admission), and hold them.
+- Pay through an external payment provider; issue tickets.
+- Cancel and refund according to event policy.
+- Admit buyers through a waiting room for high-demand on-sales, with per-account purchase limits.
 
-## Core topics
-- Seat inventory model, temporary lock and timeout release.
-- Concurrency control, idempotence, overselling prevention and queuing.
-- Order state machine, payment callbacks, compensation and Reconciliation (difference checking and repair).
-- Popular sales, read and write isolation and downgrade.
+Out of scope:
 
-## Interview questions
-- What should I do if the payment is successful but the lock has expired?
+- The payment provider's internal ledger; we design our side of the call, callbacks, idempotency and reconciliation.
+- Dynamic pricing, resale/transfer marketplace, venue management tooling.
+- Ticket scanning at the gate (offline validation of signed tickets is mentioned only as a boundary).
+- Multi-region active-active inventory writes.
+
+## 3. Non-functional assumptions
+
+| Item | Assumption |
+|---|---|
+| Catalog | ~100,000 events on sale at once, venues up to 80,000 seats |
+| Normal load | ~5,000 reads/s, ~200 orders/min |
+| Hot on-sale | 2,000,000 users arrive within minutes for one 50,000-seat stadium show; seat-map and availability reads peak at 1,000,000 QPS; hold attempts would be ~100,000/s without control |
+| Admission | The waiting room admits ~2,000 buyers/minute into seat selection for that event (tunable) |
+| Hold | TTL 5 minutes (example); expired seats return to sale within 30 s |
+| Latency | Hold result P99 < 1 s; search and availability may be stale by a few seconds |
+| Correctness | Zero double sales under any concurrency, retry or failover |
+| Payment | P99 confirmation within 10 s; unknown outcomes resolved by query/reconciliation within minutes |
+| Availability | 99.95% for booking; during the on-sale, the waiting room stays up even if booking is degraded |
+
+## 4. External semantics
+
+```text
+Hold(event, seats[] | qty, idempotency_key)  → HELD(hold_id, expires_at) | UNAVAILABLE(seats) | RETRY_LATER
+CreateOrder(hold_id, idempotency_key)        → order_id (PENDING_PAYMENT)
+Pay(order_id, payment_token, idempotency_key)→ PAID | PAYMENT_PENDING | FAILED
+GetOrder(order_id)                           → state, tickets[] when ISSUED
+```
+
+- `HELD`: these seats are reserved for this buyer until `expires_at`; no one else can hold or buy them.
+- `UNAVAILABLE`: no seat was changed; the buyer picks others. Holding multiple seats is all-or-nothing.
+- `RETRY_LATER`: inventory could not be confirmed (overload or dependency failure); nothing was held.
+- `PAYMENT_PENDING`: the payment outcome is unknown; the system will resolve it. The client must not pay again.
+
+## 5. Core invariants
+
+1. A seat is in exactly one of `AVAILABLE`, `HELD(hold_id, expiry)`, `SOLD(order_id)` at any moment; transitions are conditional on the previous state.
+2. At most one successful sale per seat per event, ever.
+3. A hold that has expired can no longer be converted into a sale unless the seat is re-acquired conditionally.
+4. Every external side effect (charge, refund, ticket issue) is keyed by an idempotency key, so retries do not duplicate it.
+5. Every captured payment ends as either issued tickets or a refund; reconciliation proves no money is left without an outcome.
+6. Admission order and purchase limits are enforced server-side and auditable.
+
+## 6. Target architecture map
+
+```mermaid
+flowchart LR
+    U[Buyer] --> CDN[CDN / static event pages]
+    U --> WR[Waiting Room]
+    WR -->|admission token| GW[API Gateway: auth, bot checks, rate limits]
+    GW --> RM[Read model: event, seat-map availability cache]
+    GW --> INV[Inventory Service: holds, conditional updates]
+    INV --> DB[(Inventory DB: sharded by event)]
+    GW --> ORD[Order Service: state machine]
+    ORD --> ODB[(Order DB + outbox)]
+    ORD --> PAY[Payment Provider]
+    PAY -->|webhook| ORD
+    ORD --> Bus[Event bus]
+    Bus --> TIX[Ticket issuer]
+    Bus --> RM
+    Exp[Hold expiry worker] --> INV
+    Rec[Reconciliation job] --> ORD
+    Rec --> PAY
+```
+
+Pressure chain:
+
+```text
+One seat table, read then write
+→ Two buyers buy the same seat
+→ Conditional update (CAS) on seat state
+→ Buyers need time to pay; seats sit locked forever when they leave
+→ Hold with TTL and expiry
+→ Payment timeouts and duplicate clicks
+→ Order state machine, idempotency keys, Pending + query, reconciliation
+→ 1M QPS reads on one event
+→ Read model + CDN, stale-tolerant availability
+→ 100k/s hold attempts on 50k seats
+→ Waiting room admits at core capacity
+→ Bots and scalpers
+→ Identity checks, purchase limits, queue audit
+→ Inventory node fails mid on-sale
+→ Fail-closed, replicated primary, hold reconciliation
+```
+
+## 7. Core topics and links
+
+- Conditional updates and isolation: [Concurrent Update and Isolation Level](../../../02-core-concepts/09-concurrency-control-and-distributed-transactions/01-concurrent-update-and-isolation-level.md), [Optimistic Lock, Pessimistic Lock and Lease](../../../02-core-concepts/09-concurrency-control-and-distributed-transactions/02-optimistic-lock-pessimistic-lock-and-lease.md).
+- State machine, compensation and reconciliation: [State Machine, Compensation and Reconciliation](../../../02-core-concepts/09-concurrency-control-and-distributed-transactions/04-state-machine-compensation-and-reconciliation.md), [Saga and Business Workflow](../../../05-general-design-patterns/06-saga-and-business-workflow/README.md).
+- Idempotent external calls: [Idempotent API and External Side Effect](../../../02-core-concepts/06-idempotency-retry-and-deduplication/02-idempotent-api-and-external-side-effect.md), [DLQ, Replay, Reconciliation and Verification](../../../02-core-concepts/06-idempotency-retry-and-deduplication/04-dlq-replay-reconciliation-and-verification.md).
+- Overload and admission: [Queueing, Backpressure and Overload Protection](../../../02-core-concepts/02-latency-throughput-and-tail-latency/05-queueing-backpressure-and-overload-protection.md).
+- Read scaling: [Read Scaling and Derived Read Model](../../../05-general-design-patterns/02-read-scaling-and-derived-read-model/README.md), [CDN and Edge Delivery](../../../04-Infrastructure-Components/05-cdn-and-edge-delivery/README.md).
+- Hot partitions: [Hotspot and Cross-Shard Operation](../../../02-core-concepts/08-partition-sharding-and-hotspot/04-hotspot-and-cross-shard-operation.md).
+
+## 8. Completion standards
+
+Without the documents, you can:
+
+- Derive the architecture from a seat table, naming the pressure behind each component.
+- Write the conditional update that makes a hold atomic, including multi-seat holds.
+- Explain what happens when payment succeeds after the hold expired.
+- Explain why the waiting room admits by capacity, and how its fairness is audited.
+- Size the hot on-sale: reads, holds, admission rate and how long the queue lasts.
+- Walk through a payment timeout without double charging.
+- State what the system does when inventory cannot be confirmed.
+
+## 9. Directory
+
+```text
+README.md
+01-ticket-booking-progressive-design-mainline.md
+02-ticket-booking-review-and-practice.md
+optional/
+  optional-waiting-room-and-fairness.md
+  optional-payment-state-machine-and-reconciliation.md
+PARKING-LOT.md
+REVIEW.md
+```

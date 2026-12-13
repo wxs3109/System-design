@@ -25,6 +25,8 @@ The case directory maintains one case per location and does not split folders ba
 | 📋 | [Ads / Clickstream Analytics](13-ads-clickstream-analytics/) | Receive events, real-time aggregation, query reports and billing verification | Event Ingestion, Event Stream, Stream Processing, Batch Processing |
 | 📋 | [E-commerce Order System](14-ecommerce-order-system/) | Browsing, ordering, inventory reservation, payment and fulfillment | API Gateway, Cache, Queue, Scheduler, Payment, Notification |
 | 📋 | [Recommendation System](15-recommendation-system/) | Generate candidates, sort, online services and continuously improve through feedback and experiments | API Gateway, Feature Store, Event Stream, Stream / Batch Processing, Cache |
+| ✅ | [Proximity Service](16-proximity-service/) | Find businesses or moving objects near a location | API Gateway, Cache, Read Replicas, CDC, in-memory spatial index |
+| ✅ | [Leaderboard](17-leaderboard/) | Real-time Top-K and rank-of-player for a game season | API Gateway, Event Stream, in-memory sorted set, Cache |
 
 ✅ full reading path &nbsp;·&nbsp; 🚧 partial content &nbsp;·&nbsp; 📋 skeleton only.
 Markers are derived from the tree by `node .tools/case-status.mjs`; do not edit them by hand.
@@ -60,6 +62,8 @@ The case also follows the unified case writing and acceptance specifications. Wh
 | Write-heavy Stream Analytics | [Ads / Clickstream Analytics](13-ads-clickstream-analytics/) | Event Time、Watermark、Window、Deduplication、Backfill |
 | Long-running Business Workflow | [E-commerce Order System](14-ecommerce-order-system/) | Inventory Reservation、Order State Machine、Saga、Fulfillment |
 | Personalized Retrieval / Ranking | [Recommendation System](15-recommendation-system/) | Candidate Generation、Feature Freshness、Ranking Deadline、Feedback Loop、Experiment Integrity |
+| Geospatial Query / Read-heavy Index | [Proximity Service](16-proximity-service/) | Geohash / Quadtree / S2, neighbor expansion, derived index freshness, moving objects |
+| Realtime Ranking / Derived Read Model | [Leaderboard](17-leaderboard/) | Sorted Set, Idempotent score events, tie-breaking, seasons, sharded rank |
 
 `Primary Archetype` is used only to point out leading problems. For example, Ticket Booking also includes Payment Workflow, and Ride Dispatch also includes Transactional State Machine, but their primary training goals are different.
 
