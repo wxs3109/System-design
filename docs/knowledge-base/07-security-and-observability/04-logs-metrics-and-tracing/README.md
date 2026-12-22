@@ -24,7 +24,7 @@ The design of a metrics storage system itself (time-series database, ingestion, 
 1. For the system's main user journeys, can you tell **right now** whether they are working? (metrics)
 2. When one is broken, can you tell **where** in the call graph? (traces)
 3. Once located, can you tell **why** for a specific request? (logs, profiles)
-4. Do all three share `trace_id`, service name, version, region and tenant, so you can jump between them?
+4. Can you narrow down a metric by service, version, region and time, then connect a log to its trace by `trace_id`? Keep per-request IDs out of metric labels: each distinct combination creates a time series.
 5. What does the telemetry **cost** per month, and which part is never queried?
 6. Can telemetry leak **sensitive data** or crash the service if the backend is down?
 

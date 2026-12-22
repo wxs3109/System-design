@@ -10,6 +10,17 @@ The default learning path has three documents:
 
 Waiting-room fairness and the payment state machine are deepened in [`optional/`](optional/); dynamic pricing, resale marketplace and multi-region active-active stay in the [Parking Lot](PARKING-LOT.md).
 
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Scope](#2-functional-scope); [Service targets](#3-non-functional-assumptions) |
+| Estimation | [Normal traffic and on-sale bursts](01-ticket-booking-progressive-design-mainline.md#2-estimates-that-change-decisions) |
+| API and Data Model | [Holds, seats and orders](01-ticket-booking-progressive-design-mainline.md#3-api-and-data-model) |
+| High-Level Architecture | [Waiting room and inventory](#6-target-architecture-map) |
+| Deep Dive | [Seat contention](01-ticket-booking-progressive-design-mainline.md#5-pressure-concurrent-buyers-on-the-same-seat); [Payment versus expiry](01-ticket-booking-progressive-design-mainline.md#7-pressure-payment-is-remote-slow-and-sometimes-unknown) |
+| Trade-offs and Extensions | [Booking trade-offs](01-ticket-booking-progressive-design-mainline.md#13-trade-offs-and-where-to-stop); [Variations](02-ticket-booking-review-and-practice.md#4-variations) |
+
 ## 1. Case portrait
 
 | Dimension | Focus |
@@ -71,7 +82,7 @@ GetOrder(order_id)                           → state, tickets[] when ISSUED
 
 1. A seat is in exactly one of `AVAILABLE`, `HELD(hold_id, expiry)`, `SOLD(order_id)` at any moment; transitions are conditional on the previous state.
 2. At most one successful sale per seat per event, ever.
-3. A hold that has expired can no longer be converted into a sale unless the seat is re-acquired conditionally.
+3. An expired hold cannot authorize a sale. A late payment requires a fresh conditional acquisition of every seat; otherwise void or refund. Issue tickets only after capture and seat assignment both succeed.
 4. Every external side effect (charge, refund, ticket issue) is keyed by an idempotency key, so retries do not duplicate it.
 5. Every captured payment ends as either issued tickets or a refund; reconciliation proves no money is left without an outcome.
 6. Admission order and purchase limits are enforced server-side and auditable.

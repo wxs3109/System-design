@@ -52,13 +52,15 @@ Note that push "delivered" semantics are weak: APNs and FCM accepting a message 
 | Delivery tasks | 10 B/day ≈ 115 k/s average, 500 k/s peak | Must be horizontally partitioned queues; one database queue table cannot absorb 500 k writes/s plus state updates |
 | API requests | Most tasks come from fan-out: assume 5 k requests/s carrying user lists or segments | The accept path is small; the fan-out path is the heavy one |
 | Task record | ~300 B status row (IDs, channel, status, timestamps, provider message ID) | 10 B × 300 B ≈ 3 TB/day; 30 days ≈ 90 TB of status → wide-column / sharded store with TTL, not one relational table |
-| Status writes | 2–3 writes per task (queued, sent, receipt) → 1–1.5 M writes/s peak | Status writes must be batched and partitioned by task ID; status is off the critical path |
+| Task writes | At least 3 writes per send (queued, claimed, outcome), plus receipts and retries | At least 1.5 M writes/s at peak: partition claims by task ID; update reporting views asynchronously |
 | SMS | 2% × 10 B = 200 M/day; at ~$0.005–$0.05 each, cost is $1–10 M/day | Cost, not compute, bounds SMS; dedup and frequency caps are money |
 | Provider limits | Each provider account typically allows thousands to tens of thousands of requests/s per channel | Provider throughput, not our workers, is the bottleneck; we need a per-provider token bucket and multiple providers/accounts |
 | `critical` share | Say 1% of tasks, ~5 k/s at peak | Small enough to reserve dedicated capacity cheaply |
 | Dispatcher worker | A provider HTTP call takes 50–300 ms; with async I/O one worker handles ~1–2 k in-flight calls | 500 k/s × 0.2 s ≈ 100 k in flight → on the order of 100 dispatcher processes; compute is cheap |
 
 The conclusion is: **the system is bounded by external providers and by state writes, not CPU**. That pushes the design towards queues that absorb bursts, isolation so that bursts do not starve urgent traffic, and a status store designed for high write volume.
+
+The same bottleneck can appear at a smaller scale: 16 M tasks/day is only about 185/s on average. A campaign adding 30 k/s to a channel capped at 10 k/s creates at least 1.2 M queued tasks in one minute. More dispatchers cannot drain that backlog until arrivals fall below the provider limit.
 
 ## 3. Minimal design: synchronous send inside the caller
 
@@ -131,7 +133,7 @@ Duplicates arrive from three places:
 
 Within the dedup window, at most one recorded successful hand-off per task. We **cannot** promise zero duplicates at the user's device: a provider timeout followed by a retry may send twice. The design picks the side per category: for OTP codes, a duplicate is harmless and a miss is harmful, so retry; for a "you were charged" SMS, prefer one retry at most and rely on the receipt to reconcile. Details in [Delivery state machine and deduplication](optional/optional-delivery-state-machine-and-deduplication.md).
 
-Also deduplicate **semantically** at the user level: a frequency cap such as "at most 1 marketing push per user per 4 hours" is a separate per-user counter, not an idempotency key. See [message idempotency and deduplication](../../../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md).
+A frequency cap addresses a different problem: two **different** campaigns can both be valid yet contact the same user too often. For one marketing push per four hours, atomically reserve `(tenant, user, category, channel)` for four hours at dispatch. Record the winning `task_id` so its retries reuse the reservation rather than suppressing themselves. See [message idempotency and deduplication](../../../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md).
 
 ## 6. Pressure: a campaign delays security codes
 
@@ -198,7 +200,7 @@ The user opts out of marketing at 09:05; the campaign's chunk for that user is p
 - Re-check **at dispatch**, immediately before the provider call, against a preference cache with bounded staleness.
 - Preference writes go to the preference store (source of truth) and publish a change event; dispatcher caches are invalidated by the event, with a TTL of 60 s as a backstop. This is how "effective within 60 s" is met. See [cache read path](../../../05-general-design-patterns/01-cache-read-path/README.md).
 - Global suppression lists (hard bounces, carrier STOP replies, invalid device tokens returned by APNs/FCM) are checked at dispatch too; they are fed by the receipt ingester.
-- Quiet hours: a `bulk` task inside the user's quiet window is rescheduled, not dropped; `critical` ignores quiet hours by policy.
+- Quiet hours: reschedule `bulk` for the end of the user’s local quiet window and re-check expiry and consent then. `critical` ignores quiet hours by policy.
 
 Fail-closed or fail-open if the preference cache and store are unavailable? For `bulk`: fail closed (delay; sending marketing without consent is worse than late marketing). For `critical`: send, because security codes are user-initiated and transactional by nature. This is declared per category, not guessed during an incident.
 
@@ -246,9 +248,11 @@ Providers report outcomes asynchronously: email bounces and complaints, SMS carr
 
 - Receipts may arrive out of order or before our `SENT` write commits. Status transitions are monotonic by rank (`DELIVERED` and `BOUNCED` beat `SENT`; `SENT` never overwrites `DELIVERED`), so order does not matter.
 - Receipts may never arrive. After a timeout the status stays `SENT`; this is truthful.
-- The status store is partitioned by `task_id` with request-level aggregates maintained as counters; it is a [derived view](../../../03-data-and-storage/05-source-of-truth-and-derived-view/README.md), not on the send path. If the status store is degraded, dispatch continues and status writes buffer in a log.
+- Keep the authoritative task row (`task_id`, state, lease, attempts, provider ID) separate from the [derived status view](../../../03-data-and-storage/05-source-of-truth-and-derived-view/README.md). If the view is down, buffer updates in a log and serve stale reports. If the task row cannot be claimed, delay dispatch rather than risk a second send.
 
 Status events are also published to a stream so callers (for example an order service that falls back to SMS when email bounces) can react, instead of polling.
+
+Delivery is not engagement. Where users consent, record a tracking pixel load or link click as a separate asynchronous event keyed by task ID. Image proxies can load pixels automatically and clients can block them, so neither a load nor its absence proves that a person read the message.
 
 ## 11. Storage choices
 
@@ -256,8 +260,9 @@ Status events are also published to a stream so callers (for example an order se
 |---|---|---|
 | Requests and idempotency keys | Point lookup by request ID and `(tenant, key)`; low write rate | Relational or key-value with unique constraint, sharded by tenant |
 | Queues | Append, consume, partitioned, replayable | Durable log (for example Kafka) or managed queue (for example SQS); delay queue for retries |
-| Preferences | Very read-heavy, small, per user | Key-value store with cache, change events |
-| Tasks and status | 1–1.5 M writes/s, point reads, TTL 30 days | Wide-column store (for example Cassandra) keyed by `task_id`, with a secondary table by `request_id` |
+| Preferences | `(user, category, channel) → enabled, quiet hours, cap` within a tenant | Batch reads from a cache backed by the preference store; invalidate on change |
+| Devices | One user may have several `(platform, token)` registrations | Cache profile lookups; invalidate on token rotation or an unregistered-device response |
+| Tasks and status | Conditional claims by task ID; reporting by request ID | Sharded task rows with conditional updates; separate reporting view with a 30-day TTL |
 | Templates | Tiny, versioned, read on every task | In-memory snapshot in workers, versioned; a request pins the template version at accept time |
 
 Pinning the template version at accept time avoids a half-campaign rendered with the old template and half with the new one.
@@ -282,7 +287,8 @@ flowchart TB
     DQ --> CQ
     Disp --> DLQ[(DLQ)]
     Prov -.webhooks.-> RI[Receipt ingester]
-    Disp --> ST[(Status store)]
+    Disp --> Tasks[(Task claims and outcomes)]
+    Tasks --> ST[(Reporting view)]
     RI --> ST
     RI --> Sup[(Suppression list)]
 ```

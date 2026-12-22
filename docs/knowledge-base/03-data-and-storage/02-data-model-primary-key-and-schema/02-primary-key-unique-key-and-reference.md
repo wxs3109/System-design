@@ -92,10 +92,10 @@ Tenant should not only exist in login token. It usually goes into:
 - Audit and delete tasks;
 - Object key or mapping relationship.
 
-For example, Item names are usually not globally unique:
+For example, the item name `Report` may appear in two workspaces of the same tenant, but not twice in one workspace. Apply the naming rules (such as case folding for case-insensitive names) before checking uniqueness:
 
 ```text
-UNIQUE (tenant_id, workspace_id, normalized_item_name)
+UNIQUE (tenant_id, workspace_id, normalized_name)
 ```
 
 Background tasks and events should also carry verifiable Tenant context to avoid cross-tenant operations based on just one Item ID. See [Multi-tenant data layout](../08-multi-tenant-data-layout/) for the complete layout.

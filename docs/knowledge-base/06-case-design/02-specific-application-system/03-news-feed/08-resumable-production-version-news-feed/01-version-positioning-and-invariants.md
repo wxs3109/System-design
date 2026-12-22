@@ -23,12 +23,12 @@ For the evolution baseline, see [07 Sharding Extended Edition](../07-sharding-ex
 - `GET /feed` still returns 20 items per page by default.
 - Basic authentication and common error formats are still considered capabilities.
 
-The internal cursor increases the snapshot time and uses `(rank_time, post_id)` as the stable sort key; this does not change the interface form seen by the client.
+The cursor retains [version 06 paging](../06-hybrid-distribution-news-feed/03-mixed-reading-and-paging.md): both sources share `snapshot_time` and the stable sort key `(rank_time, post_id)`.
 
-## Enhanced fact model
+## Inherited fact model
 
-- Post adds `distribution_mode` and `mode_version` to solidify whether the Post adopts Fan-out on Write or Fan-out on Read.
-- Follow uses independent `follow_id` to represent a follow period, and retains `followed_at` and `unfollowed_at`.
+- Since [version 06](../06-hybrid-distribution-news-feed/02-author-timeline-and-pattern-solidification.md), each Post keeps its original `distribution_mode` and `mode_version` across retries.
+- Since [version 05](../05-fan-out-on-write-news-feed/02-data-model-and-feeditem.md), each follow period has its own `follow_id`, `followed_at` and `unfollowed_at`.
 
 ## Fact data and derived data
 

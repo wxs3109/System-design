@@ -15,14 +15,14 @@ pressure or failure → why the current design fails → minimal mechanism → g
 | 10–15 | Model and API | Seat state `AVAILABLE/HELD/SOLD`, holds, orders; Hold/CreateOrder/Pay with idempotency keys |
 | 15–20 | Minimal design and double sale | Read-then-write race; conditional update fixes it; multi-seat all-or-nothing |
 | 20–27 | Holds | TTL, sweeper + lazy takeover, hold → order conversion condition |
-| 27–35 | Payment | State machine, authorize/capture, idempotency key = order_id, unknown → query, paid-after-expiry → re-acquire or refund, outbox, reconciliation |
+| 27–35 | Payment | State machine, authorize/capture, idempotency key = order_id:attempt_n, unknown → query, paid-after-expiry → re-acquire or refund, outbox, reconciliation |
 | 35–40 | Hot on-sale | Read model + CDN; waiting room with admission tokens; fail-closed; bots |
 | 40–45 | Failures and trade-offs | Inventory failover, provider slow, webhook lost; validation signals |
 
 ## 2. Follow-up questions with model answers
 
 **Q: Payment succeeded but the hold expired. What now?**
-Try to re-acquire the same seats with a conditional update. If they are still available, confirm. If someone else holds or bought them, refund automatically (or void the authorization) and tell the buyer. Never sell the seat twice. Extending the hold while payment is in flight makes this rare.
+Try to re-acquire the same seats with a conditional update. Only confirm after securing all of them and verifying capture. If someone else holds or bought them, refund automatically (or void the authorization) and tell the buyer. Never sell the seat twice. Extending the hold while payment is in flight makes this rare.
 
 **Q: Why not use Redis locks for seats?**
 Because the database must still decide; a lock that expires during a pause lets two writers in, and only a conditional write (fencing) stops it. If you need the conditional write anyway, the lock is redundant. Redis can still be used for the read model and for GA counters with careful durability, but not as the only truth.

@@ -1,6 +1,6 @@
 # Data and Storage
 
-This chapter only answers one main question: How should the data in the system be organized, queried and stored? **
+This chapter answers one main question: **How should the data in the system be organized, queried and stored?**
 
 It takes the scale and semantic requirements identified in the previous chapters and produces data manifests, access patterns, schemas, indexes, storage options, and lifecycle rules. This is not a refresher on CAP, replication protocols, sharding governance, asynchronous reliability, or disaster recovery.
 
@@ -34,7 +34,7 @@ It takes the scale and semantic requirements identified in the previous chapters
 | B-Tree / B+ Tree | Commonly used in ordered indexes, supporting point searches and range queries; indexes will increase writing costs |
 | Hash Index | Suitable for exact matching, usually does not support ordered range queries |
 | Inverted Index | Supports full-text search; typically reconstructable derived data |
-| LSM Tree | Common in continuous write storage; need to pay attention to Read Amplification, background maintenance and space cost |
+| Log-structured merge tree (LSM tree) | Suits sustained writes, but one lookup may need several storage reads (read amplification). Background merging also costs space and I/O. |
 
 These are selection intuitions, not performance guarantees separated from products, configurations, data distribution and hardware.
 
@@ -46,7 +46,7 @@ These are selection intuitions, not performance guarantees separated from produc
 - Raft, Paxos, replicated logs and database internal architecture;
 - Cross-system mechanisms such as CAP, sharding, retry, and disaster recovery.
 
-If the topic is "Design Object Storage" or "Design Distributed Database", the internal implementation will enter [General Basic System Case] ​​​​(../06-Case Design/01-General Basic System/) to continue.
+For the internal design of a storage system, continue with the [general infrastructure case studies](../06-case-design/01-common-basic-system/).
 
 ## Table of Contents and Learning Sequence
 
@@ -63,7 +63,7 @@ If the topic is "Design Object Storage" or "Design Distributed Database", the in
 | 08 | [Multi-tenant data layout](08-multi-tenant-data-layout/) | How Tenant enters keys, indexes, routing and life cycles |
 | 09 | [Schema Evolution and Data Life Cycle](09-schema-evolution-and-data-life-cycle/) | How old and new Schemas coexist, and how data is migrated and exited |
 
-It is recommended to complete 00–04 first to form the basic data design; then enter 05–09 when you encounter derived data, large objects, analysis, multi-tenancy or migration requirements. For the sake of "completeness", we will not continue to add topics.
+**Core path: 00 → 01 → 02 → 03 → 04.** Within 02, read its three lessons in order. Then choose from 05–09 only as needed for derived data, large objects, analytics, multi-tenancy, or migration.
 
 ## Fixed output of this chapter
 

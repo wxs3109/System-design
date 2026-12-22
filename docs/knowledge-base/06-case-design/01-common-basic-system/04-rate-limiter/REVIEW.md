@@ -44,14 +44,14 @@ Single process Token Bucket
 
 ## What is isolated?
 
-[`optional/Algorithm and Atomic Implementation.md`](optional/optional-algorithm-and-atomic-implementation.md) Only reserved:
+[Algorithm and Atomic Implementation](optional/optional-algorithm-and-atomic-implementation.md) Only reserved:
 
 - Selection of Fixed Window and Token Bucket.
 - Token Bucket formulas and atomic script semantics.
 - Timing, TTL and numerical accuracy risks.
 - Implementation boundaries of Hot Key.
 
-[`optional/Rules and interface semantics.md`](optional/optional-rules-and-interface-semantics.md) Only reserved:
+[Rules and interface semantics](optional/optional-rules-and-interface-semantics.md) Only reserved:
 
 - Descriptor and Composite Key.
 - Minimal Rule/Decision contract.

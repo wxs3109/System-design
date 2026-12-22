@@ -8,7 +8,18 @@ The default learning path only has three documents:
 2. [Progressive Design Mainline](01-rate-limiter-the-main-line-of-progressive-design.md): Continuously deduced from single-process Token Bucket to single-Region shared Rate Limiting.
 3. [Review and Practice](02-rate-limiter-review-and-practice.md): Close-book reconstruction of the design and verification of true mastery.
 
-Stop when you have completed the exercise. Algorithm implementation and rule interface semantics can be read on demand in [`optional/`](optional/); multi-Region, Token Lease and complete product governance stay in [Parking Lot](PARKING-LOT.md).
+Stop after the exercises. Optional: [Algorithm and atomic implementation](optional/optional-algorithm-and-atomic-implementation.md) and [Rules and interface semantics](optional/optional-rules-and-interface-semantics.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.
+
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Learning contract](#1-learning-contract) |
+| Estimation | [Counter traffic and memory](01-rate-limiter-the-main-line-of-progressive-design.md#5-throughput-and-hot-key-sharding-can-only-expand-different-keys) |
+| API and Data Model | [Decision contract](01-rate-limiter-the-main-line-of-progressive-design.md#1-first-fix-the-external-semantics); [Rules and counters](#3-core-model) |
+| High-Level Architecture | [Local and shared limits](#4-target-architecture-map); [Where to run the check](01-rate-limiter-the-main-line-of-progressive-design.md#3-multiple-gateways-the-local-bucket-cannot-express-the-region-sharing-quota) |
+| Deep Dive | [Token bucket](01-rate-limiter-the-main-line-of-progressive-design.md#2-single-process-use-token-bucket-to-express-rate-and-burst); [Atomic decisions](01-rate-limiter-the-main-line-of-progressive-design.md#4-concurrency-competition-check-and-consume-must-be-atomic) |
+| Trade-offs and Extensions | [Failure policies](01-rate-limiter-the-main-line-of-progressive-design.md#6-shared-limiter-glitch-pre-select-downgrade-contract); [Rule changes](01-rate-limiter-the-main-line-of-progressive-design.md#7-dynamic-rules-control-plane-is-introduced-last) |
 
 ## 1. Learning Contract
 
@@ -32,7 +43,7 @@ Core functions:
 - Atomic completion of limit check and consumption: `ALLOW` or `DENY` is returned when the judgment is successful, `ERROR` is returned when the judgment cannot be trusted; `DENY` returns `retryAfter`.
 - Supports single instance protection and single Region shared quota.
 - Continue to use the last valid configuration when rule update fails.
-- Execute the pre-declared Failure Mode when RLS or Shared Counter Store fails.
+- Execute the pre-declared Failure Mode when the Rate Limit Service (RLS) or shared counter store fails.
 
 Out of scope：
 
@@ -98,7 +109,7 @@ Single process Rate + Burst
 | Local Limiter | Protect the current Gateway instance without network calls | The total number of multiple instances does not exceed the business quota |
 | Regional Shared Limiter | Multiple Gateways share the same Region's Counter | Cross-Region Zero Oversending |
 
-The combination of the two is not repeated construction: Local protects instances and fault degradation, and Shared executes unified business quotas. When increasing the number of Gateways, the total Local quota may increase with the number of instances, and it cannot be called a Region quota.
+The RLS in the diagram can also run as gateway middleware or a sidecar. Local versus shared describes **who spends the quota**, not where the code runs: Local protects instances and fault degradation, and Shared executes unified business quotas. When increasing the number of Gateways, the total Local quota may increase with the number of instances, and it cannot be called a Region quota.
 
 ## 6. Core invariants
 

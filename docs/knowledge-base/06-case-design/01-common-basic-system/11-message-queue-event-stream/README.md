@@ -1,4 +1,4 @@
-#Design Message Queue / Event Stream
+# Design Message Queue / Event Stream
 
 ## Case positioning
 
@@ -79,7 +79,18 @@ When expanding in the future, it must be clear who owns the following states. Yo
 | Consumer Progress | `group_id + partition_id -> committed_offset` | Replicated Offset Store |
 | Retry / DLQ Event | Original `event_id` + independent `delivery_attempt_id` + source location | Normal Retry Topic / DLQ Topic |
 
-There are four confusing positions to distinguish here: Log End Offset, High Watermark, Consumer Fetch Position and Committed Offset.
+### Four positions in one partition
+
+Suppose the leader of partition 2 holds records 0–109. Use **exclusive** positions throughout: each number is the next offset, not the last record included. Assume no transactions or gaps.
+
+| Position | Value | What it means |
+|---|---|---|
+| Log End Offset | 110 | The leader will append the next record at 110. |
+| High Watermark | 106 | Replication has made records through 105 readable. Records 106–109 are not yet safe to expose. |
+| Consumer Fetch Position | 104 | This consumer has fetched through 103. Its next fetch can return 104 and 105. |
+| Committed Offset | 101 | The group has durably saved progress through 100. A replacement resumes at 101. |
+
+If the consumer crashes after applying 101–103 but before committing 104, all three may run again. Committing 104 **before** applying them risks skipping them instead. Commit only the contiguous completed prefix and make repeated effects safe. Other groups have their own progress; a commit does not delete records. See [Event Streaming Platforms](../../../04-Infrastructure-Components/07-event-streaming-platforms/README.md).
 
 ## The interface and process must be explained clearly
 

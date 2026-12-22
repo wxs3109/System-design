@@ -84,7 +84,7 @@ When user A posts, it can be defined like this:
 2. After A reads his personal homepage, he must be able to see this Post;
 3. The fan’s Inbox receives `FeedItem` within the 5-second target window;
 4. The distribution delay does not affect whether the Post exists, and the lost Inbox can be made up by Event Log replay;
-5. Delete the authoritative Tombstone first, filter when reading, and then clean up the Cache and Inbox asynchronously.
+5. To delete a post, first write a versioned deletion marker (a tombstone) to the authoritative store. Filter the post out on reads while the cache and inbox are cleaned up asynchronously. Keep the [tombstone](04-replication-quorum-and-conflict-handling.md) until stale replicas can no longer restore the post.
 
 Compared with the sentence "Feed will eventually be consistent", this set of promises makes it clearer: the semantics of success, the experience of the current session, the target time for convergence, the source of recovered data, and the security of deletion. Compare the cases [Cache, Replica and Consistency](../../06-case-design/02-specific-application-system/03-news-feed/03-read-the-extended-version-news-feed/03-caching-replicas-and-consistency.md) and [Outbox Events and Derived Index](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/02-outbox-events-and-derived-indexes.md) in the case.
 

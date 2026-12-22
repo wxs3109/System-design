@@ -30,13 +30,18 @@ The series identity is the unit of everything: routing, compression, indexing an
 
 ```text
 POST /api/v1/write      batched, compressed samples (protobuf + snappy, for example)
-GET  /api/v1/query_range?query=sum by (code)(rate(http_requests_total[5m]))&start&end&step
+GET  /api/v1/query_range?query=sum by (code)(rate(http_requests_total{service="cart"}[5m]))&start&end&step
 PUT  /api/v1/rules/{group}   rule group: expr, for, labels, annotations
+GET / DELETE /api/v1/rules/{group}   inspect or remove the group
 ```
 
 Counters are cumulative and reset on process restart; `rate()` handles resets on read. That is why services export cumulative counters rather than per-interval deltas: a lost scrape loses resolution, not data.
 
+The query above selects the cart service, computes a rate over a five-minute window and sums by response code. The step controls how often to produce a result, not the length of that window.
+
 ## 2. Back-of-the-envelope estimates that change decisions
+
+Start with targets × series per target ÷ collection interval. For example, 500,000 targets × 100 series every 10 s produce 5 M samples/s. Use the active series and interval below for this larger case.
 
 | Quantity | Calculation | Result | Decision it forces |
 |---|---|---|---|
@@ -45,7 +50,7 @@ Counters are cumulative and reset on process restart; `rate()` handles resets on
 | Replicated writes | 10M × replication factor 3 | 30M samples/s into ingesters | Choose RF=3 knowingly; it triples memory |
 | Head memory | ~5 KB per in-memory series (labels, index postings, open chunk) × 200M × 3 | ~3 TB RAM | **Memory per series, not samples/s, sizes the ingester fleet**: ~60 ingesters at ~50 GB usable each |
 | Raw storage | ~1.5 B/sample with delta-of-delta + XOR compression × 10M × 86,400 | ~1.3 TB/day, ~19 TB for 15 days (one copy after dedup) | Local disk cannot keep 15 days cheaply per replica; flush to object storage |
-| Rollup storage | 200M series × 288 points/day × ~10 B (min, max, sum, count, last) | ~0.6 TB/day, ~230 TB for 13 months | Rollups mainly buy **query speed** (60× fewer points), not dramatic storage savings; object storage makes 230 TB affordable |
+| Rollup storage | 200M series × 288 points/day × ~10 B (min, max, sum, count, last) | ~0.6 TB/day, ~230 TB for 13 months | Rollups mainly buy **query speed** (20× fewer points), not dramatic storage savings; object storage makes 230 TB affordable |
 | Dashboard query | 30-day panel over 10,000 series at 15 s = 10,000 × 172,800 | ~1.7 billion raw samples | Must read 5-minute rollups (~86M points) or it never meets 2 s |
 | Alert load | 200,000 rules / 15 s evaluation interval | ~13,000 evaluations/s, each touching recent data only | Rule evaluation can query ingesters directly; it must not wait behind dashboard scans |
 
@@ -96,7 +101,7 @@ sequenceDiagram
     D-->>A: ACK after 2 of 3
 ```
 
-- **Shard key = hash of tenant + full label set.** Hashing by tenant alone would put a 20M-series tenant on one node; hashing by series spreads every tenant over all ingesters. The cost: a query for one tenant must fan out to all ingesters (see section 7).
+- **Shard key = hash of tenant + metric name + full label set.** Hashing by tenant alone would put a 20M-series tenant on one node; hashing by series spreads every tenant over all ingesters. The cost: a query for one tenant must fan out to all ingesters (see section 7).
 - **Consistent hashing ring** with virtual tokens, so adding an ingester moves ~1/N of series. The ring membership lives in a coordination store; see [Service Discovery, Configuration and Coordination](../../../04-Infrastructure-Components/09-service-discovery-configuration-and-coordination/README.md).
 - **Replication factor 3, write quorum 2.** One ingester can be down or rolling without failing writes. Reads merge replicas and deduplicate identical (series, timestamp) samples.
 - Distributors are stateless and scale behind a load balancer.
@@ -108,7 +113,7 @@ Invariant protected: an acknowledged sample is on two replicas (invariant 1), an
 
 | Option | Why not (here) |
 |---|---|
-| Put Kafka in front of ingesters | Durable buffer and replay are attractive; costs another cluster sized for ~10M samples/s (batched, with its own replication) and a second latency hop. A reasonable choice when you need multiple consumers (e.g. streaming aggregation). This design uses ingester WAL + RF3 instead |
+| Put Kafka in front of ingesters | A [partitioned log](../../../04-Infrastructure-Components/07-event-streaming-platforms/README.md) between distributors and TSDB writers absorbs bursts and lets writers replay after an outage. It adds a replicated cluster and another hop. A log acknowledgement means buffered, not queryable: consumer lag can delay alerts. Choose it for a longer buffer or several consumers; here agents buffer briefly and ingesters replicate the write-ahead log instead. |
 | Shard by tenant | Simple isolation, but hot tenants exceed a node; mixed approach (shuffle sharding: each tenant gets a subset of K ingesters) is a good refinement for isolation, see section 6 |
 | Hierarchical federation (each team's TSDB, then a global one) | Cheap start; global queries are slow and alerting is fragmented |
 
@@ -173,7 +178,7 @@ A 30-day panel over 10,000 series touches ~1.7 billion raw samples across all in
 
 1. **Query frontend** in front of queriers: splits a 30-day query into 1-day sub-queries executed in parallel, enforces per-tenant concurrency and max-samples-per-query limits, and queues fairly between tenants.
 2. **Result cache** keyed by (tenant, query, step-aligned time range). Past days are immutable, so only the latest split is recomputed on refresh. Hit rates for dashboards are high because the same panels refresh repeatedly. See [Cache Read Path](../../../05-general-design-patterns/01-cache-read-path/README.md).
-3. **Downsampling**: the compactor writes 5-minute rollups (min, max, sum, count, last per bucket) for blocks older than ~2 days. The querier picks the resolution from the step: a 30-day panel at 1,000 pixels has a step of ~43 minutes, so 5-minute data is plenty. Keeping `sum` and `count` makes averages and `rate` correct; percentiles must come from rolled-up **histogram buckets**, never from averaging percentiles.
+3. **Downsampling**: the compactor writes 5-minute rollups (min, max, sum, count, last per bucket) for blocks older than ~2 days. The querier picks the resolution from the step: a 30-day panel at 1,000 pixels has a step of ~43 minutes, so 5-minute data is plenty. For a longer history, combine one-minute buckets into hourly ones before expiring the finer tier. Add sums and counts separately for weighted averages. For counter rates, preserve reset-aware increases and elapsed time; percentiles must come from rolled-up **histogram buckets**, never from averaging percentiles.
 4. **Index caches** in the store gateway for postings lookups (which series match `service="cart"`).
 
 ```mermaid
@@ -199,13 +204,15 @@ If alert rules run as ordinary queries through the query frontend, a heavy dashb
 
 ### Minimal mechanism: a separate rule evaluation path and an HA alert manager
 
-- **Rule evaluator** fleet, sharded by rule group, evaluates every 15 s directly against ingesters (recent data only), with its own querier pool and concurrency budget. Latency budget: scrape interval 15 s + ingest ~1 s + evaluation interval up to 15 s ≈ 30 s worst case, which is why the 30 s P99 target is tight. It is measured to the alert reaching the alert manager: the manager's grouping wait before the first notification of a new group (often tens of seconds by default) and `for:` durations add on top by design, so paging rules use a short group wait. Rules whose range exceeds the ingester head (for example `[1d]` SLO windows) must also read the store gateway; they get their own evaluator pool so they cannot delay fast rules.
+- **Rule evaluator** workers split rule groups and query ingesters directly every 15 s with their own capacity. For an immediate rule, allow about 1 s for ingestion and up to 15 s until evaluation, leaving about 14 s of the 30 s sample-to-alert target for evaluation and delivery to the alert manager. The wait for the next scrape precedes the sample timestamp; an intentional `for` interval and notification grouping add separate delays. Rules spanning older data use a separate pool to read the store gateway.
 - **Alert state machine**: `inactive → pending` when the expression first returns a result; `pending → firing` after the `for` duration holds; `firing → resolved` when it stops. Alert state is persisted (as a series or a small store) so an evaluator restart does not re-page or forget pending timers.
+For example, if a `for: 5m` condition first enters pending at 12:00 and stays true, it qualifies at 12:05. A one-minute firing target starts then, not at 12:00. If a notification times out, retry with the same group and notification interval as the deduplication key; duplicate delivery is still possible.
+
 - **Alert manager** receives firing alerts, then:
   - **groups** by labels such as `cluster, alertname` so 300 pods failing produce one page, not 300;
   - **deduplicates**: evaluators re-send firing alerts every interval; the manager notifies once per group per `repeat_interval`;
   - **silences** and **inhibits** (a `cluster down` alert suppresses its dependent alerts).
-- Alert manager runs as 3 replicas that gossip notification logs. Every evaluator sends to all replicas; each replica waits a position-dependent delay before notifying and checks the shared log. The result is "at least once, usually exactly once": a network partition between manager replicas can cause a **duplicate** page, never a missed one. That is the deliberate choice: duplicate pages are cheaper than missed pages.
+- Alert manager runs as 3 replicas that gossip notification logs. Every evaluator sends to all replicas; each replica waits a position-dependent delay before notifying and checks the shared log. If replicas cannot share their logs, let each reachable replica notify rather than wait for agreement. This favors duplicates over missed alerts, but cannot guarantee delivery through a failed notification provider. See [Notification System](../07-notification-system/README.md).
 
 ```mermaid
 stateDiagram-v2
@@ -256,7 +263,7 @@ General patterns: [Failure Model, Timeout and Overload Protection](../../../02-c
 | Consistency | Quorum write, best-effort merge read, partial flag | Strong consistency would block writes when one replica is slow; metrics tolerate it |
 | Shard key | Series hash with per-tenant shuffle subsets | Pure tenant sharding cannot hold large tenants |
 | Durability | RF3 in memory + WAL, then object storage | A replicated log in front doubles infrastructure for this use |
-| Retention | Raw 15 d, 5-minute rollups 13 mo | Keeping raw 13 mo would be ~510 TB (26× the 15-day raw tier, ~2× raw + rollups) and makes long-range queries read 60× more points |
+| Retention | Raw 15 d, 5-minute rollups 13 mo | Keeping raw 13 mo would be ~510 TB (26× the 15-day raw tier, ~2× raw + rollups) and makes long-range queries read 20× more points |
 | Alerting | Separate evaluation path, duplicate-tolerant HA manager | Shared query path risks silence during incidents |
 
 Stop here when: one region holds the load, tenants are isolated, dashboards meet 2 s, alerts meet 30 s and an outside signal watches the platform. Global query views, logs/traces correlation and streaming pre-aggregation are reopened only on real signals listed in the [Parking Lot](PARKING-LOT.md).

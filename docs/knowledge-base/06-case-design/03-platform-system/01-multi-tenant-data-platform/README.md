@@ -1,4 +1,4 @@
-#Multi-tenant data platform
+# Multi-tenant data platform
 
 This is a type of system abstracted from products such as Microsoft Fabric and Snowflake. The goal is not to copy a product, but to understand the objects, business boundaries, and operation methods of the multi-tenant data platform.
 
@@ -65,8 +65,10 @@ Shortest main line:
 
 ```text
 01 Scene -> 02 Object -> 03 Who is using it -> 04 What is stored in Item
--> 08 How to run -> 09 How to calculate -> 10 Complete case
+-> 06 Who may access it -> 08 How to run -> 09 How to calculate -> 10 Complete case
 ```
+
+Before 06, distinguish [authentication](../../../07-security-and-observability/01-authentication-and-authorization/README.md) (who is calling) from [authorization](../../../07-security-and-observability/01-authentication-and-authorization/04-authorization-models-tenant-isolation-and-audit.md) (whether this caller can run this Item in this tenant). After 10, try the [report walkthrough](../../../07-security-and-observability/README.md): how would you detect a stale report even when every request succeeds?
 
 ## 3. Catalog 2: Seven business domains
 

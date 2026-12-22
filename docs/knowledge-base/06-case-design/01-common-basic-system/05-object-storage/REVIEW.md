@@ -49,13 +49,13 @@ Key → Bytes
 
 ## What is isolated?
 
-[`optional/Erasure coding and layout evolution.md`](optional/optional-erasure-coding-and-layout-evolution.md) Expand only:
+[Erasure coding and layout evolution](optional/optional-erasure-coding-and-layout-evolution.md) Expand only:
 
 - Failure and cost bounds for Replica/EC.
 - Layout Generation, CAS Migration and Degraded Read.
 - Reopening conditions for small object Packing.
 
-[`optional/Verification Repair and Durability Proof.md`](optional/optional-calibration-repair-and-durability-certification.md) Expand only:
+[Verification Repair and Durability Proof](optional/optional-calibration-repair-and-durability-certification.md) Expand only:
 
 - Integrity chain of Fragment / Chunk / Object.
 - Scrub Coverage, Repair Safety and Repair Budget.

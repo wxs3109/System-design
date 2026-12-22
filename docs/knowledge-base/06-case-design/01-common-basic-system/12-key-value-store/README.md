@@ -10,6 +10,17 @@ The default learning path has three documents:
 
 Deep dives on demand: [LSM storage engine](optional/optional-lsm-storage-engine.md) and [Versioning and conflict resolution](optional/optional-versioning-and-conflict-resolution.md). Cross-region replication, transactions and secondary indexes stay in the [Parking Lot](PARKING-LOT.md).
 
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Scope](#functional-boundaries); [Service targets](#acceptable-nfr-design-assumptions) |
+| Estimation | [Replica operations and storage](01-key-value-store-the-main-line-of-progressive-design.md#2-estimates-that-change-decisions) |
+| API and Data Model | [Operations and versions](01-key-value-store-the-main-line-of-progressive-design.md#1-fix-the-external-contract-first); [Core model](#core-model) |
+| High-Level Architecture | [Coordination and replication](#target-architecture-map) |
+| Deep Dive | [Quorum reads and writes](01-key-value-store-the-main-line-of-progressive-design.md#6-pressure-latency-and-availability-vs-consistency--tunable-quorum); [Local storage](01-key-value-store-the-main-line-of-progressive-design.md#9-pressure-random-writes-on-disk--lsm-storage-engine) |
+| Trade-offs and Extensions | [Hot keys](01-key-value-store-the-main-line-of-progressive-design.md#10-pressure-hot-keys-and-noisy-tenants); [When to stop](01-key-value-store-the-main-line-of-progressive-design.md#12-where-to-stop) |
+
 ## Case portrait
 
 | Dimension | Focus |

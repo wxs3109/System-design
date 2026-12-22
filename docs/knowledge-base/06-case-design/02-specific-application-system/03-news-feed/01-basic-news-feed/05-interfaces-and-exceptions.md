@@ -1,4 +1,4 @@
-#Interfaces and exceptions
+# Interfaces and exceptions
 
 ## Posts
 
@@ -7,14 +7,14 @@
 
 This board does not support images, videos or editing posts.
 
-## focus on
+## Follow and unfollow
 
 - `POST /follows/{userId}`: Follow a user.
 - `DELETE /follows/{userId}`: Unfollow a user.
 
-## front page
+## Home feed
 
-- `GET /feed`: Read the current user's attention timeline.
+- `GET /feed`: Read the current user's Following Feed.
 - Optional query parameter `cursor` specifies the page turning position.
 - By default, 20 items are returned and the cursor of the next page is returned.
 
@@ -27,7 +27,7 @@ This board does not support images, videos or editing posts.
 - Repeated following will not generate multiple lines.
 - The same `Idempotency-Key` returns to the original Post when trying to post again.
 - When the same key carries different contents, `409 Conflict` is returned.
-- Returns an empty list instead of an error when there are no followers or posts to display.
+- Returns an empty list instead of an error when the reader follows nobody or there are no eligible posts.
 - The client can safely retry when the homepage fails to load.
 
 ## Simplify the convention

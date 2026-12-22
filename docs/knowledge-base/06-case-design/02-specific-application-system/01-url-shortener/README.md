@@ -10,6 +10,17 @@ The default learning path has three documents:
 
 Stop when the exercises pass. Short-code generation strategies and the disable / stale-cache window are deepened in [`optional/`](optional/); multi-Region writes, a full analytics product and custom domains stay in the [Parking Lot](PARKING-LOT.md).
 
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Scope](#2-functional-boundaries); [Service targets](#3-non-functional-assumptions) |
+| Estimation | [Code space and origin load](01-url-shortener-the-main-line-of-progressive-design.md#2-back-of-the-envelope-estimates-that-change-decisions) |
+| API and Data Model | [API](01-url-shortener-the-main-line-of-progressive-design.md#1-requirements-and-the-external-contract); [Data model](01-url-shortener-the-main-line-of-progressive-design.md#3-data-model) |
+| High-Level Architecture | [Create and redirect paths](#5-target-architecture-map) |
+| Deep Dive | [Code allocation](01-url-shortener-the-main-line-of-progressive-design.md#5-pressure-1--generating-unique-short-codes); [Edge caching and redirects](01-url-shortener-the-main-line-of-progressive-design.md#6-pressure-2--read-scale-and-hot-keys) |
+| Trade-offs and Extensions | [Click statistics](01-url-shortener-the-main-line-of-progressive-design.md#9-pressure-5--click-statistics-without-slowing-redirects); [Variations](02-url-shortener-review-and-practice.md#4-variations) |
+
 ## 1. Case portrait
 
 | Dimension | This case |

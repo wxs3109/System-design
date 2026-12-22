@@ -8,7 +8,18 @@ The default learning path only has three documents:
 2. [Progressive Design Mainline](./01-load-balancer-progressive-design-mainline.md): Continuous derivation from single agent to single Region L7 Load Balancer.
 3. [Review and Practice](./02-load-balancer-review-and-practice.md): Close-book reconstruction of the design and verification of mastery.
 
-Stop when you have completed the exercise. Health and configuration convergence, protocol and long connection boundaries are placed in [`optional/`](optional/); global entry, underlying forwarding implementation and complete product governance are placed in [Parking Lot](PARKING-LOT.md).
+Stop after the exercises. Optional: [Health status and configuration convergence](optional/optional-health-status-and-configuration-convergence.md) and [Protocol, long connection and affinity](optional/optional-protocol-long-connection-and-affinity.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.
+
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Learning contract](#1-learning-contract) |
+| Estimation | [Fleet capacity across zones](01-load-balancer-progressive-design-mainline.md#5-insufficient-capacity-of-a-single-machine-expand-to-cross-az-data-plane-fleet) |
+| API and Data Model | [Request and failure semantics](#3-minimum-external-contract); [Core model](#4-core-model) |
+| High-Level Architecture | [Proxy fleet and control plane](#5-target-architecture-map) |
+| Deep Dive | [Health and draining](01-load-balancer-progressive-design-mainline.md#3-endpoint-will-change-membership-health-and-draining) |
+| Trade-offs and Extensions | [Overload and retries](01-load-balancer-progressive-design-mainline.md#7-backend-slows-down-overload-cannot-be-solved-by-queuing-and-retrying); [When to stop](01-load-balancer-progressive-design-mainline.md#9-verify-and-stop) |
 
 ## 1. Learning Contract
 

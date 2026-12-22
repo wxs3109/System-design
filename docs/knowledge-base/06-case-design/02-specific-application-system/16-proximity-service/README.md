@@ -10,6 +10,17 @@ The default learning path has three documents:
 
 Deep dive on demand: [Spatial index comparison](optional/optional-spatial-index-comparison.md). Ranking by relevance, routing ETAs and global multi-region writes stay in the [Parking Lot](PARKING-LOT.md).
 
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Scope](#functional-boundaries); [Service targets](#acceptable-nfr-design-assumptions) |
+| Estimation | [Search traffic and index size](01-proximity-service-the-main-line-of-progressive-design.md#2-estimates-that-change-decisions) |
+| API and Data Model | [API](01-proximity-service-the-main-line-of-progressive-design.md#1-fix-the-contract); [Core model](#core-model) |
+| High-Level Architecture | [Nearby search and index updates](#target-architecture-map) |
+| Deep Dive | [Spatial cells](01-proximity-service-the-main-line-of-progressive-design.md#4-pressure-2-d-query-on-1-d-indexes--map-space-to-cells); [Choosing precision](01-proximity-service-the-main-line-of-progressive-design.md#5-pressure-uneven-density--precision-by-radius-and-result-count) |
+| Trade-offs and Extensions | [Moving objects](01-proximity-service-the-main-line-of-progressive-design.md#8-variation-moving-objects-drivers-friends-nearby); [Variations](02-proximity-service-review-and-practice.md#4-variations) |
+
 ## Case portrait
 
 | Dimension | Focus |

@@ -12,7 +12,7 @@ Prioritize areas that satisfy several of the following conditions:
 - They present a challenge specific to the prompt rather than a generic component found in any system.
 - The interviewer has shown explicit interest.
 
-For example, upload transcoding and distribution in a media system, fan-out in a feed, spatial indexing in a mapping system, and data durability in object storage usually deserve deeper treatment than the login service.
+For example, upload transcoding and distribution in a media system, [fan-out](../02-core-concepts/02-latency-throughput-and-tail-latency/06-case-study-and-design-checklist.md) in a feed (one post triggers writes to many followers’ feeds), spatial indexing in a mapping system, and data durability in object storage usually deserve deeper treatment than the login service.
 
 A useful transition is:
 

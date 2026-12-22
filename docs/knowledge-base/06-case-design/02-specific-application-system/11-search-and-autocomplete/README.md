@@ -20,7 +20,9 @@
 ## Acceptable NFR (Design Assumptions)
 
 - Peak 100,000 Query/s; ordinary keyword query P99 < 300 ms, Autocomplete P99 < 50 ms.
-- Relevance uses the NDCG@10 / Recall@K acceptance of the fixed Judgment Set, and the new version must not exceed the agreed regression threshold.
+- Compare index versions on the same queries and human relevance labels. Reject a version if either metric below drops beyond the agreed threshold.
+  - **Recall@K** measures coverage: relevant documents in the first K results divided by all known relevant documents for that query. Returning 3 of 5 in the first 10 gives Recall@10 = 60%.
+  - **Normalized discounted cumulative gain (NDCG)@10** measures order: give highly relevant documents more credit, discount lower positions, then divide the top-ten score by the best possible score for those labels. Moving the best match from tenth to first can raise NDCG without changing recall.
 - Ordinary document updates will be searchable within 5 minutes; deletions and permission revocation will disappear from the Search, Cache and Suggest paths within 60 seconds.
 - A single Shard timeout can return results with `partial=true`; Partial private results must not be returned when permission filtering fails.
 

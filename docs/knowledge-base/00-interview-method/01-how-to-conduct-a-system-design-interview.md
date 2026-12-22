@@ -27,7 +27,7 @@ This is not a waterfall process to follow mechanically. The interviewer may ask 
 | Phase | Suggested Time | Deliverable | Question That Must Be Answered |
 | --- | ---: | --- | --- |
 | Opening and requirements clarification | 0–5 minutes | Functional scope, non-functional goals, explicit assumptions | "What exactly are we designing?" |
-| Order-of-magnitude estimation | 5–8 minutes | Peak QPS, storage, and bandwidth ranges | "Where is the system under pressure?" |
+| Order-of-magnitude estimation | 5–8 minutes | Peak [queries per second (QPS)](../01-Back-of-the-Envelope/02-qps-and-peak-traffic-estimation.md), storage, and bandwidth ranges | "Where is the system under pressure?" |
 | APIs and data model | 8–13 minutes | Core interfaces, entities, and access patterns | "How does data enter and leave the system?" |
 | High-level architecture | 13–23 minutes | One complete end-to-end architecture diagram | "What is the simplest viable solution?" |
 | Critical-path deep dive | 23–37 minutes | Detailed solutions for one or two key problems | "How do we solve the genuinely difficult parts?" |
@@ -65,8 +65,9 @@ Keep this information visible in one corner of the whiteboard:
 ```text
 In scope: Upload, playback, metadata lookup
 Out of scope: Recommendations, advertising, comments
-Scale: 10M DAU, 100:1 read/write ratio, multi-region
-SLO: Highly available playback; eventual consistency is acceptable for metadata
+Scale: 10M daily active users (DAU), 100:1 read/write ratio, multi-region
+Service level objective (SLO): 99.9% of valid playback requests succeed each month
+Consistency: Metadata reads may briefly return old values after an update
 ```
 
 ### 4.4 Transition
@@ -85,7 +86,7 @@ Estimation is not an isolated arithmetic performance. Calculate only figures tha
 
 Every estimate should lead to an architectural conclusion:
 
-> Peak playback requests are several hundred times more frequent than uploads, and video egress bandwidth far exceeds metadata traffic. The playback path therefore needs a CDN, while post-upload transcoding is well suited to asynchronous processing.
+> Peak playback requests are several hundred times more frequent than uploads, and video egress bandwidth far exceeds metadata traffic. A [content delivery network (CDN)](../04-Infrastructure-Components/05-cdn-and-edge-delivery/README.md) can serve cached video near viewers, reducing traffic to the origin, while post-upload transcoding is well suited to asynchronous processing.
 
 The numbers need not be exact, but the units, orders of magnitude, and derivation must be internally consistent. If a figure does not change the solution, record the assumption and skip the calculation.
 
@@ -105,6 +106,8 @@ PUT  /uploads/{id}/parts     Upload a part
 POST /uploads/{id}/complete  Complete the upload (must be idempotent)
 GET  /videos/{id}            Retrieve metadata and the playback URL
 ```
+
+An [idempotent API](../02-core-concepts/06-idempotency-retry-and-deduplication/02-idempotent-api-and-external-side-effect.md) gives a retry the same business effect as one successful call. If the response is lost, retrying `complete` for the same upload must not publish a second video.
 
 While discussing the interfaces, annotate the following as needed:
 
@@ -222,7 +225,7 @@ Once the architecture is mostly complete, review it quickly from four directions
 
 ### 9.4 Observability and Security
 
-- Core SLIs: success rate, latency, backlog, and cache hit ratio.
+- Which [service level indicators (SLIs)](../07-security-and-observability/05-sli-slo-and-sla/01-choosing-slis-availability-latency-correctness-and-freshness.md) measure progress against the targets? For playback, compare the measured success rate with the 99.9% SLO.
 - How logs, metrics, and traces correlate one request.
 - Where authentication, authorization, encryption, and rate limiting occur.
 - Whether privacy, abuse prevention, or audit requirements apply.

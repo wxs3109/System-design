@@ -44,13 +44,13 @@ Repeated reading
 
 ## What is isolated?
 
-[`optional/Cache and source data boundary.md`](optional/optional-cache-and-source-data-boundaries.md) Only reserved:
+[Cache and source data boundary](optional/optional-cache-and-source-data-boundaries.md) Only reserved:
 
 - Deleting the Cache after submitting the Source still has a stale window.
 - Late Fill timeline.
 - Upgrade conditions for Conditional Fill, Version Floor and reliable failure.
 
-[`optional/Shard Migration and Hotspots.md`](optional/optional-shard-migration-and-hotspots.md) Only reserved:
+[Shard Migration and Hotspots](optional/optional-shard-migration-and-hotspots.md) Only reserved:
 
 - Selection boundaries for Logical Partition, Consistent Hashing and Rendezvous.
 - Client / Proxy Routing。

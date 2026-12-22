@@ -1,4 +1,4 @@
-#case design
+# Case Design
 
 This catalog trains transferable System Design thinking through specific cases, rather than copying mature products or writing complete product specifications.
 
@@ -9,6 +9,14 @@ The general granularity principle is:
 > Enter the core learning path only if it changes architectural choices, correctness invariants, dominant capacity bottlenecks, fault semantics, or external contracts.
 
 The rest goes into Optional, Reference or Parking Lot.
+
+## Before your first case
+
+You do not need all of Stage 07 first. Follow one request through the [API Gateway](01-common-basic-system/02-api-gateway/03-request-processing-and-security-policy.md) and distinguish three questions:
+
+- **Who is calling, and may they do this?** [Authentication](../07-security-and-observability/01-authentication-and-authorization/01-identities-sessions-and-tokens.md) verifies a session or token. [Authorization](../07-security-and-observability/01-authentication-and-authorization/04-authorization-models-tenant-isolation-and-audit.md) checks the action against the actual resource and tenant. A valid login alone does not grant access to a report.
+- **Where did the time go?** A span times one step. [Trace Context](../07-security-and-observability/04-logs-metrics-and-tracing/03-distributed-tracing-and-context-propagation.md) carries a trace ID and the calling span's ID across service calls or queue messages so you can connect the steps. It is not proof of identity. Correlate logs by trace ID, never by logging credentials.
+- **Are users getting the promised result?** Reuse the [Stage 02 reliability definitions](../02-core-concepts/01-availability-reliability-and-scalability/README.md): measure the fraction of valid requests that succeed within the latency limit (SLI), then set a target and window (SLO). [Alert](../07-security-and-observability/06-alerting-and-incident-response/01-alerting-on-symptoms-and-alert-fatigue.md) when user impact calls for action.
 
 ## 1. Goals and non-goals
 
@@ -45,7 +53,24 @@ Classified according to the main responsibilities of the system, not according t
 - The general-design-patterns section illustrates recurring call and data paths across systems.
 - The case-design section forms an end-to-end reasoning loop around a design object.
 
-When the case requires common concepts, existing knowledge should be linked instead of recreating an encyclopedia for each directory.
+### Choose a case by reading path
+
+Start with a **full** case: it has a worked mainline and practice, or a multi-part walkthrough. A **partial** case develops parts of the design but lacks the full path. A **skeleton** is an outline of questions, not a worked solution. Use partial cases and skeletons as optional prompts rather than prerequisites.
+
+| Category | Reading path | Cases |
+|---|---|---|
+| Basic | Full | [Load Balancer](01-common-basic-system/01-load-balancer/), [Distributed Cache](01-common-basic-system/03-distributed-cache/), [Rate Limiter](01-common-basic-system/04-rate-limiter/), [Object Storage](01-common-basic-system/05-object-storage/), [Job Scheduler](01-common-basic-system/06-job-scheduler/) |
+| Basic | Full | [Notification System](01-common-basic-system/07-notification-system/), [Search Autocomplete](01-common-basic-system/08-search-autocomplete/), [Web Crawler](01-common-basic-system/09-web-crawler/), [Metrics Monitoring](01-common-basic-system/10-metrics-monitoring/), [Key-Value Store](01-common-basic-system/12-key-value-store/) |
+| Basic | Partial | [API Gateway](01-common-basic-system/02-api-gateway/), [Message Queue / Event Stream](01-common-basic-system/11-message-queue-event-stream/) |
+| Application | Full | [URL Shortener](02-specific-application-system/01-url-shortener/), [Pastebin](02-specific-application-system/02-pastebin/), [News Feed](02-specific-application-system/03-news-feed/), [Chat](02-specific-application-system/04-chat-system/) |
+| Application | Full | [File Sync](02-specific-application-system/07-file-sync/), [Ticket Booking](02-specific-application-system/08-ticket-booking/), [Proximity Service](02-specific-application-system/16-proximity-service/), [Leaderboard](02-specific-application-system/17-leaderboard/) |
+| Application | Partial | [Video Streaming](02-specific-application-system/05-video-streaming/) |
+| Application | Skeleton | [Maps & Navigation](02-specific-application-system/06-maps-navigation/), [Payment Processing](02-specific-application-system/09-payment-processing/), [Ride Dispatch](02-specific-application-system/10-ride-dispatch/), [Search & Autocomplete](02-specific-application-system/11-search-and-autocomplete/) |
+| Application | Skeleton | [Collaborative Editor](02-specific-application-system/12-collaborative-editor/), [Ads / Clickstream Analytics](02-specific-application-system/13-ads-clickstream-analytics/), [E-commerce Orders](02-specific-application-system/14-ecommerce-order-system/), [Recommendations](02-specific-application-system/15-recommendation-system/) |
+| Platform | Full | [Multi-tenant Data Platform](03-platform-system/01-multi-tenant-data-platform/) |
+| Platform | Skeleton | [Declarative Resource Control](03-platform-system/02-declarative-control-platform/), [Serverless / Developer Platform](03-platform-system/03-serverless-developer-platform/) |
+
+For example, to practice prefix suggestions, use the full **Basic** case, not the broader **Application** search outline.
 
 ## 3. Pressure-driven progressive mainline
 
@@ -92,18 +117,12 @@ A detail must meet at least one of the following before entering the core layer:
 
 Full fields, algorithm code, product feature matrices, and general production governance generally do not belong to the core layer. Security and observability will still need to address minimum contracts, but will not expand into independent platforms unless they are the dominant issues in the current case.
 
-The default document structure is:
+### What to read inside a case
 
-```text
-README.md # Learning Contract, Scope, Contract, Architecture Map and Completion Conditions
-01-Progressive Design Mainline.md # The only must-read knowledge mainline
-02-Review and practice.md # Closed book derivation and acceptance
-optional/ # 0–3 elective puzzles
-PARKING-LOT.md # Non-current scope and real reopening conditions
-REVIEW.md # Granularity and reconstruction review of this case
-```
-
-The number of files is not a hard requirement, but the default path must be clear, and Optional must not become an implicit must-read.
+- **Core:** start with `README.md` for scope and assumptions, then read the numbered design mainline. For multi-part cases, follow the reading order in the case README.
+- **Practice:** close the design and try `02-*-review-and-practice.md` where present. This is a learner exercise, not the editorial review.
+- **Optional:** `optional/` and `optional-*.md` explore individual trade-offs. Skip them on the first pass.
+- **Reference only:** `REVIEW.md` and `*-audit-report.md` document editorial decisions; `PARKING-LOT.md` records deferred questions and when to revisit them. None is a required lesson.
 
 ## 5. Minimum acceptance of core layer
 

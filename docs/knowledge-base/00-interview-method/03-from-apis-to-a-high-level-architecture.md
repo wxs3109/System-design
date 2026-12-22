@@ -79,7 +79,7 @@ Access patterns and quality attributes should drive storage choices:
 
 One way to explain the choice is:
 
-> This path primarily performs point lookups by ID and permits brief eventual consistency after a write, so I need a primary store that supports horizontal partitioning. Search has a different access pattern, so I will build a separate index asynchronously rather than make the primary database handle full-text queries.
+> Start with one primary database indexed by `item_id`. If projected writes exceed what one machine can sustain, [partition the rows across machines](../02-core-concepts/08-partition-sharding-and-hotspot/01-when-is-sharding-needed.md) by a hash of `item_id` so each ID lookup still reaches one shard. Search can lag behind writes by a few seconds, so I can update a separate full-text index asynchronously.
 
 ## 4. Draw the Smallest Working High-Level Architecture
 
@@ -126,7 +126,7 @@ Explain step by step:
 5. Whether stale data is acceptable.
 6. How the request degrades after a dependency times out.
 
-Do not stop after saying, "Add a cache to improve performance." Specify the cache key, value, TTL, invalidation method, and miss path.
+Do not stop after saying, "Add a cache to improve performance." Specify the cache key, value, time to live (TTL, how long the entry remains valid without a refresh), invalidation method, and miss path.
 
 ## 6. Validate the Architecture with Estimates
 
@@ -152,7 +152,7 @@ Explain the following at critical boundaries:
 - How replica lag affects users.
 - Whether requests fail, queue, or degrade when a dependency is unavailable.
 
-For example, if a database write and message publication must remain consistent, propose a transactional outbox. There is no need to explain every implementation detail immediately, but the dual-write risk must be recognized.
+A crash after the database commit but before publication can lose the event. A [transactional outbox](../02-core-concepts/05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md) saves the item and a pending event in the same database transaction. A background worker publishes the event and retries on failure, so consumers must tolerate duplicates.
 
 ## 8. Common Mistakes
 

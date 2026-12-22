@@ -47,7 +47,8 @@ messages     partition key: conversation_id   clustering: seq
 conversations (conversation_id, type, member_count, last_seq)
 members      (conversation_id, user_id, role, joined_seq, left_seq?)  + index user_id → conversations
 user_inbox   (user_id, conversation_id, last_seq, last_preview)  -- for the chat list
-cursors      (device_id, conversation_id, received_seq), (user_id, conversation_id, read_seq)
+cursors      (user_id, device_id, conversation_id, received_seq, device_read_seq)
+user_reads   (user_id, conversation_id, read_seq)  -- max reported read across devices
 dedup        (conversation_id, sender_device, client_msg_id) → seq, TTL 24 h
 ```
 
@@ -123,10 +124,12 @@ Devices go offline for seconds (tunnel) or days. A user has three devices. Pushi
 
 **Mechanism: cursor-based sync from the conversation log.**
 
-- Each device keeps `received_seq` per conversation.
+- Each device advances `received_seq` only through the last contiguous message stored locally. Its `device_read_seq` records how far the user has read on that device. Apply receipts with `max(old, reported)` so a delayed receipt cannot move a cursor back.
 - On reconnect, the client sends `SYNC` with its per-conversation cursors, or a single `inbox_version` it last saw; the server compares with `user_inbox.last_seq` and returns only conversations with new messages; the client then pages `messages WHERE conv = ? AND seq > cursor` with [cursor pagination](../../../02-core-concepts/10-time-ordering-and-unique-id/04-stable-ordering-and-cursor-pagination.md).
 - Real-time pushes and catch-up use the same `seq`, so duplicates are ignored by the client (it already has that `seq`).
 - A new device starts with an empty cursor and loads recent history on demand.
+
+**Example:** the phone received through 42 and read through 40. The laptop received and read through 45. The sender sees 45 as read, and the user-level cursor clears the unread badge on both devices. The phone still syncs from 42, not 45, or it would skip messages 43–45. If only a shared unread badge is needed, keep the user read maximum without persisting individual device read positions.
 
 **Push notifications:** if a recipient has no connected device (registry miss), the Fan-out worker sends a notification through the platform push services (APNs, FCM). Push is best effort and may be delayed or collapsed by the platform; it only wakes the app, which then syncs. The message content in the notification may be omitted for privacy.
 

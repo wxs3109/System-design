@@ -82,13 +82,11 @@ The goal of these measures is not to prevent the Cache from ever missing, but to
 
 ### Stale Write overwrites the new value
 
-Request A pauses after reading the old version; request B completes the write and updates the cache; then A fills the old value back into the cache. Optional processing includes:
+Request A reads version 7 from the database and pauses. B commits version 8 and updates the cache. If A now fills the cache unconditionally, it replaces version 8 with version 7.
 
-- Only delete the write path and refill the read path to shorten the competition window;
-- Value carries the source data version and only allows newer versions to be overwritten;
-- Correctness-sensitive data is not cached or verified every time back to the authoritative source.
-
-Don't just rely on complex deletion timing to claim "never read old". If there are no provable sequence guarantees, a stale window should still be built into the contract.
+- For each key, store the source version with the value. Compare and write atomically: replace an existing entry only if the incoming version is newer. A's version 7 must lose to version 8.
+- If B deletes the key instead, there is no version left to compare. A can still fill the empty cache with version 7. To reject that fill, retain a minimum acceptable version through the race, or explicitly allow a stale window.
+- If stale data would violate a business rule, bypass the cache or verify the result against the authoritative source.
 
 ## 6. Failure, Fallback and Recovery
 
@@ -97,7 +95,7 @@ Don't just rely on complex deletion timing to claim "never read old". If there a
 | Cache timeout | Unknown result, not an explicit miss | Fast-fail cache call; bounded Database Fallback or downgrade |
 | A large number of Key failures | Miss and database QPS increase at the same time | Request Coalescing, Database Fallback Rate Limiting, returning old values ​​or non-critical data degradation |
 | Database slows down | Authoritative Read requests pile up | Limit concurrency; cannot be masked with infinite cache retries |
-| The invalidation action fails | The old value may still be read after the write is successful | TTL is used as an upper bound; reliable asynchronous invalidation or version verification is only introduced when really necessary |
+| Invalidation fails | Readers may see the old value after a successful write | A fixed TTL limits the lifetime of one fill, not the time since the write. Account for late fills or verify the source version. |
 | All Cache is lost | Cold start, hit rate is close to zero | Step by step Cache Pre-warming, prioritize hot spots, protect the database |
 | Permissions or deletion have changed | Old objects are still cached | Shorten the TTL of sensitive data, do authority checks when reading, and clarify the upper limit of invisibility |
 

@@ -49,7 +49,7 @@ Each break is one pressure below.
 
 ### Mechanism: chunking, direct upload, commit after blocks
 
-Split files into blocks (fixed 4 MB in the basic version). Each block is identified by its SHA-256 hash. Upload flow:
+Split files into blocks (fixed 4 MB in the basic version). Each block is identified by its SHA-256 hash. A **manifest** lists these hashes in file order, including repeated blocks. Negotiate with metadata first: send the manifest, upload only missing blocks, then retry the same commit. Until it succeeds, other devices still read the previous version.
 
 ```mermaid
 sequenceDiagram
@@ -114,7 +114,7 @@ Why this is right: the journal is the single ordered source; the file table is a
 2. After a commit, the metadata service publishes `namespace X advanced to journal_id J` to a change-event bus (outbox from the same transaction so no event is lost; see [Reliable Event Publishing Path](../../../05-general-design-patterns/03-reliable-event-publishing-path/README.md)).
 3. Notification servers subscribed to X tell every waiting device "changes available"; the device then calls `ListChanges` itself.
 
-The notification carries no data and no permission-sensitive content, so losing or duplicating one is harmless: the cursor is the truth, and the next long-poll timeout causes a check anyway. That makes notification a best-effort, horizontally scalable layer (~1,000 nodes for 100M connections). Long-poll is not free: re-arming 100M connections every ~60 s is ~1.7M requests/s. The difference from polling is that these are answered in memory by notification servers comparing cursors with the latest journal ID per namespace, not by metadata DB reads; holding requests longer or using WebSockets cuts the re-arm rate further. WebSockets work equally well; long-poll is simpler through proxies and mobile networks. Mobile apps in the background rely on push notifications from the OS and sync on wake.
+The notification carries no data and no permission-sensitive content, so losing or duplicating one is harmless: the cursor tracks progress. Recheck on long-poll timeout and periodically call `ListChanges` from the saved cursor with jitter, even if no notification arrives. This slower check also covers a stale notification server. That makes notification a best-effort, horizontally scalable layer (~1,000 nodes for 100M connections). Long-poll is not free: re-arming 100M connections every ~60 s is ~1.7M requests/s. The difference from polling is that these are answered in memory by notification servers comparing cursors with the latest journal ID per namespace, not by metadata DB reads; holding requests longer or using WebSockets cuts the re-arm rate further. WebSockets work equally well; long-poll is simpler through proxies and mobile networks. Mobile apps in the background rely on push notifications from the OS and sync on wake.
 
 Freshness: commit → event bus → notification → `ListChanges` ≈ 1–3 s typical, within the 10 s P99 target.
 

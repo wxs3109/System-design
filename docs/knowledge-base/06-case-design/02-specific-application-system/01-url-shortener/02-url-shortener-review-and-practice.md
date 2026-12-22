@@ -13,7 +13,7 @@ This article adds no new knowledge. Read the [main line](01-url-shortener-the-ma
 | 20–28 | Code generation | Compare hash-truncate / random / counter ranges; pick counter ranges with permutation or random + conditional insert; aliases via conditional insert |
 | 28–36 | Read scaling | Cache-Aside, Negative Cache, single-flight, in-process LRU, CDN; 301 vs 302 |
 | 36–40 | Storage scaling | Shard by code; owner index separate; no cross-shard transactions |
-| 40–44 | Disable + stats + abuse | 60 s bound per layer; deny list; async click log; rate limits and safety check |
+| 40–44 | Disable + stats + abuse | 60 s shared across layers; deny list; async click log; rate limits and safety check |
 | 44–45 | Wrap-up | Name what you did not build and the signal that would add it |
 
 ## 2. Follow-up questions with model answers
@@ -24,11 +24,11 @@ This article adds no new knowledge. Read the [main line](01-url-shortener-the-ma
 
 **Can people guess other users' links?** With sequential IDs, yes. Apply a keyed bijective permutation (or use random codes) and add a Negative Cache plus per-client 404 rate limits. Codes are still not secrets; private content needs authentication, not obscurity.
 
-**301 or 302?** 302 by default: browsers re-ask every time, so disables and stats work. 301 saves origin traffic but browsers may cache it for a long time and a cached copy cannot be revoked.
+**301 or 302?** 302 with `max-age=0, must-revalidate` by default: browsers check again, but CDN hits still need edge logs for stats. 301 saves origin traffic but browsers may cache it for a long time and a cached copy cannot be revoked.
 
-**A celebrity posts a link and it gets 200 k clicks/s.** The CDN absorbs most of it with a 60 s max-age; in-process LRU covers the rest; single-flight keeps database reads to one per miss window. Distributed cache key replication only if a single shard still saturates.
+**A celebrity posts a link and it gets 200 k clicks/s.** The CDN absorbs most of it with up to 60 s of shared freshness; in-process LRU covers the rest; single-flight keeps database reads to one per miss window. Distributed cache key replication only if a single shard still saturates.
 
-**How do you delete a malicious link quickly?** Write `DISABLED` to the primary, delete the cache key (twice), purge the CDN, and publish the code to the deny list every redirect instance checks. The deny list guarantees 60 s; the rest makes it fast.
+**How do you delete a malicious link quickly?** Write `DISABLED` to the primary, delete the cache key (twice), purge the CDN, and publish the code to the deny list every redirect instance checks. Bound deny-list lag plus edge freshness to 60 s total. If freshness cannot be established, check the primary or fail closed.
 
 **Why can a just-created link return 404?** Its code may have been probed earlier and negatively cached; the create path deletes the negative entry. A CDN that cached the 404 needs a short negative TTL too.
 

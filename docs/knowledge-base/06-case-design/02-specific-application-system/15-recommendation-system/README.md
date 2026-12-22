@@ -35,6 +35,16 @@ The focus is on how to combine multiple candidates and features with different d
 - Not responsible for content production, social graph or search indexing itself; they are candidate sources or relied upon.
 - Ad bidding, budget consumption and billing accuracy are not incorporated into this case.
 
+## A minimal request and feedback loop
+
+Suppose `GET /recommendations?limit=10` has a 100 ms deadline. Assign the user to a stable experiment group before serving and record the assignment with a request ID.
+
+1. **Retrieve (30 ms).** Fetch up to 50 items from followed authors and 50 trending items in parallel. Merge by item ID. If one source times out, use the other.
+2. **Fetch features (20 ms).** Batch-read item age and the user's recent topic counts. These inputs are *features*. Ignore stale counts or skip personalization when consent is absent.
+3. **Rank (20 ms).** Prefer items in recently viewed topics, breaking ties by recency. If ranking fails, use the trending list in its existing order.
+4. **Serve (30 ms).** Check current visibility and policy even on fallback. Return up to ten eligible items; omit items whose eligibility is unknown. Log the ordered IDs, rule version and fallback reason.
+5. **Learn asynchronously.** Log an exposure only when an item is shown. Join clicks to exposures by request and item ID, deduplicate by event ID, and update topic counts for later requests where consent allows. Compare clicks per exposure between groups alongside latency and fallback rate. A returned but unseen item is not a negative example.
+
 ## Must answer main chain
 
 ### 1. Candidate Generation

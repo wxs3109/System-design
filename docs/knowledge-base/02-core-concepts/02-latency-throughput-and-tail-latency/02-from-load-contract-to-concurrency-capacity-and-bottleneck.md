@@ -27,11 +27,13 @@ If the peak factor is 4, the inlet peak is about 28,000 QPS. This result is stil
 
 ## Calculate the number of requests and the number of bytes at the same time
 
-A slow request rate can also drain the network. For example, the peak value is 28,000 QPS and the average response is 80 KiB:
+At 28,000 requests/s with an average response of 80 KiB, convert [binary size units](../../01-Back-of-the-Envelope/01-commonly-used-orders-of-magnitude-and-unit-conversions.md) to bytes before calculating network bandwidth:
 
 $$
-B_{out}=28{,}000\times80\text{ KiB} \approx 2.14\text{ GiB/s} \approx 17.2\text{ Gbit/s}
+B_{out}=28{,}000\times80\times1{,}024\text{ B/s}=2{,}293{,}760{,}000\text{ B/s}\approx2.14\text{ GiB/s}
 $$
+
+Network rates use decimal gigabits. Multiply bytes by 8 and divide by $10^9$ to get **18.35 Gbit/s** of payload before protocol overhead.
 
 In turn, small requests may be dominated by TLS, serialized, or random IOPS. Each key component is estimated separately:
 
@@ -50,13 +52,13 @@ $$
 L=\lambda W
 $$
 
-If the entrance is 20,000 requests/s and the average end-to-end time is 200 ms, then the average time is about:
+At 20,000 requests/s and an average end-to-end latency of 200 ms, the average number of requests in flight is:
 
 $$
 20{,}000\times0.2=4{,}000
 $$
 
-requests in progress. If the dependency slows down to 1 s, even if the QPS remains unchanged, approximately 20,000 request slots will be occupied. Exhausting connections, memory, and threads first exacerbates queuing, which is why slow dependencies can bring down upstream.
+If end-to-end latency rises to 1 s at the same throughput, approximately 20,000 request slots will be occupied. Exhausting connections, memory, and threads first exacerbates queuing, which is why slow dependencies can bring down upstream.
 
 Little's law requires approximate stability within the observation window; when the queue continues to grow, the input rate and completion rate are not equal, and it cannot be used to cover up overload. Capacity protection should also not only configure concurrency by average latency, but also combine tails, maximum request sizes, and acceptable memory limits.
 

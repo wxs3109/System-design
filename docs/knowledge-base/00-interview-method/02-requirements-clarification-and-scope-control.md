@@ -71,6 +71,8 @@ Non-functional requirements describe how well the system must operate. Do not me
 | Security and privacy | Does the system handle payments, identity, or sensitive data? |
 | Geography | Is the system single-region or global? Are there data-residency requirements? |
 
+[P95 and P99](../02-core-concepts/02-latency-throughput-and-tail-latency/01-metrics-definition-and-correct-measurement.md) are latency percentiles. A P99 target of 300 ms means at least 99% of requests on that path should finish within 300 ms over the measurement window, even if the average looks much faster.
+
 A common way to express a tradeoff is:
 
 > For this read path, I will prioritize low latency and availability and accept eventual consistency on the order of seconds. However, create operations require durable persistence: once success is returned, the data must not be lost.

@@ -10,13 +10,14 @@ Clarify first:
 
 - **Reserved seating or general admission?** Both. Reserved seating means a specific row is contended; general admission (GA) is a counter. The core mechanism is the same conditional update.
 - **Do buyers get time to pay?** Yes: a hold with TTL. That decision creates most of the state machine.
-- **What does "sold" mean?** Payment captured and the seat marked `SOLD` with an order; the ticket document is issued after, asynchronously.
+- **What does "sold" mean?** Inventory marks a seat `SOLD` to one order. Only after payment capture and seat assignment are both confirmed can the order become `Confirmed` and issue tickets asynchronously.
 - **What is the hot case?** One 50,000-seat show with 2,000,000 people arriving at on-sale time. Everything else is easy.
 
 ## 2. Estimates that change decisions
 
 | Quantity | Calculation | Result | Decision it forces |
 |---|---|---|---|
+| Normal traffic | Assume 10M daily visitors × 10 reads/day and 100 reads per booking write | ~1,160 reads/s and ~12 writes/s on average | Cache browsing independently; these averages cannot size an on-sale burst |
 | Demand vs supply | 2M arrivals, 50k seats, ~2.5 seats/order | ~20,000 orders can succeed; ~99% of arrivals will not get tickets | Fairness and honest "sold out" matter more than raw throughput; most traffic must be turned away cheaply |
 | Reads | 2M users refreshing seat map every few seconds | ~1M QPS on one event | Availability must come from a cache / read model and CDN; the inventory DB cannot serve it |
 | Uncontrolled holds | Everyone clicks at T+0 | ~100k hold attempts/s, mostly on the best few thousand seats | Contention, not throughput, is the problem; admission control is required |
@@ -27,6 +28,8 @@ Clarify first:
 Key insight to say aloud: the inventory core handles only thousands of writes/s per event; the design's job is to make sure only that much reaches it. Note that 2,000 admissions/min is only ~35 buyers/s, i.e. ~100–200 seat writes/s including retries on taken seats, far below the shard ceiling. The rate is set by how fast the seats can usefully be sold (20,000 orders in 10–20 min) and by keeping hold contention low, not by raw write capacity; that headroom is what lets a failover or retry burst be absorbed.
 
 ## 3. API and data model
+
+`GET /events/{id}/seats` reads availability. `POST /holds` takes the event and seat IDs; `POST /bookings` takes the resulting `hold_id` and creates an order for the authenticated holder. Require a separate idempotency key for each write and reuse it on retries.
 
 ```text
 seat_inventory(event_id, seat_id, state, hold_id, hold_expires_at, order_id, version)
@@ -60,12 +63,12 @@ Make the check and the write one atomic statement:
 UPDATE seat_inventory
 SET state = 'HELD', hold_id = :h, hold_expires_at = now() + interval '5 minutes', version = version + 1
 WHERE event_id = :e AND seat_id IN (:s1, :s2, :s3)
-  AND (state = 'AVAILABLE' OR (state = 'HELD' AND hold_expires_at < now()));
+  AND (state = 'AVAILABLE' OR (state = 'HELD' AND hold_expires_at <= now()));
 -- succeed only if affected rows = 3, otherwise roll back the transaction
 ```
 
 - Multi-seat holds are all-or-nothing in one transaction on one shard (all seats of an event live together).
-- An expired hold can be taken over directly by the condition, without waiting for a cleanup job.
+- Once a hold expires, another buyer can reserve the seat without waiting for cleanup. A late payment [cannot authorize ticket issuance under the expired hold](README.md#5-core-invariants), even if no one else has claimed the seat.
 - For GA: `UPDATE ga_inventory SET held = held + :n WHERE event_id=:e AND section_id=:s AND held + sold + :n <= total`.
 
 Alternatives:
@@ -73,6 +76,7 @@ Alternatives:
 | Option | Cost |
 |---|---|
 | `SELECT ... FOR UPDATE` then update | Also correct; holds row locks across a round trip, worse under contention |
+| Optimistic update with `WHERE version = :seen` | Avoids locking during the read, but many buyers retry on a hot seat. Check availability too. Neither this nor a pessimistic row lock replaces a timed reservation during checkout. |
 | Distributed lock (Redis) per seat | Adds a second source of truth; lock expiry during a GC pause can double-sell unless the DB write is still conditional (fencing). If the DB write is conditional anyway, the lock is redundant |
 | Serializable isolation | Correct, but retries explode under contention |
 
@@ -101,6 +105,8 @@ Cost: a 5-minute TTL locks ~15,000 seats at peak that may never sell; shorter TT
 
 ### Mechanism: order state machine with idempotency and reconciliation
 
+The diagram shows **immediate capture**: `Paid` proves a charge, not ownership. The authorize-first variant below avoids most refunds.
+
 ```mermaid
 stateDiagram-v2
     [*] --> PendingPayment: CreateOrder from valid hold
@@ -112,8 +118,8 @@ stateDiagram-v2
     PaymentUnknown --> PaymentFailed: query says no charge
     PaymentFailed --> PendingPayment: retry within hold
     PendingPayment --> Expired: hold TTL passed
-    Paid --> Confirmed: seats SOLD conditionally
-    Paid --> RefundPending: seats no longer held
+    Paid --> Confirmed: all seats secured conditionally
+    Paid --> RefundPending: cannot secure all seats
     RefundPending --> Refunded
     Confirmed --> Issued: tickets generated
     Issued --> Cancelled: refund policy
@@ -122,9 +128,10 @@ stateDiagram-v2
 Rules:
 
 - `order_id` is created before calling the provider. Each payment **attempt** gets a key derived from it (`order_id:attempt_n`), stored on the order before the call. A double click or a timeout retry reuses the current attempt's key, so the provider charges at most once (invariant 4). A new attempt number is allowed only after the previous attempt is definitively `PaymentFailed` (declined); reusing the old key would just replay the cached decline, and a new key while the old outcome is unknown risks a double charge.
-- Prefer **authorize then capture**: authorize the card, convert hold → `SOLD`, then capture. If the seat conversion fails, void the authorization instead of refunding a capture.
+- Prefer **authorize then capture**: authorize the card, convert hold → `SOLD`, then capture. If the seat conversion fails, void the authorization. If capture times out, keep the seats assigned and query the original attempt. Release them only on definitive failure; never issue on authorization alone.
 - On timeout, the order goes to `PaymentUnknown`, the buyer sees "processing", and a worker queries the provider by idempotency key. Never charge again blindly.
-- **Payment succeeded after hold expired** (window 3): try to re-acquire the same seats conditionally (they may still be free). If they were sold to someone else, the authorization is voided (or, if already captured, the order goes to `RefundPending` and is refunded automatically) and the buyer gets an apology, never a second sale of the seat. Keeping a short **grace extension** on holds while payment is in flight makes this rare: the extension is a conditional update on the seat rows themselves (`hold_id=:h AND hold_expires_at > now()` → push `hold_expires_at` by, say, 2 minutes), because the seat row, not the order, is what the takeover condition reads.
+- **Expiry race:** in one inventory transaction check the order's buyer, hold ID and unexpired deadline against the database clock for every seat. An expired hold never authorizes a sale. A late success may still complete **only** if a fresh conditional acquisition of the exact set succeeds under section 5. If another buyer holds even one seat or has bought it, roll back the whole acquisition and void the authorization or automatically refund a capture. On replay, seats already sold to this order count as success, not a reason to refund.
+- A short **grace extension** while payment is in flight makes this rare: the extension is a conditional update on the seat rows themselves (`hold_id=:h AND hold_expires_at > now()` → push `hold_expires_at` by, say, 2 minutes), because the seat row, not the order, is what the takeover condition reads.
 - The order DB writes state changes and an outbox row in one transaction; the event bus publishes `OrderConfirmed` for ticket issuance and the read model. See [Reliable Event Publishing Path](../../../05-general-design-patterns/03-reliable-event-publishing-path/README.md).
 - **Reconciliation** runs continuously: compare provider settlement reports with orders. Any captured payment without `Confirmed`/`Refunded` is a defect to fix (invariant 5). See [DLQ, Replay, Reconciliation and Verification](../../../02-core-concepts/06-idempotency-retry-and-deduplication/04-dlq-replay-reconciliation-and-verification.md).
 
@@ -136,8 +143,8 @@ This is a Saga: local steps (hold, order, sold) plus remote steps (authorize, ca
 
 - Event pages, images and static seat map geometry from the CDN.
 - Seat **availability** comes from a read model (for example an in-memory cache keyed by event and section, holding a compact bitmap of available seats) updated from inventory change events and a periodic snapshot. 50,000 seats is ~6 KB as a bitmap, so the whole event fits in memory on every read node.
-- Availability is allowed to be stale by a few seconds. The truth is the conditional update: a buyer who clicks a seat that just went is told `UNAVAILABLE` and shown fresh availability.
-- Search and listing are a separate index, eventually consistent.
+- Admitted buyers poll the cached map every few seconds; availability may be that stale. The truth is the conditional update: a buyer who clicks a seat that just went is told `UNAVAILABLE` and shown fresh availability.
+- Search and listing use a separate, eventually consistent index such as Elasticsearch.
 
 Cost: users sometimes see a seat that is gone; this is the explicit trade for serving 1M QPS from cache. See [Read Scaling and Derived Read Model](../../../05-general-design-patterns/02-read-scaling-and-derived-read-model/README.md).
 

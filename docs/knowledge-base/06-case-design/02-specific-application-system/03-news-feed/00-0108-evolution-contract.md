@@ -14,11 +14,13 @@ This contract prevents unauthorized changes to product functions during internal
 6. New followers do not make up for historical posts;
 7. Deleted Posts and content whose follow-up period has ended are not visible.
 
+The Following Feed contains only posts from **other users the reader follows**. Self-follow is not allowed, so the author sees the published post in the create response, not automatically in their home feed. If the product instead promises immediate self-visibility, merge the author's recent committed posts on read, check deletion and the same paging boundary, and deduplicate by `post_id`. That extra read is not part of versions 01–08.
+
 ## Explicitly not supported
 
 01–08 Does not support Like, Reply, Repost, Quote, Bookmark, pictures, videos, recommendations, searches, advertisements, private messages, and live broadcasts.
 
-Like was first added in the rich media and interactive version in 2009. It is not a scaling issue with 01–08 and should not appear in Service, Store, API, or architecture diagrams for these versions.
+Like was first added in the rich media and interactive version in version 09. It is not a scaling issue with 01–08 and should not appear in Service, Store, API, or architecture diagrams for these versions.
 
 ## Fixed external API
 
@@ -27,7 +29,7 @@ Like was first added in the rich media and interactive version in 2009. It is no
 | Post | `POST /posts` |
 | Delete post | `DELETE /posts/{id}` |
 | Follow | `POST /follows/{userId}` |
-| Unlock | `DELETE /follows/{userId}` |
+| Unfollow | `DELETE /follows/{userId}` |
 | Home | `GET /feed` |
 
 Internal storage, events, and workers can change, and client API paths and product semantics remain the same.

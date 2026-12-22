@@ -18,9 +18,9 @@ The unit of throughput needs to match the resource: APIs look at requests/s, str
 
 ## Why we must look at distribution
 
-Assuming 99 requests take 10 ms and 1 request takes 5 s, the average is about 60 ms. This average neither describes the majority of requests nor masks severe waits for 1% of users.
+If 99 requests take 10 ms each and one takes 5 s, the average is about 60 ms. It overstates the wait for most requests and hides the 5-second delay for the slowest 1%.
 
-Quantile $P_k$ means that approximately $k%$ of samples do not exceed this value. Common uses:
+The percentile $P_k$ is the value at or below which approximately $k\%$ of samples fall. Common uses:
 
 - P50: Typical requests;
 - P95: Common slow requests;

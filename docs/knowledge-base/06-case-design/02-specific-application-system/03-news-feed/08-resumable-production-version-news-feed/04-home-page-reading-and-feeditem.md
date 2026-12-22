@@ -4,7 +4,7 @@
 
 The third version still needs to query Follow every time it reads the homepage, and then connects the Posts of multiple authors. As users and following relationships grow, candidate authors, the number of Posts, and cross-shard reads will all increase.
 
-Version 5 began pre-generating FeedItems, moving most calculations from the synchronous read path to the asynchronous write path. This version retains the FeedItem of ordinary authors and adds an Author Timeline pull path for Celebrity Account.
+Version 05 began pre-generating FeedItems. Version 06 added reads from the Author Timeline for celebrity posts. Version 08 keeps both paths and checks for missing entries in each.
 
 ## What is FeedItem?
 

@@ -10,6 +10,17 @@ The default learning path has three documents:
 
 Deep dive on demand: [Sharded rank computation](optional/optional-sharded-rank-computation.md). Anti-cheat, friend leaderboards at social-graph scale and rewards payout stay in the [Parking Lot](PARKING-LOT.md).
 
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Scope](#functional-boundaries); [Service targets](#acceptable-nfr-design-assumptions) |
+| Estimation | [Peak operations and board memory](01-leaderboard-the-main-line-of-progressive-design.md#2-estimates-that-change-decisions) |
+| API and Data Model | [API](01-leaderboard-the-main-line-of-progressive-design.md#1-fix-the-contract); [Core model](#core-model) |
+| High-Level Architecture | [Score events and ranking](#target-architecture-map) |
+| Deep Dive | [Sorted sets](01-leaderboard-the-main-line-of-progressive-design.md#4-pressure-rank-of-user-must-be-olog-n--in-memory-sorted-set); [Tie-breaking](01-leaderboard-the-main-line-of-progressive-design.md#6-pressure-equal-scores--total-order-with-a-tie-breaker) |
+| Trade-offs and Extensions | [Sharded ranks](01-leaderboard-the-main-line-of-progressive-design.md#9-pressure-10-players-or-many-boards--shard-the-ranking); [Variations](02-leaderboard-review-and-practice.md#4-variations) |
+
 ## Case portrait
 
 | Dimension | Focus |

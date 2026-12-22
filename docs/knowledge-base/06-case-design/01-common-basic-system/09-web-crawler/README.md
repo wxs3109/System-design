@@ -10,6 +10,17 @@ Default path:
 
 Optional: [Frontier internals and politeness scheduling](optional/optional-frontier-and-politeness-scheduling.md), [Deduplication, traps and recrawl](optional/optional-dedup-traps-and-recrawl.md). Parked: [Parking Lot](PARKING-LOT.md).
 
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Scope](#2-functional-scope); [Crawl budget](#3-non-functional-assumptions) |
+| Estimation | [Fetch rate and bandwidth](01-web-crawler-the-main-line-of-progressive-design.md#2-estimates-that-change-decisions) |
+| API and Data Model | [Worker protocol](01-web-crawler-the-main-line-of-progressive-design.md#1-requirements-and-the-contract); [URL and host state](#4-core-model) |
+| High-Level Architecture | [Discovery and recrawl loop](#5-target-architecture-map) |
+| Deep Dive | [Politeness](01-web-crawler-the-main-line-of-progressive-design.md#4-pressure-politeness); [Recovery](01-web-crawler-the-main-line-of-progressive-design.md#6-pressure-failures-lose-work); [Deduplication](01-web-crawler-the-main-line-of-progressive-design.md#7-pressure-duplicates) |
+| Trade-offs and Extensions | [Partitioning and coverage](01-web-crawler-the-main-line-of-progressive-design.md#11-trade-offs) |
+
 ## 1. Case portrait
 
 | Dimension | Agreement in this case |
@@ -29,7 +40,7 @@ Core functions:
 - Accept seed URLs and discovered URLs; canonicalize them.
 - Schedule fetches by priority and recrawl policy while obeying `robots.txt` and per-host limits.
 - Fetch over HTTP(S) with DNS resolution, redirects, timeouts and size limits.
-- Store raw responses and metadata; extract links from HTML; publish "page fetched" events to downstream consumers.
+- Store raw responses and metadata; extract text and links from HTML; publish "page fetched" events to downstream consumers.
 - Detect duplicate URLs and near-duplicate content; recrawl pages based on change rate and importance.
 
 Out of scope:
@@ -44,7 +55,7 @@ Out of scope:
 | Item | Assumption |
 |---|---|
 | Fetch rate | 100,000 pages/s peak, ~60,000/s average → about 5 B fetches/day |
-| Corpus | 20 B known URLs in the frontier/URL store; ~5 B "important" pages kept fresh |
+| Corpus | 20 B known URLs in the frontier/URL store; ~50 M high-priority pages targeted for hourly refresh |
 | Page size | 100 KB average HTML uncompressed, ~25 KB compressed; cap 10 MB per response |
 | Hosts | ~200 M hosts; heavy skew (a few million hosts hold most URLs) |
 | Politeness | Default 1 request at a time per host and ≥1 s between requests, unless `robots.txt` `Crawl-delay` or a site agreement says otherwise; `robots.txt` cached ≤ 24 h, and policy updates apply within 10 minutes |
@@ -57,8 +68,8 @@ Out of scope:
 | Concept | Meaning |
 |---|---|
 | Canonical URL | Normalized URL (scheme/host lowercase, default port removed, fragment removed, query parameters sorted, known tracking parameters dropped) |
-| URL record | Canonical URL → status, last fetch, next fetch time, priority, content fingerprint, error count |
-| Host record | Host → `robots.txt` rules and expiry, crawl delay, next allowed fetch time, error/backoff state, IP |
+| URL record | Canonical URL → host, status, last fetch, next fetch time, priority, content fingerprint, retry count |
+| Host record | Host → next allowed fetch time, error/backoff state, IP; per origin (scheme, host, port) → `robots.txt` rules, expiry and optional crawl delay |
 | Frontier | The set of URLs due for fetching, organized by priority and by host |
 | Fetch result | Status code, headers, body location in object storage, fingerprint, outlinks |
 
@@ -75,7 +86,9 @@ flowchart LR
     Fetch --> Robots[robots.txt cache]
     Fetch --> Web[(Web)]
     Fetch --> Blob[(Object storage)]
-    Fetch --> Parse[Parser and extractor]
+    Fetch --> PQ[Parse queue: content references]
+    PQ --> Parse[Parser and extractor]
+    Blob --> Parse
     Parse --> Ingest
     Parse --> CD[Content dedup]
     CD --> Out[Page-fetched events]

@@ -13,7 +13,7 @@ An event streaming platform appends events to a retained log that can be reread 
 | Unit of parallelism | Message, session, and similar scopes | Partition |
 | Common uses | Sending email and generating thumbnails | Behavior events, CDC, analytics pipelines, and derived views |
 
-If the requirement is only “find one worker to complete a task,” start with [Task Queues](../06-task-queues-and-pub-sub/). If durable process state and long waits are required, start with a [Workflow Platform](../08-workflow-and-long-running-task-platforms/).
+To distribute tasks among competing workers without retaining a replayable history, start with [Task Queues](../06-task-queues-and-pub-sub/). If durable process state and long waits are required, start with a [Workflow Platform](../08-workflow-and-long-running-task-platforms/).
 
 ## Position in the System
 

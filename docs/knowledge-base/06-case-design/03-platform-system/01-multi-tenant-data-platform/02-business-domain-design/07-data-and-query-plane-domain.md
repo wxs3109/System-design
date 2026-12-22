@@ -107,13 +107,13 @@ Large file uploads from external clients usually use pre-signed URLs or chunked 
 release:
 
 - `DataNamespaceCreated`、`DataNamespacePurged`
-- `TableSnapshotCommitted`、`TableSchemaChanged`
+- `TableSnapshotCommitted` (table, snapshot and Operation IDs; stable `event_id` on redelivery), `TableSchemaChanged`
 - `DataReplicationLagChanged`
 - `StagingCleanupFailed`
 
 Consumption:
 
-- `DataStoreItemCreated`、`ItemDeleting`；
+- `ItemCreated` for a Data Store Item (filter by `item_type`), `ItemDeleting`;
 - `OperationCancelRequested`；
 - `CredentialRevoked`；
 - Retention and disaster recovery policy changes.

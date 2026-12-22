@@ -46,8 +46,8 @@ flowchart LR
 
 Scheduled trigger submission Pipeline Operation:
 
-1. Operation Service uses the trigger time and Pipeline ID to generate the Idempotency Key.
-2. Capacity Manager puts it into the Background Queue.
+1. The Operation Service uses `item_id + trigger_id + scheduled_time` for this tenant's scheduled run. A late retry keeps the original scheduled time and returns the same [Operation](08-from-item-to-operation-define-how-to-become-a-run.md).
+2. Once Capacity Manager admits the run, the scheduler places it in the Background Queue.
 3. Connection Service verifies Operation permissions and issues short-term credentials for the order database.
 4. Pipeline Worker reads the order database directly using short-lived credentials.
 5. Write to the Raw Order Table idempotently using the partition date and Operation ID.
@@ -59,8 +59,8 @@ Submit the Notebook Operation after the Pipeline is successful:
 
 1. Notebook Worker reads the Raw Order Table.
 2. Aggregate sales by date.
-3. Transactionally commit a new version of the Daily Sales Table.
-4. Post the `TableUpdated` event.
+3. The data plane commits a new Daily Sales Table snapshot and its outbox entry in one transaction.
+4. The outbox relay publishes `TableSnapshotCommitted`. If the model has a refresh trigger, the scheduler uses `item_id + trigger_id + event_id` so redelivery does not start another refresh.
 
 ### Semantic Model
 

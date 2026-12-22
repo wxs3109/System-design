@@ -10,14 +10,14 @@ The case directory maintains one case per location and does not split folders ba
 
 | State | Case | Core business closed loop | Key reused basic capabilities |
 |---|---|---|---|
-| 📋 | [URL Shortener](01-url-shortener/) | Create a short link and complete the jump | API Gateway, Cache, Rate Limiter, Metrics |
-| 📋 | [Pastebin](02-pastebin/) | Create, share and read text | API Gateway, Object Storage, Cache, cleanup tasks |
+| ✅ | [URL Shortener](01-url-shortener/) | Create a short link and complete the jump | API Gateway, Cache, Rate Limiter, Metrics |
+| ✅ | [Pastebin](02-pastebin/) | Create, share and read text | API Gateway, Object Storage, Cache, cleanup tasks |
 | ✅ | [News Feed](03-news-feed/) | Post, follow and read the timeline | API Gateway, Cache, Queue, Object Storage, Notification |
-| 📋 | [Chat System](04-chat-system/) | Establish a connection, send messages and synchronize across devices | API Gateway, Connection Gateway, Queue, Notification |
+| ✅ | [Chat System](04-chat-system/) | Establish a connection, send messages and synchronize across devices | API Gateway, Connection Gateway, Queue, Notification |
 | 🚧 | [Video Streaming](05-video-streaming/) | Upload, transcode, distribute and play videos | API Gateway, Object Storage, Scheduler, CDN, Cache |
 | 📋 | [Maps & Navigation](06-maps-navigation/) | Map tiles, location search and route planning | API Gateway, CDN, Cache, stream processing |
-| 📋 | [File Sync](07-file-sync/) | Multi-device synchronization, sharing and conflict handling | API Gateway, Object Storage, Notification, Scheduler |
-| 📋 | [Ticket Booking](08-ticket-booking/) | Search, lock, pay and issue tickets | API Gateway, Cache, Queue, Scheduler, Payment |
+| ✅ | [File Sync](07-file-sync/) | Multi-device synchronization, sharing and conflict handling | API Gateway, Object Storage, Notification, Scheduler |
+| ✅ | [Ticket Booking](08-ticket-booking/) | Search, lock, pay and issue tickets | API Gateway, Cache, Queue, Scheduler, Payment |
 | 📋 | [Payment Processing](09-payment-processing/) | Payment, refund, accounting and Reconciliation (difference checking and repair) | API Gateway, Queue, Scheduler, Notification, Metrics |
 | 📋 | [Ride Dispatch](10-ride-dispatch/) | Location reporting, ride calling, matching, itinerary and pricing | API Gateway, Location Ingestion, Notification, Payment |
 | 📋 | [Search / Autocomplete](11-search-and-autocomplete/) | Ingest documents, build indexes, and complete search and completion | API Gateway, Event Stream, Scheduler, Cache, Index Storage |
@@ -127,7 +127,7 @@ The case also follows the unified case writing and acceptance specifications. Wh
 
 ## Suggested learning route
 
-Before entering cases that rely on a large number of asynchronous links, first complete [Message Queue / Event Stream] in the general base system (../01-general base system/11-message-queue-event-stream/).
+Before studying cases with asynchronous workers, read [Message Queue / Event Stream](../01-common-basic-system/11-message-queue-event-stream/README.md).
 
 ### Correctness route
 

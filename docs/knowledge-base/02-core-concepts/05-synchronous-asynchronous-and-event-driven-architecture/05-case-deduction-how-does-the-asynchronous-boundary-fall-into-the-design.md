@@ -24,7 +24,7 @@ P -->|Same transaction| D[(Post + Outbox)]
     W --> S[(FeedItem Store)]
 ```
 
-The publishing API returns success, which only guarantees that `Post + PostCreated Outbox` has been submitted. Relay delivers at least once, Coordinator creates batch tasks by fan page, and Worker uses the unique key `(owner_id, post_id, follow_cycle)` to write `FeedItem`.
+The publishing API returns success once the post and its `PostCreated` outbox record commit together. The relay delivers the event at least once, and the coordinator splits the followers into batches. Each worker writes at most one `FeedItem` per recipient and post using `UNIQUE(user_id, post_id)`. Store `follow_id` separately so the [read path](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/04-home-page-reading-and-feeditem.md) can reject entries from an earlier follow relationship.
 
 ### Key trade-offs
 
@@ -35,7 +35,7 @@ The publishing API returns success, which only guarantees that `Post + PostCreat
 - **Backpressure**: Monitor the P99 visible from submission to feed; give priority to keeping new posts online when backlogged, and limit historical replay.
 - **FIX**: Reconciling `FeedItem` by Post and fan relationships, allowing you to reconstruct the entire derived feed from facts and events at any time.
 
-For the complete evolution, see [News Feed: Asynchronous Index Version](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/README.md) and [News Feed: Write-time Distribution Version](../../06-case-design/02-specific-application-system/03-news-feed/02-data-reliable-version-news-feed/README.md).
+For the complete evolution, see [News Feed: Asynchronous Index Version](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/README.md) and [News Feed: Write-time Distribution Version](../../06-case-design/02-specific-application-system/03-news-feed/05-fan-out-on-write-news-feed/README.md).
 
 ## Case 2: Bypass action after payment
 

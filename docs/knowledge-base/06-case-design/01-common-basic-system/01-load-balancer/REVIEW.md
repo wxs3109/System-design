@@ -45,13 +45,13 @@ stable entrance
 
 ## What is isolated?
 
-[`optional/Health status and configuration convergence.md`](optional/optional-health-status-and-configuration-convergence.md) Expand only:
+[Health status and configuration convergence](optional/optional-health-status-and-configuration-convergence.md) Expand only:
 
 - Differences between Membership, Readiness and Local Passive Health.
 - Health Detection Window, misjudgment and recovery.
 - Snapshot installation, Version Skew and Control Plane fault matrix.
 
-[`optional/Protocol long connection and affinity.md`](optional/optional-protocol-long-connection-and-affinity.md) Expand only:
+[Protocol long connection and affinity](optional/optional-protocol-long-connection-and-affinity.md) Expand only:
 
 - L4/L7 contract differences.
 - Three load units: Connection, Stream and Request.

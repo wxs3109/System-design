@@ -23,6 +23,8 @@ The descriptor must come from the authentication result and the normalized route
 
 Counter is an expirable flow control state, not an inventory, balance, or billing ledger. Rate Limiter only determines whether you can try to access the Backend, and does not guarantee that the business request will ultimately succeed.
 
+For example, match `POST /orders` and key the counter by `(rule_id, tenant_id, route_id)`. A per-client rule substitutes a verified API key ID or trusted source IP for the tenant. A fixed window also needs a window number. On `DENY`, return HTTP `429` with `Retry-After` in seconds. If exposing `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`, define the units and reset time for that rule; a continuously refilling bucket has no fixed window boundary.
+
 ## 2. Single process: Use Token Bucket to express Rate and Burst
 
 ### pressure
@@ -30,6 +32,8 @@ Counter is an expirable flow control state, not an inventory, balance, or billin
 First there is only one Gateway Process. The goal is to allow the long-term rate $r$ while absorbing normal short-term bursts $B$.
 
 Fixed Window is very simple, but the quota of two windows may be used up near the window boundary; when each window is limited to $L$, nearly $2L$ requests may be passed in a short period of time.
+
+A sliding log counts timestamps in the last minute exactly but stores one per admitted request. A sliding counter estimates that count with two buckets: 15 seconds into a minute, add 75% of the previous minute to the current count. This assumes evenly spread arrivals. Here the contract explicitly permits a burst, so choose a token bucket: constant state per key and a separate burst limit.
 
 ### Minimal mechanism
 
@@ -55,7 +59,7 @@ If $T_{now}\ge cost$, deduct and merge `ALLOW` in the same critical section; oth
 - Local judgment has no network dependencies, but the status only belongs to the current Process; when restarting to a full bucket, an additional Burst will be obtained.
 - It protects one instance and does not commit to the combined credit of multiple instances.
 
-Numerical precision, clocking, and TTL are only required if required for implementation. Read [Algorithms and Atomic Implementation](optional/optional-algorithm-and-atomic-implementation.md).
+Expire an idle bucket only after it could refill from empty ($B/r$ seconds at a positive rate). Expiring sooner gives a returning client free tokens. Read [Algorithms and Atomic Implementation](optional/optional-algorithm-and-atomic-implementation.md).
 
 ## 3. Multiple Gateways: The local bucket cannot express the Region sharing quota
 
@@ -85,6 +89,10 @@ flowchart LR
 4. Gateway calls Backend only if the Shared Decision is `ALLOW`.
 
 The original Local Limiter can be retained, but its responsibility becomes instance protection and rapid peak clipping; its `ALLOW` cannot bypass Shared Decision.
+
+**Placement is separate from sharing.** A stateless regional Rate Limit Service (RLS) gives all gateways one policy implementation. It can scale independently of the gateways.
+
+If the extra hop threatens the 5 ms budget, run the check in gateway middleware or a sidecar. This removes the call to the RLS, not the round trip to the shared counter store. Another gateway may have just spent the last token, so each check must consult and update the same counter. Each gateway instance now manages its own rule snapshot and store connections, not its own quota.
 
 ### Guarantees, Prices and Boundaries
 
@@ -144,6 +152,8 @@ $$
 
 If a future request independently executes $k$ decisions, it will be enlarged to about $kQ$. This estimate is used to determine whether to scale out, not to guess the exact number of nodes.
 
+For example, 1 M requests/s matching 1–3 rules means 1–3 M decisions/s. At a measured 100 k atomic checks/s per shard, the 2 M/s baseline needs at least 20 evenly loaded shards before headroom. Separately, 100 M active counters at 100 B each need about 10 GB before replication and allocator overhead. Throughput can force sharding even when memory fits.
+
 ### Minimal mechanism: sharding by Counter Key
 
 - Stateless RLS scales out.
@@ -169,6 +179,8 @@ The core solution only does three things:
 2. Isolate known Hot Keys/Hot Tenants into independent resource pools to protect common Keys.
 3. Set bounded concurrency and queuing for RLS to allow hotspots to fail quickly instead of exhausting global resources.
 
+The backend needs its own [concurrency limit](../../../02-core-concepts/02-latency-throughput-and-tail-latency/05-queueing-backpressure-and-overload-protection.md): 100 admitted requests/s at 2 s each means about 200 in flight. A CPU-heavy route with only 50 slots can overload without violating its rate limit.
+
 Isolation reduces the fault domain but does not increase the upper limit of strict hot keys. If the business is willing to use bounded over-issuance in exchange for throughput, then reopen the Token Lease from [Parking Lot](PARKING-LOT.md).
 
 ## 6. Shared Limiter glitch: Pre-select downgrade contract
@@ -186,6 +198,8 @@ When RLS times out, the Store is unavailable, or Shard is failing over, Gateway 
 | Local fallback | Use conservative per-instance Local Bucket | Bounded instance protection | Exact Region total |
 
 The choice depends on the business cost of misplacement and misrejection: expensive or irreversible operations tend to Fail-closed; ordinary API optional Local fallback; Fail-open only when Backend can protect itself.
+
+For an availability-first read API with independent backend protection, fail open on a store timeout, mark the decision degraded and alert on the bypass rate. Resume shared checks on recovery; do not claim the regional quota held during the outage.
 
 Call paths should also use short timeouts, limited retries, and bounded concurrency, and differentiate between `DENY`, `ERROR`, and degraded passes. Dependency failures cannot be disguised as user oversubscription.
 
@@ -266,4 +280,4 @@ Minimal validation only covers core promises:
 
 The minimum metrics are Decision's QPS, P99, `ALLOW/DENY/ERROR/DEGRADED`, Store latency and errors, Shard/Hot Key load, and configuration version and age. Raw User ID, IP or API Key are not directly used as high-cardinality metric labels.
 
-After completing [Review and Exercise](02-rate-limiter-review-and-practice.md), you can deduce Shared Counter, Atomic Decision, Sharding/Hot Key, Fault Contract and Rule Snapshot from a single process in closed volume and then stop. Algorithms and interface implementations enter [`optional/`](optional/) on demand; multi-rule transactions, Token Lease, global quotas and complete product governance remain in [Parking Lot](PARKING-LOT.md).
+After completing [Review and Exercise](02-rate-limiter-review-and-practice.md), you can deduce Shared Counter, Atomic Decision, Sharding/Hot Key, Fault Contract and Rule Snapshot from a single process in closed volume and then stop. Optional: [Algorithm and atomic implementation](optional/optional-algorithm-and-atomic-implementation.md) and [Rules and interface semantics](optional/optional-rules-and-interface-semantics.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.

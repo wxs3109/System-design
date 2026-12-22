@@ -1,5 +1,7 @@
 # Design a declarative resource control platform
 
+**Status: Skeleton only (optional).** Use the questions to sketch a control loop. This outline does not include a worked design.
+
 ## Case positioning
 
 This case designs a Kubernetes-like declarative resource control platform. The user submits the Desired State, and the platform allows the Observed State to converge through continuous Reconciliation, instead of directly equating an API request with the success of the underlying operation.

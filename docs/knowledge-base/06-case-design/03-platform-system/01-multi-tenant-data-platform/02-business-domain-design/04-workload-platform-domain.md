@@ -88,13 +88,15 @@ release:
 - `WorkloadRegistered`、`WorkloadVersionChanged`
 - `WorkloadHealthChanged`
 - `ItemTypeRegistered`
-- `RuntimeUsageReported`
+- `RuntimeUsageReported` for metering
+- `WorkloadExecutionReported` for the outcome of an Attempt, not the final Operation state
 
 Consumption:
 
-- `OperationAdmitted`、`OperationCancelRequested`
-- `DefinitionValidationRequested`
+- `OperationCancelRequested`
 - `CredentialRevoked`
+
+Definition validation and execution are commands, not additional events. The catalog calls `definitions:validate`; the scheduler dispatches an Attempt only after the Capacity domain admits the run.
 
 ## 7. Cooperation with other domains
 

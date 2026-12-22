@@ -38,7 +38,7 @@ Therefore, the homepage path needs to support about 200,000 peak QPS, rather tha
 
 ## Posting and Writing to FeedItem
 
-Assume 100 million posts are generated every day. For Posts with Fan-out on Write, assume that FeedItems are generated to an average of 200 currently active fans.
+Assume 100 million posts/day, about 1,160 posts/s on average. For a conservative estimate, budget as if all posts used WRITE, averaging 200 eligible followers per post. In hybrid mode, count only WRITE posts and use their average recipient count.
 
 Daily FeedItem:
 

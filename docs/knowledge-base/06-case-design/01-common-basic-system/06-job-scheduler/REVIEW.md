@@ -32,9 +32,9 @@ These contents are strung together into a continuous story according to "Pressur
 
 ## What is isolated?
 
-[`optional/cron semantics.md`](optional/optional-cron-scheduling-semantics.md) Read only if the requirement contains periodic tasks, covering occurrence, timezone/DST, Misfire, Overlap and version modifications.
+[cron semantics](optional/optional-cron-scheduling-semantics.md) Read only if the requirement contains periodic tasks, covering occurrence, timezone/DST, Misfire, Overlap and version modifications.
 
-[`optional/implementation reference.md`](optional/optional-semantic-implementation-reference.md) only retains four fragments that can express semantics:
+[implementation reference](optional/optional-semantic-implementation-reference.md) only retains four fragments that can express semantics:
 
 - State transition is the same as Outbox.
 - Worker Compare-and-Set and ACK order.

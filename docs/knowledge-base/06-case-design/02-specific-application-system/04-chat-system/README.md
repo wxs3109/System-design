@@ -10,6 +10,17 @@ Default learning path:
 
 Message ordering / delivery states and the connection layer are deepened in [`optional/`](optional/). End-to-end encryption protocols, very large channels, calls, search and multi-Region active-active stay in the [Parking Lot](PARKING-LOT.md).
 
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Scope](#2-functional-boundaries); [Service targets](#3-non-functional-assumptions) |
+| Estimation | [Connections, messages and storage](01-chat-system-the-main-line-of-progressive-design.md#2-estimates-that-change-decisions) |
+| API and Data Model | [Message frames](01-chat-system-the-main-line-of-progressive-design.md#1-requirements-and-the-external-contract); [Data model](01-chat-system-the-main-line-of-progressive-design.md#3-data-model) |
+| High-Level Architecture | [Connection gateways and delivery](#5-target-architecture-map) |
+| Deep Dive | [Sequencing](01-chat-system-the-main-line-of-progressive-design.md#6-pressure-2--ordering-inside-a-conversation); [Multi-device catch-up](01-chat-system-the-main-line-of-progressive-design.md#8-pressure-4--offline-devices-multi-device-and-catch-up) |
+| Trade-offs and Extensions | [Group fan-out](01-chat-system-the-main-line-of-progressive-design.md#9-pressure-5--group-fan-out); [Variations](02-chat-system-review-and-practice.md#4-variations) |
+
 ## 1. Case portrait
 
 | Dimension | This case |
@@ -63,7 +74,7 @@ Out of scope:
 | Conversation | 1:1 or group; has a member list and a monotonically increasing `seq` |
 | Message | `(conversation_id, seq)` unique; `client_msg_id` from the sender for dedup; sender, timestamp, body or attachment ref |
 | Device | A logged-in client instance with its own connection and push token |
-| Cursor | Per device per conversation: the highest `seq` the device has received; read cursor per user |
+| Cursor | Per device per conversation: the last contiguous `seq` received and the last one read; the user read cursor is the maximum read across devices |
 | Session route | `device_id → gateway instance` while connected |
 
 ## 5. Target architecture map

@@ -73,15 +73,16 @@ After the new Definition is written successfully, `current_version` can be point
 
 release:
 
-- `WorkspaceCreated`、`WorkspaceCapacityChanged`
-- `ItemCreated`、`ItemDefinitionChanged`
-- `ItemDeleting`、`ItemDeleted`、`ItemRestored`
+- `WorkspaceCreated`, `WorkspaceDeleted`
+- `ItemCreated` (includes `item_type`), `ItemDefinitionChanged`
+- `ItemDeleting`, `ItemDeleted`, `ItemRestored`
 
 Consumption:
 
-- `WorkloadItemTypeRegistered`
-- `TenantSuspended`
-- `CapacityDeleted`
+- `ItemTypeRegistered` from the Workload registry
+- `TenantStateChanged` when the tenant is suspended
+- `CapacityStateChanged` when the capacity is deleted
+- `CapacityAssignmentChanged` to update the Workspace's `capacity_id` from the Capacity domain
 
 Search, Lineage, Schedule, and Permission Clearance all consume asset events, but cannot in turn become the authoritative source of whether an Item exists.
 

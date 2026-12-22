@@ -34,6 +34,8 @@ Execution 1 ── N Attempt
 
 Job is a scheduling definition; Execution is a logical execution at a certain planned time; Attempt is a physical attempt by the Worker. Retries only increase the Attempt.
 
+`POST /jobs {schedule, payload, retry_policy}` stores the definition. For immediate or delayed work, create one execution due now or at `runAt`. For cron, materialize each occurrence once with a unique `(jobId, scheduleVersion, scheduledAt)` key so two schedulers cannot create it twice. Keep execution state, current attempt and lease expiry on the execution row. `GET /jobs/{id}/executions` returns the history; `DELETE /jobs/{id}` stops future scheduling and cancels still-scheduled work, not a running effect.
+
 ### Create response lost
 
 When the job is submitted but the response is lost, the client retries. The creation request carries `(tenantId, idempotencyKey)`, and the unique database constraint causes repeated requests to return the original Job.
@@ -57,6 +59,7 @@ When the Coordinator crashes before committing, the state has not changed and su
 
 - **Guarantee**: Expired tasks in a single database can be found repeatedly and safely.
 - **Cost**: Polling incurs query cost and Schedule Delay.
+- **Alternative**: If most polls are empty or the interval consumes too much of the 5 s claim budget, use a sorted set scored by due time or a timing wheel (one bucket per clock tick) to wake the coordinator. This adds a second index to rebuild after failure. Keep the database authoritative and rescan overdue rows to catch missed wake-ups.
 - **New Issue**: Changing status to `QUEUED` and sending MQ are two system writes.
 
 ## 3. DB + MQ double write failure: introduce Outbox
@@ -144,7 +147,7 @@ Worker periodically Heartbeat lease renewal. Lease Reaper scans for expired `RUN
 
 Reaper's scan results are still only Candidate. Recheck status, `currentAttemptId`, `leaseToken`, and observed expiration time on write; zero rows affected indicating that the worker has renewed the lease or another reaper has processed it.
 
-Retries require a maximum number of retries, a capped exponential backoff, and a jitter. Error classification determines whether to retry, and all failures cannot be automatically replayed.
+Retry transient errors such as a temporary dependency outage with capped exponential backoff and random jitter. Invalid payloads fail immediately. When retries run out, keep `FAILED` authoritative and record the execution ID and last error in a [dead-letter queue](../../../02-core-concepts/06-idempotency-retry-and-deduplication/04-dlq-replay-reconciliation-and-verification.md) via the outbox for inspection, not automatic replay.
 
 - **Guarantee**: The task will not permanently stop at `RUNNING` after the Worker loses contact.
 - **Cost**: Heartbeat increases writes; fault confirmation needs to wait for the Lease to expire; retrying will amplify the load.
@@ -152,14 +155,14 @@ Retries require a maximum number of retries, a capped exponential backoff, and a
 
 ## 6. Old Worker is late: Fencing and business idempotence
 
-After Worker A's Lease expires, Worker B may have obtained a new Attempt. A cannot overwrite B's results after recovery.
+At 12:00:00 A pauses, its lease expires at 12:00:10, and after retry backoff B claims the same execution at 12:00:15. A resumes at 12:00:16. **There is at most one valid lease per execution, not necessarily one running worker.** Both may call the business service. This is separate from deciding whether two different cron occurrences may overlap.
 
-Heartbeat, success and failure reports all carry `attemptId + leaseToken`. The Job Service only accepts writes that match the currently valid Lease; conditional updates to old Attempts affect zero rows.
+Heartbeat, success and failure reports all carry `attemptId + leaseToken`. The Job Service checks `RUNNING`, the current attempt ID, the matching token and `leaseExpiresAt > database_now` in one conditional write. Even before a replacement arrives, an expired lease cannot be renewed or used to submit a result.
 
 This only protects Scheduler's database state, but cannot undo emails that have been sent, charges that have been deducted, or data that has been written to other services. External side effects also require:
 
-- Stable `executionId` as business Idempotency Key; or
-- Monotone `attemptNumber` as a Fencing Token, allowing downstream to reject old Attempts.
+- For a one-time effect, pass the same `executionId` on every attempt. The receiver atomically records it with the effect and returns the prior result on replay.
+- For an ordered update, the scheduler assigns each new attempt a higher `attemptNumber` within the same execution. The Job Service checks `attemptId + leaseToken` for lease ownership; the worker sends `attemptNumber` to the receiver to order writes. The receiver remembers the highest number seen for that execution and rejects lower numbers. This fencing check cannot undo an effect accepted before the higher number arrived. See [external side effects](../../../02-core-concepts/06-idempotency-retry-and-deduplication/02-idempotent-api-and-external-side-effect.md).
 
 - **GUARANTEE**: Old Worker cannot corrupt Scheduler authoritative state.
 - **Price**: Downstream must participate in an idempotent or fencing contract.
@@ -199,10 +202,10 @@ The goal is not to eliminate all duplication, but rather that no silent leaks oc
 An Execution will generate scheduling, Outbox, preemption, Attempt, Heartbeat and final state writes. Assume that there are a total of $C$ persistent writes in the fixed phase, $H$ Heartbeats during the execution period, and the trigger rate is $R$:
 
 $$
-W approx R(C+H)
+W \approx R(C+H)
 $$
 
-When $R=100{,}000/s$, and $C+H$ is from single digits to about ten times, it is already on the order of millions of rows written per second. This estimate only proves that a single database is not true and is not used to guess the exact number of nodes.
+Suppose the active jobs generate 100 M executions/day. That is about 1,160/s on average, but an hourly spike of 100,000/s with ten writes each needs 1 M row writes/s. Size the due scans for the spike, not the average. At 1 KB per execution, 30 days of history alone cost about 3 TB before indexes and replicas.
 
 ### 8.1 Sharding by transaction boundaries
 
@@ -217,6 +220,7 @@ There is no `jobId` when it is created, so the same `(tenantId, idempotencyKey)`
 
 Each Shard holds its own `scheduledAt` and `nextAttemptAt` time index. $N$ Coordinators divide the work and cover $M$ Shards:
 
+- Within each shard, index due work by `(minuteBucket, dueTime, executionId)`. Scan the current bucket up to now plus any overdue buckets not yet drained; never scan the entire history.
 - Every Shard eventually has a Scanner.
 - Coordinator takes over for a limited time after failure.
 - Allow overlapping scans, condition-dependent writes absorb duplication.
@@ -226,11 +230,11 @@ Cursor is a performance status, not a correctness fact; loss will at most cause 
 
 ### 8.3 Extending asynchronous links
 
-Outbox Publisher collects and publishes data in parallel by Shard; MQ partitions by appropriate Key; Worker uses Pull and limited concurrency. No matter how MQ scales, Workers still fall back to Execution's authoritative Shard atomic preemption.
+Publish in parallel by shard. Separate urgent and bulk queues, then cap concurrency per tenant. Workers pull only when slots are free, so one tenant’s backlog stays in the queue instead of exhausting the worker pool. Each claim still goes through the authoritative execution shard.
 
 ### 8.4 Hotspots and data life cycle
 
-Uniform Hash cannot eliminate hot tenants, hourly triggers, or single high-frequency jobs. Admission/Quota, time jitter or tenant isolation is required instead of just adding normal shards.
+Hashing does not smooth hourly cron spikes. If a job allows a minute of slack, persist a random 0–59 s offset for that occurrence and measure claim delay from the agreed due time. Keep the original scheduled time in its identity. Never shift jobs that require an exact start time.
 
 Execution, Attempt, and Outbox will continue to grow. Outboxes that have not yet been confirmed, Executions that may still be retried, and data that are still in the idempotent window cannot be cleared in advance; the final state history can be archived to the cold path.
 
@@ -259,4 +263,4 @@ Stop after you can answer the following questions in closed book:
 - How to cover all Shards after data is fragmented and tolerate repeated scanning?
 - Why doesn't extending MQ Consumer replace database atomic preemption?
 
-Detailed Cron calendar semantics and implementation fragments enter [`optional/`](optional/) on demand; production management, workflow and multi-region stay in [Parking Lot](PARKING-LOT.md).
+Optional: [Cron scheduling semantics](optional/optional-cron-scheduling-semantics.md) and [Semantic implementation reference](optional/optional-semantic-implementation-reference.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.

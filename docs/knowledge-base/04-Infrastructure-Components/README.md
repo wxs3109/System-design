@@ -56,13 +56,13 @@ The last category belongs in the [general infrastructure system case studies](..
 | 09 | [Service Discovery, Configuration, and Coordination](09-service-discovery-configuration-and-coordination/) | How endpoints, dynamic configuration, and small amounts of control state are managed |
 | 10 | [Service-to-Service Communication Infrastructure](10-service-to-service-communication-infrastructure/) | How HTTP/gRPC, connection pools, proxies, and meshes are used |
 
-Read 00 first, then select components according to the needs of the current case study; there is no need to read mechanically from 01 through 10.
+**Start with 00.** Choose the remaining components by case, not as ten prerequisites. For example, trace an incoming request through 01 → 02 → 03, or start with 06 for background work and compare 07 if consumers need replay or 08 if the process must survive long waits.
 
 ## Three Groups of Easily Confused Components
 
 | Requirement | Closest component | Different problem |
 |---|---|---|
-| Deliver a task to exactly one worker | Task queue | Not a long-term event history |
+| Distribute tasks among competing workers | Task queue | One worker per delivery attempt, not exactly-once execution |
 | Let multiple independent consumers read and replay events | Event streaming platform | Not a regular work queue |
 | Support multiple steps, long waits, timers, and status queries | Workflow platform | Not a single message delivery |
 | Distribute network connections or HTTP requests within a region | Load balancer | Does not provide complete API governance |

@@ -116,7 +116,7 @@ Don’t just write “merge on conflict”, give a specific example. If the shop
 - **Read Repair**: When reading that the old and new versions coexist, write the new version back; only the read Key can be repaired.
 - **Hinted Handoff**: When the target replica is unreachable, the write is temporarily stored elsewhere, and then transferred after recovery; this will change the set of replicas that actually participate in Quorum.
 - **Anti-Entropy**: Compare copy digests in the background to repair data that has not been read for a long time and therefore can never be touched by Read Repair.
-- **Tombstone**: Use versioned deletion markers to overwhelm old values; cleaning up too early will allow an old copy that has been offline for a long time to resurrect the object.
+- **Tombstone**: Use versioned deletion markers to override old values; cleaning up too early will allow an old copy that has been offline for a long time to resurrect the object.
 
 These mechanisms determine whether "eventually" it will really converge. Repair Backlog, Maximum Version Difference, Hint Age, Number of Tombstones, and Replication Lag must be monitored.
 

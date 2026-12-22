@@ -74,7 +74,7 @@ Secondary indexes serve read directions other than the primary key. For example:
 
     INDEX (author_id, created_at DESC, post_id DESC)
 
-It supports positioning by author and taking pages in stable chronological order. Whether the primary key is automatically included, whether a Base Table Lookup is required, and whether the index can be unique and created online, you should check the specific product documentation.
+This index supports stable chronological paging by author. Check whether it includes the primary key and whether the query must fetch missing fields from the original row (a base table lookup). Support for unique indexes and online index creation varies by product.
 
 ## 4. Composite Index order is determined by query
 
@@ -108,7 +108,7 @@ Suppose the query is filtered by author_id and state, and sorted by created_at. 
 
     (author_id, state, created_at DESC, post_id DESC)
 
-But if the state is very selective and updated frequently, another indexing and query strategy may be more suitable. Scan volumes and write costs should be compared based on real data distribution, not mechanical formulas.
+If the requested `state` matches only a few of this author's posts, the filter is highly selective and indexing it may save many reads. If it matches almost every post and changes often, compare the simpler index without `state`: it may scan nearly as few rows while costing less to maintain.
 
 ## 5. Two query directions usually require two paths
 

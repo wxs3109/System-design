@@ -63,7 +63,7 @@ In reality, query performance may also vary by orders of magnitude depending on 
 
 ## 6. Replication and Erasure Coding
 
-Storage Amplification for three copies is about $3\times$. Erasure Coding For example, the theoretical enlargement of $(k+m)$ is:
+Three full copies take $3\times$ the original space. Erasure coding splits a block into $k$ equal-sized data fragments and adds $m$ parity fragments of the same size to recover lost data. Storing $k+m$ fragments instead of $k$ gives a storage amplification factor of:
 
 $$\frac{k+m}{k}$$
 

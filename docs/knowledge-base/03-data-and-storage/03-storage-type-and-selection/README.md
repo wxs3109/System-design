@@ -148,7 +148,7 @@ Online transaction storage serves a large number of short requests; analytical s
 
 Analytical storage is suitable for scanning history by time and dimensions, aggregating on a few columns, generating reports and features, and can tolerate longer latencies. Columnar data warehouses, data lakes, and lakehouses may all play this role.
 
-Don't let unbounded analytic queries compete for connections, CPU, and I/O to your online database. For data relationships, see [Online Data and Analysis Data](../07-online-data-and-analytical-data/); how to combine ETL, ELT, CDC and stream batch links belongs to [General Design Pattern](../../05-general-design-patterns/).
+Keep unbounded analytical queries from competing with online requests for connections, CPU, and I/O. See [Online and Analytical Data](../07-online-data-and-analytical-data/) for what to copy. The [data pipeline](../../05-general-design-patterns/07-batch-and-streaming-data-pipeline/) can extract data and transform it before loading (ETL) or load it first and transform it in the target store (ELT).
 
 ## 12. When to introduce the second kind of storage
 
@@ -172,7 +172,7 @@ A Post database plus a search engine is a logical combination because full-text 
 | Index | Type, quantity, online build, size and write cost |
 | Data Limits | Single, single request, partition, result set and retention limits |
 | Visible Behavior | What the client sees during read-after-write, timeouts, and failovers |
-| Lifecycle | TTL, deletion, backup, recovery, export and data residency |
+| Lifecycle | Time to live (TTL): how long before a record expires. Check when expired data is actually deleted, as well as backup, recovery, export, and data residency. |
 | Capacity costs | Peak read and write, storage, network and backend maintenance costs |
 | Operations | Scaling, upgrades, monitoring, quotas, SLAs and team responsibilities |
 

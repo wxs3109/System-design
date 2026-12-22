@@ -46,7 +46,7 @@ Just listing the components, just drawing the normal flow, or just saying "event
 | 09 | [Cell and Multi-region Topology](09-cell-and-multi-region-topology/) | How to control Routing, Data Ownership and Isolation Blast Radius |
 | 10 | [Evolution and Data Migration](./10-evolution-and-data-migration/) | How Backfill, Change Capture, Validation and Cutover collaborate |
 
-It is recommended to read 00 first, and then choose a topic based on the problems encountered in the case. 01–04 are common data links; 05–08 are work splitting and reliable execution; 09–10 are only introduced when isolation, geographical or online migration requirements arise.
+**Start with 00.** Then follow the case rather than reading every pattern in order. For a slow read, start with 01 and consider 02 if the query needs a different data layout. For background work, read 03 (reliable publishing) before 04 (task execution). For a synchronous dependency, go straight to 08 (deadlines and retries). Use 05–07 and 09–10 only when the case calls for them.
 
 ## Three fixed expression paths
 
@@ -100,6 +100,6 @@ The product name only needs to help positioning, and the specific contract shoul
 
 ## Terminology convention
 
-Mode names and mechanism names are preferably kept in common English, such as `Fan-out`, `Backfill`, `Replay`, `Watermark`, `Lease`, `Circuit Breaker`, `Jitter` and `Write Amplification`. Use a Chinese explanation when it first appears; use English directly in the following paragraphs to avoid readers having to back-translate the blunt translation before looking up the information.
+Mode names and mechanism names are preferably kept in common English, such as `Fan-out`, `Backfill`, `Replay`, `Watermark`, `Lease`, `Circuit Breaker`, `Jitter` and `Write Amplification`. Explain each term in plain English on first use, then use the same name throughout.
 
 If the content can be finished with only one product, you should go back to 04; if you start to answer all the needs of a specific business, you should go to 06.

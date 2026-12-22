@@ -7,7 +7,7 @@ This article adds no new knowledge. Read the [Progressive Design Mainline](01-no
 | Minute | What to do | What to say |
 |---|---|---|
 | 0–5 | Clarify | Callers are internal services; channels email, SMS, push, in-app; three priority classes; success = provider hand-off, not device receipt; at-least-once with dedup; opt-out must be honored at send time |
-| 5–10 | Estimate | 10 B tasks/day, 115 k/s average, 500 k/s peak; status writes 1–1.5 M/s; 90 TB status for 30 days; SMS cost dominates; providers are the bottleneck |
+| 5–10 | Estimate | 10 B tasks/day, 115 k/s average, 500 k/s peak; at least 1.5 M task writes/s at peak; 90 TB status for 30 days; SMS cost dominates; providers are the bottleneck |
 | 10–15 | API and model | `POST` with idempotency key → `202`; request → tasks (user × channel); status enum and what each proves |
 | 15–22 | Minimal design → queue | Synchronous send fails; accept-then-queue; outbox for the dual write |
 | 22–30 | Isolation and fan-out | Priority queues, pools and reserved provider share; staged chunked fan-out with deterministic task IDs; campaign pacing |
@@ -38,7 +38,7 @@ Fan out at planning time into per-time-zone buckets, each a scheduled job for it
 APNs/FCM return errors for unregistered tokens; the receipt path removes them from the contact store. Sending to dead tokens wastes quota.
 
 **Where does the status store sit and what if it is down?**
-It is a derived view off the send path; dispatch keeps going and status updates buffer in the log, replayed later. Queries are stale during the outage.
+The reporting view can lag: dispatch continues and queries are stale until the log replays. The task row is different: a dispatcher that cannot claim it must wait, or two workers could send the same task.
 
 **How do you rate-limit a tenant?**
 At accept time, per-tenant token bucket on requests and on estimated tasks (segment size), returning `429`; within `bulk`, weighted fair dequeue across tenants.

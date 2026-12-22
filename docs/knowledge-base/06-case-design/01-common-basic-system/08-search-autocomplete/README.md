@@ -10,6 +10,17 @@ Default path:
 
 Optional: [Trie, top-K and index layout](optional/optional-trie-topk-and-index-layout.md), [Trends, removal and personalization](optional/optional-trends-removal-and-personalization.md). Parked: [Parking Lot](PARKING-LOT.md).
 
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Scope](#2-functional-scope); [Service targets](#3-non-functional-assumptions) |
+| Estimation | [Keystrokes and index size](01-search-autocomplete-the-main-line-of-progressive-design.md#2-estimates-that-change-decisions) |
+| API and Data Model | [Suggestion API](01-search-autocomplete-the-main-line-of-progressive-design.md#1-requirements-and-the-contract); [Index model](#4-core-model) |
+| High-Level Architecture | [Build and serving paths](#5-target-architecture-map) |
+| Deep Dive | [Subtree top-K](01-search-autocomplete-the-main-line-of-progressive-design.md#4-pressure-latency-at-scale--precomputed-top-k-in-a-trie); [Hot prefixes](01-search-autocomplete-the-main-line-of-progressive-design.md#6-pressure-hot-prefixes-and-keystroke-volume); [Removals](01-search-autocomplete-the-main-line-of-progressive-design.md#8-pressure-a-harmful-suggestion-must-vanish-in-60-s) |
+| Trade-offs and Extensions | [Ranking, freshness and distribution](01-search-autocomplete-the-main-line-of-progressive-design.md#11-trade-offs) |
+
 ## 1. Case portrait
 
 | Dimension | Agreement in this case |

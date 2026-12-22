@@ -112,17 +112,17 @@ For example:
 
 - The same idempotent key for the same author can only create one post;
 - A seat can only have one valid reservation for the same event;
-- Item names within the same Tenant are unique, but different Tenants can have the same name;
+- An item name must be unique within its workspace. Two workspaces in the same tenant may reuse a name;
 - Users whose permissions have been revoked cannot continue to access the resource simply because the search index is older.
 
-These constraints should be turned into primary keys, unique keys, conditional updates, or permission checks as much as possible, rather than just remaining in words. For the specific concurrency mechanism, see `02-Core Concepts/09-Concurrency Control and Distributed Transactions`.
+Enforce these constraints with primary keys, unique keys, conditional updates, or permission checks. For concurrent writes, see [Concurrency Control and Distributed Transactions](../../02-core-concepts/09-concurrency-control-and-distributed-transactions/).
 
 ### Performance constraints
 
 For example:
 
 - Home page reading cannot scan all historical posts of a user's followers;
-- Username login must be a highly selective positioning;
+- A username lookup should match at most one account. This is **high selectivity**: the filter leaves very few candidates. A filter such as `active = true` has low selectivity if most accounts are active. Check how many rows the [query actually scans](../04-index-and-query-path/README.md#7-selectivity-and-scan-volume);
 - Large videos cannot be completely transferred through the application server;
 - Report queries cannot compete with online transactions for the same primary resource.
 
@@ -199,7 +199,7 @@ Any data entering your database, cache, search, object storage, and analytics sy
 - How to judge whether the reconstruction is complete;
 - How old and new versions coexist during Schema cutover.
 
-This chapter only defines this data contract. How to implement Outbox, CDC, message Retry and Replay are respectively expanded by `02`, `04` and `05`. Replay refers to reprocessing history records according to the saved message or log location.
+An outbox records the event to publish in the same transaction as the business change. Change data capture (CDC) tracks committed database changes, often by reading a log. Replay means reprocessing saved events from a known position. For how these fit together, see [Reliable Event Publishing](../../05-general-design-patterns/03-reliable-event-publishing-path/).
 
 ## 9. Use main link verification instead of pursuing the model to look elegant.
 

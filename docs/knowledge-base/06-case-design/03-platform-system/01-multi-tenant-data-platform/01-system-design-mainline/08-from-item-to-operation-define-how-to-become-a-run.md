@@ -6,12 +6,14 @@ Item is a static definition, Workload is the execution capability, and Capacity 
 
 | Trigger | Example | Source of idempotent keys |
 |---|---|---|
-| User | Click Run, execute SQL | client request ID |
-| Schedule | Run Pipeline every day at 01:00 | item ID + schedule time |
-| Upstream events | Refresh model after table update | event ID + target item ID |
-| Platform | Recovery, maintenance, or rebuild | maintenance request ID |
+| User | Click Run, execute SQL | `initiator + item_id + client_request_id` |
+| Schedule | Run Pipeline every day at 01:00 | `item_id + trigger_id + scheduled_time` |
+| Upstream events | Refresh model after a table snapshot commits | `item_id + trigger_id + event_id` |
+| Platform | Recovery, maintenance, or rebuild | `maintenance_request_id` |
 
-No matter what the entrance is, create a unified Operation first, rather than letting the API directly call a Worker.
+The Operation Service enforces uniqueness on `(tenant_id, trigger_type, idempotency_key)` when it saves the snapshot. After authorization, a retry of the same request returns the existing Operation; reject reuse of the key with different inputs. A Worker retry creates a new Attempt, not a new Operation.
+
+For a schedule, `scheduled_time` is the intended UTC instant, not the delivery time. Two triggers for the same Item at 01:00 must run independently; replaying one at 01:03 must not run it twice. For an event, `item_id` identifies the target and `event_id` stays the same on redelivery.
 
 ## 2. Minimal snapshot of Operation
 
@@ -41,12 +43,14 @@ sequenceDiagram
     T->>O: Run item + idempotency key
     O->>A: Check Run and Data permissions
     A-->>O: Execution context
-    O->>O: Save QUEUED operation snapshot
+    O->>O: Save SUBMITTED snapshot, then mark QUEUED when ready
     O->>C: Request admission
-    C->>Q: Enqueue by class and workload
+    C-->>O: CapacityAdmissionDecided (ADMIT)
+    O->>Q: Enqueue by class and workload
     Q->>W: Lease operation
-    W->>D: Read inputs and write staged outputs
-    W->>O: Commit result and usage
+    W->>D: Read inputs, stage outputs and commit snapshot
+    W->>C: RuntimeUsageReported
+    W->>O: WorkloadExecutionReported with snapshot ID
     O-->>T: SUCCEEDED / FAILED
 ```
 
@@ -85,13 +89,13 @@ The background job may crash halfway through. The safe approach is:
 
 ```text
 Read old version
--> write to staging/op-100/
--> Verification output
--> Atomic update of current_version pointer
--> Publish TableUpdated event
+-> Write to staging/op-100/attempt-2/
+-> Verify output and check the current Attempt's fencing token at commit
+-> Atomically update current_snapshot_id and record the event in the outbox
+-> Publish TableSnapshotCommitted from the outbox
 ```
 
-Operation can mark `SUCCEEDED` only if the pointer is submitted successfully. Retry to continue using the same Operation ID as the output namespace, or block old worker submissions with a fencing token.
+The [data plane](../02-business-domain-design/07-data-and-query-plane-domain.md) commits at most one snapshot per Operation for this table. A retry after a lost reply returns the committed snapshot. Only then can the Operation Service mark the run `SUCCEEDED`; it need not wait for event delivery.
 
 ## 7. What is the difference between interactive Query
 

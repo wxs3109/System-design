@@ -86,7 +86,7 @@ Embedding all of a user's posts, followers, and notifications into a User will r
 
 - Seat is a stable position within a session;
 - Reservation is a user's reservation, with independent status and expiration time;
-- Payment has an external payer identifier and an independent life cycle;
+- Payment has a provider-issued payment ID and an independent life cycle;
 - All fields of Payment should not be stuffed directly into Seat.
 
 ### Multi-tenant data platform

@@ -1,6 +1,6 @@
 # CDN and Edge Delivery
 
-A CDN caches deliverable content at edge nodes near users so requests do not have to cross regions to reach the origin every time. It primarily reduces user latency, origin bandwidth, and hot-read pressure.
+A content delivery network (CDN) caches content at sites near users. Each site, called a point of presence (PoP), can serve a cache hit without contacting the original server (the origin). This reduces latency, origin bandwidth, and repeated reads at the origin.
 
 ```text
 Client -> DNS / Anycast -> Edge PoP -> Origin Shield (optional) -> Origin
@@ -112,7 +112,7 @@ Reducing normal traffic does not mean the origin can be provisioned for nearly z
 
 An origin shield lets multiple edge PoPs fetch through one shared caching layer, reducing duplicate requests for the same object to the origin. It still has finite capacity. The application should also configure origin-fetch timeouts, concurrency limits, request coalescing, bandwidth budgets, and overload degradation.
 
-Where possible, the origin should accept requests only from the trusted CDN, preventing an attacker from bypassing the edge and directly attacking a public address. Depending on product capabilities, this may use a private network connection, origin access identity, mTLS, signed headers, or firewall allowlists.
+Where possible, the origin should accept requests only from the trusted CDN, preventing an attacker from bypassing the edge and directly attacking a public address. Options include a private network connection, origin access identity, mutual TLS (mTLS, where the CDN and origin verify each other's certificates), signed headers, or firewall allowlists.
 
 ## Range Requests and Large Objects
 

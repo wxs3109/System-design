@@ -20,7 +20,7 @@
 
 ## Acceptable NFR (Design Assumptions)
 
-- For the basic version, choose OT + single-document ordered Operation Log; CRDT is compared as an alternative and does not implement two sets of protocols at the same time.
+- Use operational transformation (OT) with one ordered operation log per document. The example below compares this with a conflict-free replicated data type (CRDT).
 - Ordinary document editing broadcast P99 < 200 ms; Ack Operation must be recoverable after the client reconnects.
 - After any allowed concurrent editing and message replay, all authorized clients eventually converge to the same Revision Hash.
 - New Operations will be blocked within 30 seconds after deprivation; Presence and Cursor can be lost and allowed to expire for 10 seconds.
@@ -34,6 +34,12 @@
 5. After the Operation is persisted to the Operation Log, the Ack is returned and broadcast to other Clients;
 6. Snapshot Worker periodically merges operations to generate new Snapshots;
 7. Use Revision Cursor Catch-up when the client is disconnected, and reload the Snapshot when it is out of date.
+
+### Why ordering alone is not enough
+
+At revision 7 the text is `AB`. Two clients insert `X` and `Y` at offset 1, between the letters. The server accepts `X` first: revision 8 is `AXB`. Applying the stale offset unchanged would put `Y` before `X`. Our tie rule puts the earlier accepted insert first, so OT transforms the second offset from 1 to 2 against revision 8. Revision 9 is `AXYB`.
+
+A client that already displayed `AYB` rebases its pending `Y` over the accepted `X` and treats the echo of its operation ID as confirmation, not another insert. On reconnect, replay missing revisions in order and check that both clients reach `AXYB`. A sequence CRDT instead gives elements stable identities and deterministic merge rules, allowing independent offline edits at the cost of more metadata. Neither approach grants permission to edit.
 
 ## Core topics
 

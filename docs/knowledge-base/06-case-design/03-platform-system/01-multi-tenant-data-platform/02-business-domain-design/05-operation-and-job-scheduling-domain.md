@@ -27,7 +27,7 @@ Not responsible for:
 
 ```text
 Trigger(trigger_id, item_id, type, specification, state)
-Operation(operation_id, item_id, definition_version, capacity_id, state)
+Operation(operation_id, tenant_id, item_id, trigger_type, idempotency_key, definition_version, capacity_id, state)
 Dependency(operation_id, predecessor_id, condition)
 Attempt(operation_id, attempt_id, worker_id, state, lease_until)
 RetryPolicy(operation_type, max_attempts, backoff, retryable_errors)
@@ -76,13 +76,7 @@ POST /attempts/{attemptId}:heartbeat
 POST /attempts/{attemptId}:complete
 ```
 
-Submission requests must include the Idempotency Key. Timing triggers are usually used:
-
-```text
-item_id + trigger_id + scheduled_time
-```
-
-In this way, two logical operations will not be created when the Scheduler is restarted or the event is re-delivered.
+Follow the [submission key contract](../01-system-design-mainline/08-from-item-to-operation-define-how-to-become-a-run.md). Within a tenant and trigger type, use `item_id + trigger_id + scheduled_time` for a scheduled run and `item_id + trigger_id + event_id` for an event. Store the key with the Operation so a scheduler restart or redelivery finds the original run.
 
 ## 6. Published and consumed events
 
@@ -91,14 +85,14 @@ release:
 - `OperationSubmitted`、`OperationReady`
 - `OperationCancelRequested`
 - `AttemptStarted`、`AttemptFinished`
-- `OperationSucceeded`、`OperationFailed`
+- `OperationFinished` with terminal state `SUCCEEDED`, `FAILED`, `CANCELLED` or `EXPIRED`. Capacity releases the reservation and Connection retires the grant. An `AttemptFinished` may still be followed by a retry.
 
 Consumption:
 
-- `ItemDefinitionChanged`、`ItemDeleting`
-- `TableUpdated` and other data trigger events;
-- `CapacityAdmissionDecided`；
-- `WorkloadExecutionReported`。
+- `ItemDefinitionChanged`, `ItemDeleting`
+- `TableSnapshotCommitted` from the data plane for snapshot-based triggers
+- `CapacityAdmissionDecided` from Capacity
+- `WorkloadExecutionReported` from the Workload Runtime
 
 The final state of the operation must come from the authoritative state machine and cannot be directly overridden simply by "receiving a Worker success message". Completing the request requires verification of the Attempt and fencing token.
 

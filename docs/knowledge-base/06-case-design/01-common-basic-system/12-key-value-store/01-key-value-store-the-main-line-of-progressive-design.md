@@ -38,6 +38,8 @@ Three decisions are made before drawing anything:
 
 Reads are sent to all three replicas (or to $R$ plus a digest request to the rest), which is why replica reads are counted ×3. With values capped at 10 KB, a single request never dominates bandwidth; the tail comes from slow replicas and compaction, not size.
 
+A larger data set can reverse the conclusion. At 100 TB raw and three copies, 3 TB usable per node means at least 100 nodes before compaction and failure headroom. At 1 M client operations/s with three replica contacts per operation, that fleet averages 30 k replica operations/s per node. Compare both bounds and check skew before choosing a fleet size.
+
 ## 3. Minimal system: one node
 
 A single process with an in-memory hash map plus an append-only log for durability. It is correct and linearizable because there is one copy and one serial order.
@@ -78,7 +80,7 @@ Choose consistent hashing with vnodes for a point-lookup store; mention range pa
 
 Request routing: the client library or any node can compute the owner from the ring. A client that knows the ring saves one hop; a "any node is coordinator" model keeps clients simple. Both are fine; the ring itself is spread by gossip (section 8).
 
-Invariant protected: one preference list per key per ring version (invariant 1). Boundary: two nodes with different ring views can briefly disagree on ownership; quorum overlap and repair absorb that window.
+Invariant protected: one preference list per key per ring version (invariant 1). Boundary: two nodes with different ring views can briefly disagree on ownership; do not assume overlap across ring versions. Repair differences after the move.
 
 ## 5. Pressure: a node dies and its keys vanish → replication
 
@@ -118,7 +120,7 @@ sequenceDiagram
     D-->>K: ack (late, ignored for latency)
 ```
 
-If $R + W > N$, any read set and any write set share at least one replica, so a quorum read sees the latest acknowledged write — invariant 3. Common settings with $N=3$:
+With a fixed set of $N$ replicas, $R + W > N$ means a read must contact at least one replica that acknowledged the last completed write. For example, if A and B took the write and B and C answer the read, B carries the update. Choosing the latest value still requires comparing versions and ruling out conflicting writes. Common settings with $N=3$:
 
 | W | R | Behaviour |
 |---|---|---|
@@ -131,9 +133,9 @@ Waiting for the fastest 2 of 3 also cuts tail latency: one slow replica (GC paus
 
 ### What $R+W>N$ does not promise
 
-Say this explicitly in an interview; it separates senior answers:
+Overlap is not the same as a single global order:
 
-1. **Sloppy quorum breaks overlap** (section 7): the $W$ acks may come from stand-in nodes outside the preference list.
+1. **Sloppy quorum breaks overlap** (section 8): the $W$ acks may come from stand-in nodes outside the preference list.
 2. **Failed writes are not rolled back.** A write that reached 1 of 3 and timed out stays there; a later read may or may not return it.
 3. **Concurrent read during a write** can see new on one read and old on the next (no linearizability) unless readers do synchronous read repair.
 4. **LWW with clock skew** can let an older write win.
@@ -253,7 +255,7 @@ Why not a B-Tree engine: it is a fine choice for read-heavy, update-in-place wor
 
 Consistent hashing balances key **counts**, not key **popularity**. One viral key sends all its traffic to three nodes.
 
-- Read-hot key: reads at `ONE` spread across the 3 replicas; beyond that, a client-side or front cache with a short TTL (see [Distributed Cache](../03-distributed-cache/)). The store itself does not replicate a key beyond $N$.
+- Read-hot key: spread `ONE` reads across the three replicas. If that is not enough and callers accept stale values, a short-TTL [cache](../../../05-general-design-patterns/01-cache-read-path/README.md) at each coordinator absorbs repeated reads without contacting replicas. It may return an old value after a write or delete. Bypass it for `QUORUM` or `ALL`: a cache hit does not count as replica responses.
 - Write-hot key: cannot be spread without changing the data model (split the key into sub-keys and merge on read). Say this instead of promising magic.
 - Tenant isolation: per-tenant quotas at the coordinator and key prefixes; see [Hotspot and cross-shard operation](../../../02-core-concepts/08-partition-sharding-and-hotspot/04-hotspot-and-cross-shard-operation.md).
 

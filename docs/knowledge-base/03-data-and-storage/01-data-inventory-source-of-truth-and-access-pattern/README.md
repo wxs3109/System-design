@@ -138,7 +138,7 @@ The access mode cannot just write "query posts". It should at least spell out fi
 GET Video by video_id
 ```
 
-Features: Return an object through a stable key, suitable for primary keys or highly selective unique indexes.
+A primary key or unique index on `video_id` supports this lookup. The filter is highly selective: at most one video matches, even in a table with millions of rows.
 
 ### Range and sorting query
 
@@ -302,7 +302,7 @@ Just querying by `status = ACTIVE` may match most records. More efficient prefix
 
 ### Unstable paging
 
-When sorting only by second level `created_at`, multiple records may be juxtaposed. Add stable unique ID as tie-breaker; see `02-Core Concepts/10-Chronological Order and Unique ID` for cursor details.
+Records can share the same `created_at`. Break ties with a stable unique ID and include both fields in the cursor. See [Stable Ordering and Cursor Pagination](../../02-core-concepts/10-time-ordering-and-unique-id/04-stable-ordering-and-cursor-pagination.md).
 
 ### Filter permissions in memory after reading
 

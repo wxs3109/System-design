@@ -10,6 +10,17 @@ Default learning path:
 
 The ordering of metadata and blob writes, and the deletion / expiry window, are deepened in [`optional/`](optional/). Version history, end-to-end encryption UX, collaborative editing and multi-Region stay in the [Parking Lot](PARKING-LOT.md).
 
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Scope](#2-functional-boundaries); [Service targets](#3-non-functional-assumptions) |
+| Estimation | [Text volume and read bandwidth](01-pastebin-the-main-line-of-progressive-design.md#2-estimates-that-change-decisions) |
+| API and Data Model | [API](01-pastebin-the-main-line-of-progressive-design.md#1-requirements-and-the-external-contract); [Data model](01-pastebin-the-main-line-of-progressive-design.md#3-data-model) |
+| High-Level Architecture | [Metadata and object storage](#5-target-architecture-map) |
+| Deep Dive | [Viral pastes](01-pastebin-the-main-line-of-progressive-design.md#6-pressure-2--reads-and-viral-pastes); [Access control](01-pastebin-the-main-line-of-progressive-design.md#7-pressure-3--access-control-and-enumeration) |
+| Trade-offs and Extensions | [Expiry and deletion](01-pastebin-the-main-line-of-progressive-design.md#8-pressure-4--expiry-deletion-and-take-down); [Variations](02-pastebin-review-and-practice.md#4-variations) |
+
 ## 1. Case portrait
 
 | Dimension | This case |

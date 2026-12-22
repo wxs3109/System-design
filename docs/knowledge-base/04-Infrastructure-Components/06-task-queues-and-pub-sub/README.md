@@ -1,12 +1,12 @@
 # Task Queues and Pub/Sub
 
-Task queues and publish/subscribe both decouple senders from processors, but solve different problems. A task queue assigns a unit of work to one worker; publish/subscribe delivers the same fact separately to multiple subscribers. They are infrastructure: they neither guarantee that business work executes only once nor define what successful processing means for the application.
+A task queue sends each delivery attempt to one of several competing workers. If a worker is still running when its lease expires, another worker may receive the same task and both may run. Make the business effect idempotent. Publish/subscribe solves a different problem: each independent subscription gets its own copy of the event.
 
 ## Choose a Model Before a Product
 
 | Requirement | Preferred model | Key meaning |
 |---|---|---|
-| One task needs to be handled by only one worker | Queue | Multiple workers compete for work |
+| Any worker in the pool can handle a job | Queue | Workers compete for deliveries; the same job may be delivered again |
 | Search, notifications, and analytics must separately process the same event | Topic + subscription | Each subscription retains its own consumption progress |
 | A consumer must later reread from an old position | Event stream | Requires addressable progress and longer retention; see [Event Streaming Platforms](../07-event-streaming-platforms/) |
 | A process must persist state across multiple steps, wait for hours, or require human confirmation | Workflow | Requires durable process state; see [Workflow and Long-Running Task Platforms](../08-workflow-and-long-running-task-platforms/) |

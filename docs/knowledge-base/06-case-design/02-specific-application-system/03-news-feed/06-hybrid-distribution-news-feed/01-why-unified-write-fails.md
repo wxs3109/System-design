@@ -1,25 +1,26 @@
-#Why unified WRITE fails
+# Why unified WRITE fails
 
 ## Fifth Edition of Write Amplification
 
-The average author has 500 followers, and one Post generates about 500 FeedItems. Celebrity Account has 100 million fans, and one post may generate 100 million logical writes.
+A post by an average author with 500 followers generates about 500 FeedItems. A post by a celebrity with 100 million followers may generate 100 million logical writes.
 
 This leaves a small number of authors in charge:
 
 - Queue backlog；
 - FeedItem writing cost;
 - Distribution Freshness (data visibility delay) P99;
-- Invalid copy count for inactive fans.
+- Invalid copy count for inactive followers.
 
 ## Trigger criteria
 
-Don’t just judge by the number of fans, but estimate the distribution cost of a Post:
+Count followers who will actually receive a FeedItem. Version 05 writes to all eligible followers, including inactive ones. Compare like units:
 
 ```text
-expected writes = active followers × posts per window
+writes per post   ≈ recipient count
+writes per minute ≈ writes per post × posts per minute
 ```
 
-The author enters READ mode when writes are expected to exceed the single-Post budget, or significantly push up the global Queue age.
+For example, 500,000 recipients and 4 posts/minute mean 500,000 writes per post but 2 million writes/minute. That fits a one-million-write per-post budget yet exceeds an allocation of 1.5 million writes/minute. Switch the author to READ if either budget is exceeded or the oldest queued job is missing its freshness target.
 
 Use different thresholds for entry and exit to avoid frequent switching at critical points.
 
@@ -27,7 +28,7 @@ Use different thresholds for entry and exit to avoid frequent switching at criti
 
 | Mode | After posting | Home page read |
 |---|---|---|
-| WRITE | Write FeedItem for fans | Read FeedItem directly |
+| WRITE | Write FeedItem for followers | Read FeedItem directly |
 | READ | No large-scale fan-out | Pull from Author Timeline and merge |
 
 READ saves writing, but increases fan-in when reading, so it is only used by authors whose distribution costs are particularly high.

@@ -8,7 +8,18 @@ The default learning path only has three documents:
 2. [Progressive Design Main Line](01-job-scheduler-progressive-design-mainline.md): Continuous derivation from the minimum system to the expansion plan.
 3. [Review and Practice](02-job-scheduler-review-and-practice.md): Close-book reconstruction of the design and verification of true mastery.
 
-Stop when you have completed the exercise. Detailed Cron calendar semantics and implementation fragments are read on demand in [`optional/`](optional/); production management, workflow and multi-region remain in [Parking Lot](PARKING-LOT.md).
+Stop after the exercises. Optional: [Cron scheduling semantics](optional/optional-cron-scheduling-semantics.md) and [Semantic implementation reference](optional/optional-semantic-implementation-reference.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.
+
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Learning contract](#1-learning-contract); [Scope](#2-scope) |
+| Estimation | [Peak writes and history](01-job-scheduler-progressive-design-mainline.md#8-overview-of-scale-boundaries-and-expansion) |
+| API and Data Model | [Job operations and execution records](01-job-scheduler-progressive-design-mainline.md#1-minimal-system-and-boundaries) |
+| High-Level Architecture | [From submission to result](#4-target-architecture-map) |
+| Deep Dive | [Lease expiry](01-job-scheduler-progressive-design-mainline.md#5-worker-lost-contact-lease-and-limited-retry); [Stale workers](01-job-scheduler-progressive-design-mainline.md#6-old-worker-is-late-fencing-and-business-idempotence) |
+| Trade-offs and Extensions | [Polling versus timers](01-job-scheduler-progressive-design-mainline.md#2-discover-due-tasks); [Sharding and isolation](01-job-scheduler-progressive-design-mainline.md#8-overview-of-scale-boundaries-and-expansion) |
 
 ## 1. Learning Contract
 

@@ -152,12 +152,12 @@ Operation saves the version it actually executed to avoid being unable to interp
 ```text
 SeatInventory(show_id, seat_id, state, hold_id, expires_at, version)
 Reservation(reservation_id, user_id, show_id, state, expires_at)
-Payment(payment_id, reservation_id, provider_payment_id, state)
+Payment(payment_id, reservation_id, provider, provider_payment_id, state)
 ```
 
 - Seat status is expressed in authoritative inventory records;
 - Reservation and Payment have independent life cycles;
-- Payer ID is the business unique key;
+- `UNIQUE (provider, provider_payment_id)` identifies one external payment, not the payer, who may make many payments;
 - Reservation uses states instead of conflicting boolean fields.
 
 ### Multi-tenant platform

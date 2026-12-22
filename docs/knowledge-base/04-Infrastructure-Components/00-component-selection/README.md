@@ -137,7 +137,7 @@ If the database still has enough headroom, optimize queries and indexes first. D
 
 ### What Should Transcoding Tasks Use?
 
-If each task only needs to be claimed and run by one worker, a work queue is a closer fit. If the system requires multiple independent consumers, long-term retention, and replay by offset, evaluate an event streaming platform. Execution lasting hours and containing timers and multi-step state may require a workflow platform.
+Use a work queue to distribute transcoding jobs among competing workers. If a worker finishes but its acknowledgment is lost, another worker may receive the same job. Use a stable job ID to avoid publishing the result twice. If the system requires multiple independent consumers, long-term retention, and replay by offset, evaluate an event streaming platform. Execution lasting hours and containing timers and multi-step state may require a workflow platform.
 
 All three product forms can appear together, but they are not synonyms.
 

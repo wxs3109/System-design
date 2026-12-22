@@ -1,5 +1,7 @@
 # Multi-tenancy and permission isolation
 
+[Authentication](../../../../07-security-and-observability/01-authentication-and-authorization/README.md) verifies who is calling. Authorization checks whether that caller may perform this action on this resource in the selected tenant. A tenant ID in a request or trace is not proof of membership.
+
 ## 1. Tenant is the highest isolation boundary
 
 Tenant represents an enterprise customer. Different tenants may share servers and database clusters, but cannot see each other:
@@ -16,7 +18,7 @@ Therefore `tenant_id` must exist in:
 - Cache Key;
 - Object storage path;
 - Messages and Jobs;
-- Logs, Metrics and Trace;
+- Tenant-scoped logs and traces (avoid a metric label per tenant when the tenant count is unbounded; see [metric labels](../../../../07-security-and-observability/04-logs-metrics-and-tracing/01-signals-what-logs-metrics-and-traces-answer.md));
 - Capacity usage records.
 
 ## 2. Permissions are divided into three levels

@@ -39,6 +39,8 @@ Consumers read `PageFetched` from a stream and the content from object storage. 
 
 Two conclusions shape everything: **discovered links outnumber fetches 50:1**, so deduplication is on the hot path; and **politeness caps each host at about 1 page/s**, so throughput comes from parallelism across hosts, not depth within a host.
 
+For a fixed deadline, divide pages by available seconds first. A one-off crawl of 10 B pages in five days requires about 23 k successful fetches/s. At 2 MB transferred per page, that is about 46 GB/s (370 Gbit/s), or at least 370 hosts at 1 Gbit/s usable each before retries. Keeping all raw pages takes 20 PB; extracted text alone is much smaller. Even 8-byte URL fingerprints take 80 GB before indexing. Check that enough independent sites are ready: extra machines cannot override per-site delays.
+
 ## 3. Minimal design: one process, BFS
 
 ```text
@@ -76,15 +78,15 @@ flowchart LR
 
 - **Front queues** hold URLs by priority (for example 3–10 levels). A selector pulls more often from higher levels.
 - **Back queues** hold URLs per host; each host has exactly one queue on exactly one machine.
-- A **heap ordered by next-allowed-time** decides which host is ready. After a fetch, the host's next time is `now + max(crawl_delay, k × last_response_time)`; slow responses automatically slow us down for that host.
+- A **min-heap** puts the host with the earliest next-allowed time first. Remove that host while a fetch is in flight. On completion, reinsert it at `now + max(1 s, crawl_delay, k × last_response_time)`; slow responses automatically slow us down for that host.
 - Per-host concurrency is 1 by default; a raised limit is an explicit policy.
 
 This structure is the classic design from Mercator-style crawlers; see [Frontier internals](optional/optional-frontier-and-politeness-scheduling.md).
 
 ### `robots.txt`
 
-- Fetch `robots.txt` per host before the first page; cache with expiry (≤ 24 h, as commonly honored; RFC 9309 says not to use a cached copy for more than 24 h unless unreachable).
-- 4xx on `robots.txt` → treat as allow-all; 5xx or network failure → treat as disallow-all for that host and retry later. This "unreachable means do not crawl" default protects the politeness invariant.
+- Fetch `robots.txt` for each origin (scheme, host and port) before the first page. Cache the rules for at most 24 h here. Honor a supported `Crawl-delay` as an additional site preference; it is an extension, not a directive defined by RFC 9309.
+- A missing `robots.txt` (404) permits crawling under our normal limits. On 429, 5xx or network failure, pause that origin and retry later. Do not interpret throttling as permission.
 - Rules apply to the path at fetch time, not at discovery time, because rules can change between them.
 - A policy update (operator block list, site complaint) is published as a versioned snapshot to fetchers and applies within 10 minutes.
 
@@ -117,24 +119,28 @@ Billions of URLs do not fit in RAM. Each shard keeps:
 
 The URL store (sharded key-value, keyed by canonical URL, co-located by host) holds `next_fetch_time`. A **recrawl scheduler** scans for due URLs per shard and feeds front queues.
 
+### Slow parsing ties up fetchers
+
+When HTML parsing takes longer than fetching, let fetchers save the raw response and pass a content reference through a [durable work queue](../../../04-Infrastructure-Components/06-task-queues-and-pub-sub/README.md). Parsers scale independently, extract text and links, and submit links back to the frontier. A failed parse can reread the object without contacting the site again. Keep the object until parsing completes or the retry budget expires.
+
 ## 6. Pressure: failures lose work
 
 ### Fetcher crash
 
-Fetchers pull batches with a **lease** (for example 5 minutes). On `Complete`, the shard records the result and schedules the next fetch time. If the lease expires, the URL returns to its host queue. A slow fetch that finishes after lease expiry gets its completion rejected (lease ID mismatch); worst case is a duplicate fetch, never a lost URL.
+Fetchers pull batches with a **lease** (for example 5 minutes). On `Complete`, the shard records the result and schedules the next fetch time. If the lease expires, the URL returns to its host queue. A slow fetch that finishes after lease expiry gets its completion rejected (lease ID mismatch); worst case is a duplicate fetch, never a lost URL. For a successful fetch, commit the content reference and a [pending parse event](../../../05-general-design-patterns/03-reliable-event-publishing-path/README.md) together; a relay can retry publication after a crash.
 
 ### Shard crash
 
 Frontier state is reconstructible from the URL store (`next_fetch_time` is durable); the in-memory heap is a cache. In-flight leases are lost and replayed after restart. Checkpoint host state (next allowed time, backoff) periodically so a restart does not immediately hammer hosts; on cold start, apply a conservative default delay.
 
-That satisfies "≥ 99.9% of accepted URLs are not silently lost": acceptance means written to the URL store; everything else is derived. Writes of discovered links are batched; a parser crash before its batch flushed loses links, but they are rediscovered at the page's next crawl. Declare that boundary rather than paying for synchronous writes of 5 M links/s.
+Acceptance means a durable URL-store write. A parser acknowledges work only after its link batches are accepted. On a crash, replay the parse and use idempotent URL inserts; otherwise a page that changes before recrawl can lose its outgoing links permanently.
 
 ### Host and network failures
 
-- DNS: local caching resolvers; per-host negative caching; a DNS timeout is a host-level backoff, not a fetcher-level block.
+- DNS: cache positive and negative answers locally with expiry. Pre-resolve hosts near the front of the ready heap to hide lookup latency without issuing lookups for the entire backlog. A DNS timeout delays that host, not the fetcher pool.
 - Timeouts: connect 5 s, total deadline 30 s, byte cap 10 MB, decompressed cap too (decompression bombs).
 - Per-host error backoff: after consecutive 5xx or timeouts, increase the host delay exponentially; after N days of failure, deprioritize the host.
-- 429 and 503 with `Retry-After`: honor them.
+- On 429 or 503, push only that host’s next-allowed time back, respecting both the local backoff and any longer `Retry-After`. Other ready hosts continue at their normal rate.
 
 See [timeouts and overload](../../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/01-failure-model-timeout-and-overload-protection.md).
 
@@ -145,8 +151,8 @@ See [timeouts and overload](../../../02-core-concepts/07-fault-tolerance-gracefu
 5 M discovered links/s, most already known. Steps:
 
 1. **Canonicalize:** lowercase scheme/host, remove default port and fragment, resolve relative paths, sort query parameters, drop known session and tracking parameters, honor `rel=canonical` after fetch.
-2. **Seen check:** per-shard Bloom filter in front of the URL store. "Definitely new" → insert; "maybe seen" → either trust it (lose ~1% of truly new URLs) or confirm in the URL store. At 5 M/s, confirming every hit is expensive; a common compromise is to confirm only for higher-priority sources.
-3. **Batch and route** to the owner shard.
+2. **Batch and route** canonical URLs to the owner shard by host. Compute a URL fingerprint for the seen-set, separate from the body fingerprint below.
+3. **Seen check:** a per-shard Bloom filter is a compact membership test. A negative means absent from the filter; insert conditionally into the URL store. A positive may be false: skipping all positives loses about 1% of new URLs at the assumed rate. Confirm positives against the canonical URL for important sources, at the cost of extra lookups.
 
 ### Content duplicates
 
@@ -168,7 +174,7 @@ Invariant 4 (bounded budget per host/pattern) means a trap wastes at most its bu
 
 ## 9. Pressure: fixed budget vs a changing web
 
-5 B fetches/day against 20 B URLs means we cannot refetch everything daily. Decide `next_fetch_time` per URL:
+With 5 B fetches/day, revisiting 50 M important URLs hourly uses 1.2 B fetches/day. Revisiting the other 19.95 B weekly takes about 2.85 B/day, leaving about 0.95 B for discovery, retries and faster refreshes. These are targets, not permission to exceed host limits. Decide `next_fetch_time` per URL:
 
 - **Importance:** link-based authority, traffic or downstream signals; home pages and hubs high.
 - **Change rate:** estimate from history. If content changed in $c$ of the last $n$ fetches at interval $\Delta$, the change rate is roughly $\lambda \approx c / (n\Delta)$; set the interval near $1/\lambda$, clamped to [1 h, 30 days].
@@ -193,7 +199,9 @@ flowchart TB
     Fet --> DNS[Caching DNS + SSRF filter]
     Fet --> Web[(Web)]
     Fet --> OS[(Object storage: raw pages)]
-    Fet --> Par[Parser sandbox]
+    Fet --> PQ[Parse queue: content references]
+    PQ --> Par[Parser sandbox]
+    OS --> Par
     Par --> Dedup[Content fingerprint store]
     Par -->|links batched by shard| BF
     BF --> US

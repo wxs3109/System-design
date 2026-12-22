@@ -82,7 +82,7 @@ Assuming that Item belongs to Workspace, the minimum relationship is as follows:
 
 - If the ID is only generated within Tenant, the primary key must contain tenant_id.
 - Even if item_id is globally unique, common indexes still tend to start with tenant_id because queries always limit tenants first.
-- "Name is unique within the same tenant" should be expressed as a unique constraint of tenant_id + normalized_name instead of making name globally unique.
+- Item names are unique within a workspace: `UNIQUE (tenant_id, workspace_id, normalized_name)`. Dropping `workspace_id` would enforce a different rule: no two workspaces in a tenant could reuse a name.
 - If an idempotent key is only valid within a tenant, its unique constraint should also contain tenant_id.
 
 ### Foreign keys and references

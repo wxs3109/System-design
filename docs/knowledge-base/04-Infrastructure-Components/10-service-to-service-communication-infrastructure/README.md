@@ -50,13 +50,13 @@ A pool that is too small causes queueing; one that is too large may overwhelm th
 Central proxies can provide:
 
 - integration with service discovery and load balancing;
-- mTLS, service identity, and certificate rotation;
+- mutual Transport Layer Security (mTLS), where both peers verify each other's certificates to authenticate service identities, plus certificate rotation;
 - deadlines, connection pools, and controlled retry policies;
 - traffic splitting, canaries, mirroring, and fault injection;
 - call metrics and distributed-tracing context;
 - egress control and basic access policies.
 
-A mesh is usually configured through a control plane, while sidecars or another data-plane form process traffic. It adds capabilities but also increases resource use and the complexity of configuration, upgrades, and troubleshooting.
+In a service mesh, a control plane distributes routing and security rules. The proxies that apply them to live traffic form the data plane. A proxy running alongside each service instance is called a sidecar. It adds capabilities but also increases resource use and the complexity of configuration, upgrades, and troubleshooting.
 
 ## 5. A Mesh Does Not Understand Business Success
 

@@ -43,7 +43,9 @@ Common dimensions include:
 - Route: protect a single expensive interface;
 - Global: Protect the entire system.
 
-The local token bucket has low latency, but can only approximate the global quota; centralized counting is more accurate, but increases network dependencies and hot spots. The complete algorithm and storage design are placed in [Rate Limiter](../04-rate-limiter/README.md).
+Suppose a tenant may make 100 requests per minute on one route. If gateways A and B each keep their own count, 60 requests at A and 60 at B all pass: the tenant gets 120. Splitting the allowance 50/50 rejects request 51 at A even when B is idle.
+
+A local limit protects one instance without a network call. To enforce the tenant's limit across both, have A and B check and spend the same allowance in one atomic operation: the first 100 pass and the next 20 get `429`. This adds a dependency to every check. The [Rate Limiter](../04-rate-limiter/README.md) case develops the algorithm and failure policy.
 
 ## Request rewrite policy
 

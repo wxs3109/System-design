@@ -8,7 +8,18 @@ The default learning path has three documents:
 2. [Progressive Design Mainline](01-metrics-monitoring-progressive-design-mainline.md): from one scraper plus one TSDB to a multi-tenant regional metrics platform.
 3. [Review and Practice](02-metrics-monitoring-review-and-practice.md): a 45-minute interview walkthrough, follow-ups, common mistakes and closed-book checks.
 
-Stop when you can pass the exercises. Storage encoding and cardinality control are in [`optional/`](optional/); logs, traces, multi-region global views and anomaly detection stay in the [Parking Lot](PARKING-LOT.md).
+Stop after the exercises. Optional: [Cardinality Control and Query Limits](optional/optional-cardinality-control-and-query-limits.md) and [Storage Encoding and Downsampling](optional/optional-storage-encoding-and-downsampling.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.
+
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Scope](#2-functional-scope); [Service targets](#3-non-functional-assumptions) |
+| Estimation | [Ingest and query costs](01-metrics-monitoring-progressive-design-mainline.md#2-back-of-the-envelope-estimates-that-change-decisions) |
+| API and Data Model | [Samples, queries and rules](01-metrics-monitoring-progressive-design-mainline.md#1-requirements-and-the-data-model-first) |
+| High-Level Architecture | [Write, read and alert paths](#6-target-architecture-map) |
+| Deep Dive | [Rollups](01-metrics-monitoring-progressive-design-mainline.md#7-pressure-long-range-dashboards-are-slow-and-expensive); [Alert evaluation](01-metrics-monitoring-progressive-design-mainline.md#8-pressure-alerts-must-fire-within-30-seconds-independent-of-dashboard-load) |
+| Trade-offs and Extensions | [Ingestion alternatives](01-metrics-monitoring-progressive-design-mainline.md#4-pressure-write-volume-and-series-count-exceed-one-node); [Retention and isolation](01-metrics-monitoring-progressive-design-mainline.md#11-trade-offs-and-where-to-stop) |
 
 ## 1. Case portrait
 
@@ -48,7 +59,7 @@ Out of scope:
 | Active series | 200,000,000 in the 2-hour in-memory window | Drives ingester memory and index size |
 | Scrape interval | 15 s default | 200M series / 15 s ≈ 13M samples/s ceiling; steady 10M/s |
 | Query | P99 < 2 s for the last-hour dashboards; ~5,000 queries/s, mostly repeated by dashboards | Forces caching and query splitting |
-| Alert | P99 < 30 s from sample timestamp to firing alert | Forces a short evaluation interval and a fast path for recent data |
+| Alert | P99 < 30 s from sample timestamp to the alert manager for immediate rules | Forces a short evaluation interval and a fast path for recent data |
 | Availability | 99.99% monthly ingest availability; acknowledged-sample loss < 0.01% measured | Forces replication and agent buffering |
 | Retention | Raw 15 days, 5-minute rollups 13 months | Forces a two-tier store (local blocks + object storage) |
 | Self-monitoring | Failure of the pipeline detected within 2 minutes from outside it | Forces a dead-man signal on an independent path |
@@ -71,11 +82,11 @@ Rule(tenant, expr, for, labels)                             → alert state: ina
 ## 5. Core invariants
 
 1. An acknowledged sample is stored on at least two replicas before `ACK`.
-2. A series identity is the tenant plus the sorted, normalized label set; the same identity always routes to the same replica set.
+2. A series identity is the tenant, metric name and sorted, normalized label set; the same identity routes to the same replica set while placement is stable.
 3. Within one series, accepted timestamps are monotonic per ingester (or within a small, bounded out-of-order window); out-of-window or conflicting samples are rejected and exact duplicates deduplicated, never double-counted.
 4. Tenant A can never read or exhaust tenant B's series, query or alert capacity.
 5. A downsampled value is derived only from compacted raw blocks; raw data is deleted only after its rollup is written.
-6. A firing alert produces one notification per group, route and repeat interval, even with replicated evaluators; the only permitted deviation is a duplicate (never a missed page) when alert manager replicas are partitioned.
+6. For an unsilenced firing group, aim for one notification per route and repeat interval. During an alert manager partition, prefer duplicate notifications to silence. Provider delivery is a separate outcome.
 7. The monitoring system's own health is observed by something that does not depend on it.
 
 ## 6. Target architecture map

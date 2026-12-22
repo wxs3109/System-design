@@ -2,6 +2,17 @@
 
 The goal: systems that not only run, but are **protected, measured, diagnosed and recovered**. Security decides who may do what and keeps data and capacity safe from misuse; observability tells you whether users are being served and, when not, where and why. Both are cross-cutting: they add requirements to every component in [Infrastructure Components](../04-Infrastructure-Components/README.md) and every case in [Case Design](../06-case-design/README.md).
 
+## A mid-level walkthrough: follow one report request
+
+Use the [daily sales report](../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/10-end-to-end-data-pipeline.md) to practice these decisions. If you arrived from an earlier chapter, read just the relevant row and return to the case.
+
+| Earlier design decision | What to explain before moving on |
+|---|---|
+| [API Gateway](../04-Infrastructure-Components/03-api-gateway/README.md) | [Authenticate](01-authentication-and-authorization/01-identities-sessions-and-tokens.md) the caller at entry. [Authorize](01-authentication-and-authorization/04-authorization-models-tenant-isolation-and-audit.md) access to this report in this tenant at the service. Why does a valid token not grant access to every report? |
+| [Data layout](../03-data-and-storage/08-multi-tenant-data-layout/README.md) | [Encrypt](02-encryption-and-key-management/01-encryption-in-transit-and-at-rest.md) the connection and stored data. Which fields must also be [removed or masked](02-encryption-and-key-management/04-data-classification-tokenization-and-masking.md) in diagnostic logs? |
+| [Background task](../05-general-design-patterns/04-long-running-task-submission-and-execution/README.md) | If a refresh stalls, use [metrics and logs](04-logs-metrics-and-tracing/01-signals-what-logs-metrics-and-traces-answer.md) to find the affected queue and [Trace Context](04-logs-metrics-and-tracing/03-distributed-tracing-and-context-propagation.md) to connect the producer and worker. Was the delay in the queue or in execution? |
+| [Availability target](../02-core-concepts/01-availability-reliability-and-scalability/README.md) | A report can open quickly but show yesterday's data. Define a [freshness indicator](05-sli-slo-and-sla/01-choosing-slis-availability-latency-correctness-and-freshness.md), a target and a window. Which missed refreshes warrant [paging the owner](06-alerting-and-incident-response/01-alerting-on-symptoms-and-alert-fatigue.md)? |
+
 ## Section Navigation
 
 ### 1. [Authentication and Authorization](01-authentication-and-authorization/README.md)

@@ -10,7 +10,7 @@ Clarify:
 2. **Matching.** Prefix of the whole query (`"new yo"` → `"new york weather"`). Mid-word and fuzzy matching are optional.
 3. **Ranking.** By decayed popularity per locale/region; personalization optional.
 4. **Freshness and safety.** Trends in 5 min; removals in 60 s.
-5. **Latency.** Every keystroke must feel instant.
+5. **Latency.** Does the deadline start at the keystroke or when the request leaves the client? For 100 ms from the last keystroke to display, budget 20 ms to coalesce keystrokes, 30 ms for the network round trip, 40 ms for serving and 10 ms to render. Pass the [remaining deadline](../../../02-core-concepts/02-latency-throughput-and-tail-latency/03-latency-budget-deadline-and-critical-path.md) downstream. After 32 ms of server work, an optional lookup gets at most 8 ms, not another 40. On timeout return filtered base suggestions or an empty list.
 
 API:
 
@@ -21,7 +21,7 @@ GET /v1/suggest?q=new%20yo&locale=en-US&region=US&limit=8
 
 - Prefix is normalized (Unicode NFKC, lowercase, collapse whitespace) by the same function used at build time.
 - Empty list is a valid answer. On internal error, return an empty list fast rather than a slow error; the search box still works without suggestions.
-- Responses are cacheable for a short time because they do not depend on the user in the core design: `s-maxage=40` for the edge, `max-age=0` for browsers (browser and session caches cannot be purged, so the client keeps per-prefix results for one typing session only, under 40 s).
+- Public results can use `s-maxage=40, max-age=0`: the edge can reuse a response for 40 s, but the browser must revalidate. A session cache may reuse only the remaining freshness budget. A response already 35 s old has at most 5 s left, not a fresh 40 s. If age is unknown, do not reuse it.
 
 ## 2. Estimates that change decisions
 
@@ -33,6 +33,9 @@ GET /v1/suggest?q=new%20yo&locale=en-US&region=US&limit=8
 | Server throughput | In-memory lookup is microseconds; network and serialization dominate; say 30–50 k QPS per server | 1 M QPS ÷ 40 k ≈ 25 servers minimum; with caches absorbing ~50% and N+2 per region headroom, a few dozen to ~100 servers across regions |
 | Log volume | 2 B search queries/day × ~100 B = 200 GB/day raw | Batch aggregation daily is cheap; streaming counters only for top changes |
 | Build time | Aggregation and trie build over 1 B candidates in a distributed batch job: tens of minutes to a couple of hours | Daily full builds; trends cannot wait for them → streaming overlay |
+| New strings | If 20% of 2 B daily searches are distinct new terms at 20 B each, that adds 8 GB/day before filtering | Estimate the retained vocabulary separately; only sufficiently popular terms enter the index |
+
+Count requests, not completed searches. For example, 10 M users × 10 searches × 20 requests before coalescing gives 2 B requests/day, or about 23 k/s on average and 46 k/s at twice the average. Debouncing reduces the last factor.
 
 Conclusions: **the index fits in memory per locale**, so serving is replicated in-memory lookups; **request volume, not data size, drives server count**; **freshness requirements are shorter than build time**, so a second, streaming path is needed.
 
@@ -50,7 +53,9 @@ With a B-tree index on `(locale, query)`, the prefix range scan is efficient for
 
 ### Mechanism
 
-Build a trie of candidate queries. At **each node**, store the top-$K$ completions (for example $K = 10$ to 20) of its subtree. A request walks $|prefix|$ nodes and returns the stored list: $O(|prefix|)$, independent of subtree size.
+A trie is a tree in which each edge adds a character to the prefix. Store the top-$K$ completions of each subtree at its root. For a fixed limit, a request walks one edge per prefix character and reads the list in $O(n)$ time for a prefix of length $n$, regardless of subtree size. Serve `limit=5` from a longer list after filtering.
+
+Build bottom-up: merge the best $K$ from each child plus the node’s own word, rank by the same frequency score and tie-breaker, and keep $K$. A discarded child candidate already has $K$ better candidates in that child alone. No keystroke updates the tree.
 
 ```mermaid
 flowchart TD
@@ -64,7 +69,7 @@ Alternatives:
 
 - **Search subtree at query time** with a heap: tiny index, but `"n"` touches millions of nodes.
 - **Hash map prefix → top-K** for all prefixes up to length $L$ (for example 20): simplest serving (one lookup, trivially sharded by prefix hash, works in a key-value store); more memory because strings are repeated per prefix. Good choice when the serving layer is a generic key-value cache.
-- **Finite-state transducers** (as in Lucene's suggesters): very compact, built offline, immutable — fits our build model.
+- **Elasticsearch completion suggester**: reuse an existing search cluster and its compact finite-state transducer (FST), a structure that shares matching paths. Unlike a general inverted index that maps words to documents, it is built for prefix lookup. A custom trie gives tighter control over snapshot rollout and memory but needs its own build pipeline.
 
 Choice: trie or FST with top-$K$ per node held in memory per locale, built offline. Layout details in [Trie, top-K and index layout](optional/optional-trie-topk-and-index-layout.md).
 
@@ -89,6 +94,7 @@ flowchart LR
 ```
 
 - **Aggregation:** count by (normalized query, locale, region) with exponential time decay (for example half-life of 7 days) so last year's events fade. Drop candidates below a minimum count of distinct users (privacy threshold) and apply quality filters.
+- **If logs outgrow the batch window**, sample a fixed fraction of events for popularity estimates. This saves aggregation work but makes close rankings noisier and misses rare terms. Do not use extrapolated sample counts to pass a privacy threshold.
 - **Build:** produce an immutable snapshot per locale; write to object storage with a version ID.
 - **Validation:** size within bounds of the previous version, golden prefixes still return expected head queries, no blocklisted entries, sample latency test. Fail → keep the old version and alert.
 - **Publish:** flip a version pointer (in a configuration service). Servers download, load in the background, warm, then switch atomically; the previous version stays on disk for rollback.
@@ -107,9 +113,9 @@ Every user typing starts with one or two characters, so `"a"`, `"th"`, `"we"` ar
 
 ### Mechanisms, from the edge inward
 
-1. **Client:** debounce (send after ~100–150 ms pause or every 2nd keystroke), cancel in-flight requests when a new one starts, cache responses per prefix in the session, and filter a longer prefix locally from a shorter prefix's results when the list was not truncated.
-2. **Edge/CDN cache:** responses are user-independent and keyed by `(prefix, locale, region, version-bucket)` with a shared-cache TTL of ~40 s. Hot short prefixes are almost always edge hits.
-3. **Replication, not prefix sharding:** since one locale's index fits in memory, each server holds the whole locale; any replica serves any prefix and load balancers spread traffic evenly. Shard by **locale** (and by prefix range only for a locale too large for one machine).
+1. **Client:** debounce by waiting for a short pause (20 ms in the budget above), cancel superseded requests and ignore late responses. Reuse fresh session results on backspace. Filter a shorter prefix’s list locally only if it was complete; its top five can omit the best match for a longer prefix.
+2. **Edge/CDN cache:** responses are user-independent and keyed by `(prefix, locale, region, limit, version-bucket)` with a shared-cache TTL of ~40 s. Hot short prefixes are almost always edge hits.
+3. **Replication, not prefix sharding:** since one locale's index fits in memory, each server holds the whole locale; any replica serves any prefix and load balancers spread traffic evenly. Shard by **locale** (and by prefix range only for a locale too large for one machine). If a split becomes necessary, choose unequal ranges from historical request counts, not one shard per letter. Replicate precomputed answers for prefixes spanning multiple ranges to avoid a fan-out on every first character.
 4. **In-process cache** of top prefixes avoids even the trie walk.
 
 See [hot spots](../../../02-core-concepts/08-partition-sharding-and-hotspot/04-hotspot-and-cross-shard-operation.md) and [CDN and edge](../../../04-Infrastructure-Components/05-cdn-and-edge-delivery/README.md).
@@ -159,7 +165,7 @@ Invariant: no path serves a blocklisted suggestion after publish + 60 s. Verific
 | Bad build that passed validation | Odd suggestions | One-step rollback; servers keep previous version on disk |
 | Server or zone down | None | Stateless replicas behind a load balancer; capacity N+2 |
 | Overlay pipeline down | Trends stale | Serve base + last overlay; overlay expires after e.g. 1 h so stale trends do not stick |
-| Blocklist channel down | Removals delayed | Alert; servers keep last list; emergency path: fleet-wide config push or rollback |
+| Blocklist channel down | Suggestions may disappear | Require a freshness heartbeat for the applied version. If unconfirmed for 20 s, alert and return empty results until refreshed; old edge entries expire within another 40 s. |
 | Overload | Slower responses | Shed load and return empty quickly; a missing suggestion is acceptable, a 300 ms one is not useful |
 | Snapshot store down | New versions not loadable | Keep serving current version |
 

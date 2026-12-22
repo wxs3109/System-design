@@ -12,10 +12,10 @@ This part treats common basic components as complete system design issues. They 
 | ✅ | [Rate Limiter](04-rate-limiter/) | Limit request rate by rules | Algorithm, distributed counting, rule publishing and failure strategy | API Gateway, login, payment |
 | ✅ | [Object Storage](05-object-storage/) | Persistently save and read large-scale objects | Metadata, object data, replication, erasure coding and life cycle | Video, network disk, backup |
 | ✅ | [Job Scheduler](06-job-scheduler/) | Execute tasks under specified time and constraints | Lease, Retry, DAG, fairness and scheduling accuracy | Transcoding, billing, cleanup, workflow |
-| 📋 | [Notification System](07-notification-system/) | Reliable delivery of notifications through multiple channels | Preferences, priorities, vendors, retries and unsubscribes | Social, transactional, security alerts |
-| 📋 | [Search Autocomplete](08-search-autocomplete/) | Return low-latency Top-K suggestions based on prefix | Trie, offline build, incremental update and personalization | Search, e-commerce, map |
-| 📋 | [Web Crawler](09-web-crawler/) | Discover, schedule and crawl web content | URL Frontier, courtesy strategy, deduplication and incremental crawling | Search, archiving, data platform |
-| 📋 | [Metrics Monitoring](10-metrics-monitoring/) | Collect, query indicators and trigger alarms | Time series storage, High Cardinality, Downsampling (downsampling) and alarm calculation | All production systems |
+| ✅ | [Notification System](07-notification-system/) | Reliable delivery of notifications through multiple channels | Preferences, priorities, vendors, retries and unsubscribes | Social, transactional, security alerts |
+| ✅ | [Search Autocomplete](08-search-autocomplete/) | Return low-latency Top-K suggestions based on prefix | Trie, offline build, incremental update and personalization | Search, e-commerce, map |
+| ✅ | [Web Crawler](09-web-crawler/) | Discover, schedule and crawl web content | URL Frontier, courtesy strategy, deduplication and incremental crawling | Search, archiving, data platform |
+| ✅ | [Metrics Monitoring](10-metrics-monitoring/) | Collect, query indicators and trigger alarms | Time series storage, High Cardinality, Downsampling (downsampling) and alarm calculation | All production systems |
 | 🚧 | [Message Queue / Event Stream](11-message-queue-event-stream/) | Reliable delivery of tasks, broadcasting events to subscribers, or retaining replayable partition logs | Contract boundaries of Work Queue, Pub/Sub, Partitioned Log; Ack, subscription progress, Ordering, Replay and Backpressure | Asynchronous tasks, notifications, Feeds, payments, searches, flow analysis |
 | ✅ | [Key-Value Store](12-key-value-store/) | Store and fetch opaque values by key with tunable consistency | Consistent Hashing, replication, Quorum, conflict resolution, failure detection, LSM storage | Sessions, carts, profiles, metadata, feature stores |
 

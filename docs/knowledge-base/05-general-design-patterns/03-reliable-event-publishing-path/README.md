@@ -1,6 +1,6 @@
 # Reliable Event Publishing Path
 
-The reliable event publishing link solves a specific problem: the business database has been submitted, but the corresponding events cannot be permanently lost. A common combination is Database + Transactional Outbox + Relay/CDC + Broker + Consumer.
+How do we publish an event even if the service crashes just after committing a business change? A **transactional outbox** stores the event in the same database transaction as the change. A background publisher (the relay) polls the outbox or uses change data capture (CDC) to read committed changes from the database log and forward them to a broker.
 
 This section explains how these components work together. For the principles of At-least-once Delivery, Idempotency and Retry, see [Synchronization, Asynchronous and Event-Driven](../../02-core-concepts/05-synchronous-asynchronous-and-event-driven-architecture/) and [Idempotent, Retry and Deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/); for Broker’s External Contract, see [Task Queue and Pub/Sub](../../04-Infrastructure-Components/06-task-queues-and-pub-sub/) and [Event Streaming Platform](../../04-Infrastructure-Components/07-event-streaming-platforms/).
 
@@ -64,6 +64,10 @@ It crashes when the Broker has confirmed but the Relay has not yet recorded prog
 4. Update the end-to-end Operation status if necessary.
 
 Successful consumer confirmation means that this consumer is completed, but it does not mean that all consumers are completed. Each Consumer Group has independent progress and SLO.
+
+### Example: publishing a post to a feed
+
+Commit post `p42` and outbox event `e7: PostCreated(p42)` together. The API can now confirm the post, not its appearance in every feed. If the relay crashes after the broker accepts `e7` but before marking it sent, it publishes `e7` again on restart. The feed consumer inserts each entry under a unique `(user_id, post_id)` key, treats an existing entry as success, and acknowledges only after commit. Two deliveries still leave one entry per reader.
 
 ## 4. Outbox Minimum Data Contract
 

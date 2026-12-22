@@ -73,7 +73,7 @@ How to improve: Choose at least one key link to answer:
 - Will retrying cause repeated writing?
 - What should I do if the consumer crashes after half of processing?
 - How to recover after the main database or an availability zone fails?
-- What are the data recovery point objective (RPO) and recovery time objective (RTO)?
+- What are the [recovery objectives](../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/03-replication-failover-and-disaster-recovery.md)? How much recent data can we afford to lose (RPO), and how long can the service be down (RTO)?
 
 ### 6. Use technical terms as answers
 
@@ -85,7 +85,7 @@ Improvement method: Add semantics and boundaries after technical nouns. For exam
 
 ### 7. Pursuing unnecessary strong consistency or "never downtime"
 
-All operations require strong consistency, high availability, and low latency, which usually means that the requirements have not been truly analyzed. CAP is not a memorization question, the key is how to choose different business operations.
+Demanding strong consistency, high availability, and low latency for every operation leaves a key decision unresolved. [CAP](../02-core-concepts/03-cap-and-consistency-model/02-cap-partition-and-pacelc.md) asks what happens when a network partition prevents replicas from communicating: must a read see the latest completed write, even if that means refusing the read, or can it return stale data to stay available?
 
 How to improve: Discuss semantics by operation. The tolerance levels for payment deductions, ticket booking, feed sorting, and pageview statistics are not the same. Make it clear which data cannot be wrong, which data can be converged later, and which functions can be temporarily degraded.
 

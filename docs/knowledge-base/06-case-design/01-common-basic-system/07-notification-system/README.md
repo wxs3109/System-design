@@ -10,6 +10,17 @@ The default learning path has three documents:
 
 Deep dives are optional: [Delivery state machine and deduplication](optional/optional-delivery-state-machine-and-deduplication.md) and [Provider routing, failover and quotas](optional/optional-provider-routing-failover-and-quotas.md). Multi-region active-active, a campaign product and rich in-app inbox features stay in the [Parking Lot](PARKING-LOT.md).
 
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Scope](#2-functional-scope); [Service targets](#3-non-functional-assumptions) |
+| Estimation | [Fan-out and provider limits](01-notification-system-the-main-line-of-progressive-design.md#2-back-of-the-envelope-estimates-that-change-decisions) |
+| API and Data Model | [Request and status](01-notification-system-the-main-line-of-progressive-design.md#1-requirements-and-the-external-contract); [Delivery model](#4-core-model) |
+| High-Level Architecture | [Channels and priorities](#5-target-architecture-map) |
+| Deep Dive | [Duplicate sends](01-notification-system-the-main-line-of-progressive-design.md#5-pressure-duplicates); [Consent at dispatch](01-notification-system-the-main-line-of-progressive-design.md#8-pressure-preferences-change-after-accept); [Receipts](01-notification-system-the-main-line-of-progressive-design.md#10-delivery-receipts-and-status) |
+| Trade-offs and Extensions | [Delivery and isolation choices](01-notification-system-the-main-line-of-progressive-design.md#13-trade-off-summary) |
+
 ## 1. Case portrait
 
 | Dimension | Agreement in this case |
@@ -73,8 +84,8 @@ These numbers drive reasoning, not a product SLA.
 ```mermaid
 flowchart LR
     Svc[Caller services] --> API[Notification API]
-    API --> DB[(Request store)]
-    API --> Q[(Durable queue by priority)]
+    API --> DB[(Request store and outbox)]
+    DB -->|Relay| Q[(Durable queue by priority)]
     Sched[Scheduler] --> Q
     Q --> Fan[Fan-out workers]
     Fan --> Pref[Preference and contact lookup]
@@ -85,7 +96,8 @@ flowchart LR
     RL --> P2[Provider B]
     P1 -.receipt webhook.-> Rcpt[Receipt ingester]
     P2 -.receipt webhook.-> Rcpt
-    Disp --> Status[(Status store)]
+    Disp --> Tasks[(Task claims and outcomes)]
+    Tasks --> Status[(Reporting view)]
     Rcpt --> Status
     Disp --> DLQ[(DLQ)]
 ```

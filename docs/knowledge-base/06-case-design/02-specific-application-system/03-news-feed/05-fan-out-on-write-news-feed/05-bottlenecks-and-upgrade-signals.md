@@ -1,9 +1,9 @@
-#Bottlenecks and upgrade signals
+# Bottlenecks and upgrade signals
 
 ## What is solved in this version?
 
 - Reading the first page becomes reading in the local order of `user_id`.
-- Feed latency no longer increases linearly with the number of Bob's followers.
+- A cache miss no longer requires scanning posts from every author Bob follows. Bob's own follower count affects the cost of distributing a post Bob writes, not the cost of reading Bob's feed.
 - Post requests do not wait for fan distribution to complete.
 - Outbox and idempotent writing cover the most basic asynchronous reliability.
 

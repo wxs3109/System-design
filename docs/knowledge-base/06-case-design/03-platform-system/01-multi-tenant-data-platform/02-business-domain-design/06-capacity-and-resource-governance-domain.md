@@ -29,7 +29,7 @@ Capacity(capacity_id, tenant_id, sku, total_units, state)
 CapacityAssignment(capacity_id, workspace_id, effective_at)
 Quota(capacity_id, dimension, limit, window)
 Reservation(operation_id, capacity_id, estimated_units, expires_at)
-UsageEvent(operation_id, attempt_id, workload_id, quantity, schema_version)
+UsageEvent(operation_id, attempt_id, sequence_number, workload_id, quantity, schema_version)
 UsageLedger(capacity_id, operation_id, consumed_units, period)
 ```
 
@@ -108,7 +108,7 @@ Consumption:
 - `WorkspaceDeleted`；
 - Capacity configuration events for packages or billing systems.
 
-Usage Event uses `operation_id + attempt_id + sequence_number` to remove duplicates to avoid repeated measurement of network retries.
+Release the reservation on `OperationFinished`. For `RuntimeUsageReported`, deduplicate within the tenant by `operation_id + attempt_id + sequence_number`: a retransmission keeps its sequence number, but a new usage sample gets a new one.
 
 ## 7. Cooperation with other domains
 

@@ -1,5 +1,7 @@
 # Design Serverless / Developer Platform
 
+**Status: Skeleton only (optional).** Use the questions to sketch a deployment and rollback. This outline does not include a worked design.
+
 ## Case positioning
 
 This case designs an application platform from source code or artifact to accessible Revision. It forms Build, Deploy, Runtime, Routing, Autoscaling, Observability and Metering into a closed loop for developers, covering the common platform issues of Functions and containerized applications.

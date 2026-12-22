@@ -37,7 +37,7 @@ After the delete, a slower reader repopulates the stale value for up to 5 minute
 
 ## 4. The CDN layer
 
-The edge is outside the deny list. Its bound comes from `s-maxage=60` (shared-cache TTL) on the 302 response; the purge call usually makes it seconds, but purge APIs are asynchronous and best effort, so the guarantee must not depend on them. If the business needs < 60 s, lower max-age and accept more origin traffic: at 1 M/s with a 90 % hit rate, halving max-age roughly doubles origin misses for the long tail.
+The edge is outside the deny list. The 302 response uses `s-maxage` for the remaining disable budget (at most 60 s minus the age of the last fully applied disable cutoff), capped again by time to link expiry. A 30 s delay at the origin leaves at most 30 s at the edge. As in the main line, the purge call usually makes it seconds, but purge APIs are asynchronous and best effort, so the guarantee must not depend on them. If the business needs < 60 s, lower max-age and accept more origin traffic: at 1 M/s with a 90 % hit rate, halving max-age roughly doubles origin misses for the long tail.
 
 ## 5. Verification
 

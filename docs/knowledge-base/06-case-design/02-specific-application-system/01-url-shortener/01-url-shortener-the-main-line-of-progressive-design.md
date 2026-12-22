@@ -91,15 +91,15 @@ Invariant protected: one code, one target, forever.
 | Global counter + Base62 | Single sequence → encode | Single point of write contention; codes are sequential and enumerable |
 | Counter ranges | An allocator hands each app instance a block of 100,000 IDs; instance encodes locally; optionally permute the integer before encoding | Allocator is off the hot path (one call per 100,000 creates); a crashed instance wastes its unused block — harmless; needs a bijective scramble to avoid enumeration |
 
-**Decision:** counter ranges with a keyed permutation of the integer before Base62 encoding (or random-with-conditional-insert if you prefer zero coordination). Both are defensible in an interview; what is not defensible is hash-and-truncate without a collision story. Custom aliases always go through a conditional insert, because the user picks them.
+**Decision:** counter ranges with a keyed permutation of the integer before Base62 encoding (or random-with-conditional-insert if you prefer zero coordination). Both are defensible in an interview; what is not defensible is hash-and-truncate without a collision story. Generated codes and aliases compete for the same `code` primary key. Use a conditional insert for both. If another request owns the code, return `409` for an alias or allocate a different candidate for a generated code.
 
 The allocator stores `next_block` in a strongly consistent store (a single row updated with compare-and-set, or a coordination service). Since blocks are leased, not reclaimed, a crash can never cause two instances to hold the same ID. Details and the enumeration math are in [Short-code generation](optional/optional-short-code-generation.md); general background in [Distributed unique ID](../../../02-core-concepts/10-time-ordering-and-unique-id/03-distributed-unique-id.md).
 
-Idempotent create: before allocating, look up `(owner_or_ip, Idempotency-Key)`; if present, return the stored code. The idempotency row is keyed by `(owner_or_ip, key)` and the link by `code`, so they usually live on different shards and cannot share a single-shard transaction. Instead: conditionally insert the idempotency row first with the code it reserves (`INSERT IF NOT EXISTS`); the winner then inserts the link; a retry that finds the row returns the reserved code and re-runs the (idempotent) link insert in case the first attempt died between the two writes. Only after the link insert succeeds is `201` returned. Without this, a client timeout plus retry produces two codes for one intent — not a correctness disaster, but a visible duplicate that the contract promised not to create.
+Idempotent create: look up `(owner_or_ip, Idempotency-Key)` and return the stored code only for a completed create. The idempotency row is keyed by `(owner_or_ip, key)` and the link by `code`, so they usually live on different shards and cannot share a single-shard transaction. Instead: conditionally insert the idempotency row first with the code it reserves (`INSERT IF NOT EXISTS`); the winner then inserts the link; a retry resumes the reserved insert. Store the request identity on the link to distinguish a replay from a collision. On collision, change a generated reservation with compare-and-set so concurrent retries converge on one candidate. Only after the link insert succeeds is `201` returned. Without this, a client timeout plus retry produces two codes for one intent — not a correctness disaster, but a visible duplicate that the contract promised not to create.
 
 ## 6. Pressure 2 — read scale and hot keys
 
-At 1 M redirects/s, a database answering every read needs hundreds of nodes for a tiny working set.
+At 1 M redirects/s, route cache misses from the CDN through a load balancer to stateless redirect instances. Scale these separately from creation and ID allocation; both use the same Link Store.
 
 ### Step 1: Cache-Aside in a distributed cache
 
@@ -122,7 +122,7 @@ sequenceDiagram
 - Immutable mappings mean a cached positive entry is never "wrong", only possibly disabled; TTL 5 min bounds that.
 - **Negative Cache** for unknown codes, short TTL (60 s). Without it, enumeration bots that guess random codes go straight to the database — the cache protects only keys that exist.
 - **Request coalescing** (single-flight per key on each instance) so 10,000 concurrent misses for a just-shared link produce one database read.
-- The redirect service checks `expires_at` itself on every hit, so expiry does not depend on TTL alignment.
+- Check `expires_at` on every origin hit. Cap each positive TTL, including the CDN response, at the remaining lifetime: a link expiring in 8 s can be cached for at most 8 s, even with a 60 s edge policy. Do not serve stale redirects after expiry. Reclaim expired rows later without reusing codes.
 - A successful create deletes any negative entry for its code (a custom alias or random code may have been probed before it existed); otherwise a brand-new link could answer 404 for up to 60 s.
 
 See [Cache read path](../../../05-general-design-patterns/01-cache-read-path/README.md).
@@ -134,15 +134,15 @@ A single viral code at 100 k+/s lands on one cache shard. Options:
 | Option | Gain | Cost |
 |---|---|---|
 | In-process LRU in each redirect instance (e.g., 10 s TTL) | Hot keys served from memory, cache shard is spared | Another staleness layer; must be inside the 60 s disable budget |
-| CDN caches the 302 response for 60 s (`Cache-Control: s-maxage=60, max-age=0`, or a CDN-specific TTL header) | Most clicks never reach the Region; latency for global users drops | Disable needs a purge API call; per-click stats at origin are lost for cached hits |
+| CDN caches the 302 response for up to 60 s (`Cache-Control: s-maxage=60, max-age=0, must-revalidate`, or a CDN-specific TTL header) | Most clicks never reach the Region; latency for global users drops | Disable needs a purge API call; per-click stats at origin are lost for cached hits |
 | Replicate hot keys across cache shards | Spreads load | More invalidation fan-out |
 
-**Decision:** in-process LRU (10 s) + CDN with max-age 60 s on 302 responses. The 60 s edge max-age is chosen *because* of the disable budget, not the other way round.
+**Decision:** in-process LRU (10 s) + CDN with up to 60 s of shared freshness on 302 responses. This is a ceiling, not a fresh 60 s at each layer. Subtract any delay in learning about disables (section 8) and respect link expiry.
 
 ### 301 vs 302
 
 - `301 Moved Permanently` is heuristically cacheable, and browsers typically keep it for a long time unless headers limit it: the cheapest possible redirect, but you lose clicks for stats and **you can never make a disable reach that browser**.
-- `302 Found` (or 307) keeps the browser asking every time.
+- `302 Found` (or 307) with `max-age=0, must-revalidate` makes the browser check again. A shared cache can still answer under `s-maxage`.
 
 **Decision:** 302 by default. 301 only for a product tier that explicitly gives up disable and per-click stats. This is the single most common interview follow-up.
 
@@ -166,13 +166,13 @@ Layers that can serve a stale positive answer, and the bound for each:
 
 | Layer | Bound | Mechanism |
 |---|---|---|
-| Browser | 0 (a 302 is cached only if the response grants freshness) | Use 302 with `max-age=0` for browsers and `s-maxage=60` for the CDN; do not send `private`, which forbids the CDN from caching at all |
-| CDN | 60 s | Edge max-age 60 s **plus** a purge call on disable (best effort, makes it usually seconds) |
+| Browser | 0 (a 302 is cached only if the response grants freshness) | Use 302 with `max-age=0, must-revalidate` for browsers and a bounded `s-maxage` for the CDN; do not send `private`, which forbids the CDN from caching at all |
+| CDN | 60 s | Remaining shared budget **plus** a purge call on disable (best effort, makes it usually seconds) |
 | In-process LRU | 10 s | TTL |
 | Distributed cache | 5 min TTL — too long | On disable: write DB first, then delete the cache key; a delayed second delete after ~2 s closes the read-old-then-set race |
 | Link Store replicas | replication lag | Disable write goes to the primary; redirect cache fills read from the primary or quorum after a miss |
 
-Ordering of the disable write: **database first, then invalidate**. If invalidation is lost, the 5-minute TTL would still violate the 60 s budget, so the disable path also publishes an event to a "deny list" consumed by redirect instances (a small set: disabled codes of the last hour) that is checked on every redirect. That deny list is the actual 60 s guarantee for the origin layers (the CDN is bounded by its 60 s TTL); purge and delete only make it faster. A redirect instance that starts up loads a deny-list snapshot before it joins the load balancer. Delete and force-delete publish to the same list. Full window analysis: [Disable and stale-cache window](optional/optional-disable-and-stale-cache-window.md).
+Ordering of the disable write: **database first, then invalidate**. If invalidation is lost, the 5-minute TTL would still violate the 60 s budget, so the disable path also publishes an event to a "deny list" consumed by redirect instances (a small set: disabled codes of the last hour) that is checked on every redirect. Share one 60 s budget: if the origin has applied all disables through 10 s ago, allow at most another 50 s of edge freshness. If the origin cannot establish a fresh enough cutoff, check the primary or fail closed. Purge and delete only make this faster. A redirect instance that starts up loads a deny-list snapshot before it joins the load balancer. Delete and force-delete publish to the same list. Full window analysis: [Disable and stale-cache window](optional/optional-disable-and-stale-cache-window.md).
 
 ## 9. Pressure 5 — click statistics without slowing redirects
 
@@ -187,7 +187,7 @@ flowchart LR
 ```
 
 - Redirect instances buffer click events and send in batches; if the log is unavailable, they drop events after a bounded buffer instead of blocking redirects. Loss is visible as a gap, not a latency spike.
-- Clicks served by the CDN are recovered from CDN access logs, which arrive minutes late.
+- Count edge-served redirects from CDN access logs, which arrive minutes late. Exclude requests already counted by the origin: 90 edge hits plus 10 forwarded redirects mean 100 clicks, not 10 or 110.
 - The aggregator is at-least-once; counts may be slightly high after a replay. For approximate public counters this is accepted; dedup by event ID if billing depends on clicks (then it is no longer this case).
 
 See [Batch and streaming data pipeline](../../../05-general-design-patterns/07-batch-and-streaming-data-pipeline/README.md) and [Event streaming platforms](../../../04-Infrastructure-Components/07-event-streaming-platforms/README.md).

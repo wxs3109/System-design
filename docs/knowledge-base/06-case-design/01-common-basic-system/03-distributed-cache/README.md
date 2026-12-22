@@ -8,7 +8,18 @@ The default learning path only has three documents:
 2. [Progressive Design Mainline](01-distributed-cache-progressive-design-mainline.md): Continuous derivation from single node to single Region distributed cache.
 3. [Review and Practice](02-distributed-cache-review-and-practice.md): Close-book reconstruction of the design and verification of mastery.
 
-Stop when you have completed the exercise. Caching - source data race conditions and sharding implementation options are placed in [`optional/`](optional/); multi-region, persistent KV, rich Redis capabilities and complete product management are placed in [Parking Lot](PARKING-LOT.md).
+Stop after the exercises. Optional: [Cache and source data boundaries](optional/optional-cache-and-source-data-boundaries.md) and [Shard migration and hotspots](optional/optional-shard-migration-and-hotspots.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.
+
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Learning contract](#1-learning-contract) |
+| Estimation | [Working set and throughput](01-distributed-cache-progressive-design-mainline.md#3-the-working-set-and-throughput-exceed-that-of-a-single-node-sharding-by-key) |
+| API and Data Model | [Cache operations](#3-minimum-external-contract); [Core model](#4-core-model) |
+| High-Level Architecture | [Routing and replicas](#5-target-architecture-map) |
+| Deep Dive | [Protecting the origin](01-distributed-cache-progressive-design-mainline.md#6-miss-amplification-protect-origin-before-restoring) |
+| Trade-offs and Extensions | [Rebalancing costs](01-distributed-cache-progressive-design-mainline.md#4-member-changes-expansion-cannot-be-turned-into-a-full-cold-start); [Hot and large keys](01-distributed-cache-progressive-design-mainline.md#7-hotspots-vs-big-key-load-average-does-not-prove-security) |
 
 ## 1. Learning Contract
 

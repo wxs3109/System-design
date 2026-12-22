@@ -10,6 +10,17 @@ The default learning path has three documents:
 
 Client-side sync engine details and chunking/deduplication depth are in [`optional/`](optional/); real-time collaborative editing, end-to-end encryption and multi-region active-active stay in the [Parking Lot](PARKING-LOT.md).
 
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Scope](#2-functional-scope); [Service targets](#3-non-functional-assumptions) |
+| Estimation | [Metadata writes and bandwidth](01-file-sync-progressive-design-mainline.md#2-estimates-that-change-decisions) |
+| API and Data Model | [Commit and sync API](#4-external-semantics); [Change journal](01-file-sync-progressive-design-mainline.md#6-pressure-devices-need-to-know-what-changed) |
+| High-Level Architecture | [Metadata and block paths](#6-target-architecture-map) |
+| Deep Dive | [Block negotiation](01-file-sync-progressive-design-mainline.md#4-pressure-large-files-and-unreliable-networks); [Conflicting edits](01-file-sync-progressive-design-mainline.md#8-pressure-concurrent-offline-edits) |
+| Trade-offs and Extensions | [Sync trade-offs](01-file-sync-progressive-design-mainline.md#12-trade-offs-and-where-to-stop); [Variations](02-file-sync-review-and-practice.md#4-variations) |
+
 ## 1. Case portrait
 
 | Dimension | Focus |

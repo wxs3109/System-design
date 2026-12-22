@@ -1,5 +1,7 @@
 # System design case template
 
+**Using the six-part practice form:** Sections 1–4 go directly into **Requirements**, **Estimation**, **Interfaces and data model**, and **High-level architecture**. Combine 5 and 6 in **Deep dive**: take one failure through the design, explain recovery and name the signal that confirms it worked. Put 7 in **Trade-offs and extensions**. Use 8 after the timed answer for self-review, not as another answer field.
+
 ## 1. Requirements clarification
 
 - What are the users and core scenarios?

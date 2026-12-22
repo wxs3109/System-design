@@ -13,6 +13,10 @@
 | Mode | Control plane | author_id | Check when Post is created |
 | Fan-out Job | Task | job_id | Batch progress and retries |
 
+### Why not shard Post by author?
+
+The feed already has post IDs. Hashing `post_id` lets the service route each lookup directly and batch IDs by shard. A separate Author Timeline groups IDs by `author_id` for time-range reads. Sharding Post by `author_id` instead keeps one author's history together, but a busy author concentrates load and an ID-only lookup needs routing information. Neither choice eliminates a single viral post's hot key; cache the post itself.
+
 ## Follow both directions
 
 Follow Store is the Source of Truth. Following and Followers are Derived Indexes in two query directions, not two independent facts.

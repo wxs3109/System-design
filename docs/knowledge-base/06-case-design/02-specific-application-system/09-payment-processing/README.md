@@ -24,6 +24,10 @@
 - Channel synchronization response P99 is subject to external SLA constraints. It will turn into Pending when it exceeds the deadline, and the timeout will not be interpreted as a failure.
 - Merchant callback is At-least-once, signed and replayable; 95% are delivered within 1 minute after the status is determined. Continuous failure will result in DLQ.
 
+### Size a smaller deployment first
+
+At 1 million payments/day, average throughput is about 12/s, or 120/s at a 10× peak. Over ten years that is 3.65 billion payments. At two 200-byte postings each, the ledger alone needs about 1.46 TB before indexes, replicas and backups. Start with a transactional relational database here; the larger peak above is a separate scale assumption.
+
 ## Core business closed loop
 
 1. Merchant uses the business order number, amount, currency and Idempotency Key to create a Payment Intent; the system fixes the business semantics of this fund request.
@@ -33,6 +37,14 @@
 5. After confirming the funding results, write the balanced Journal Entry using idempotent commands and publish the status changes through Outbox.
 6. Webhook Dispatcher delivers signed events to Merchant At-least-once; Merchant can use Event ID to remove duplicates, or actively query the final status.
 7. Refund creates independent Workflow and Journal Entry and does not overwrite the original Payment; continuous pending or cross-system differences are detected and repaired by Reconciliation.
+
+### Trace a timeout without charging twice
+
+1. A payment service provider (PSP) hosts card entry. Send its token, not a card number, to `POST /payments` with an order ID, amount, currency and `Idempotency-Key`. Keep raw card data out of application storage and logs.
+2. Claim `(merchant, key)` with a unique constraint. Store a request fingerprint, payment ID and response. Reject changed parameters with `409`; a concurrent duplicate waits for the claim to commit and gets the existing pending ID, and a completed retry gets the saved response. `GET /payments/{id}` returns current status.
+3. Persist the attempt and its PSP request ID before sending. For immediate capture, move from `CREATED` to `PENDING`, then to `SUCCEEDED` or a definitive `FAILED`. Timeout means **unknown**, not failed: return `202`, query the original PSP and await its signed webhook. Retry transient errors with bounded exponential backoff and jitter; resend a charge only under the same still-valid PSP idempotency guarantee. Do not retry a hard decline.
+4. Verify the webhook signature, match the attempt, amount and currency, and deduplicate by `(PSP, event_id)`. Only allow legal state transitions: a delayed pending event cannot reverse success. The synchronous response and webhook share one settlement path keyed by capture ID.
+5. In one local transaction, record success, post the journal once and enqueue the outbox event. For a USD 10 capture without fees, debit PSP receivable 1,000 cents and credit merchant payable 1,000 cents: signed postings sum to zero. Derive balances from postings; correct mistakes with new entries. At day end, match PSP settlements to attempts and journals and investigate missing or mismatched entries.
 
 ## Core topics
 
@@ -60,7 +72,7 @@
 - Synchronously waiting for the final state of the channel makes the API more intuitive, but it will spread external jitter to the system; setting Deadline and returning Pending can isolate the fault, but requires complete closed loop of query, Webhook and Reconciliation.
 - Unable to rely on a global Exactly-once Transaction across local databases and external channels; stable business IDs, idempotent Channel APIs, Immutable Ledgers and reconciliations are more reliable than "blindly retry until success".
 - Put Payment State and Ledger into the same database to facilitate atomic submission, and split them into independent services to improve isolation and governance; after splitting, Outbox, idempotent consumption, and difference detection must be used to handle inconsistency windows.
-- More aggressive channel Failover improves the success rate, but may cause repeated deductions when the results of the original channel are unknown; it can only be switched if it can be proven that the original Attempt is not effective or shares idempotent boundaries.
+- **Switching PSPs:** a circuit breaker can route new payments elsewhere. For an existing attempt, switch only if the first PSP guarantees it cannot settle and another attempt is permitted, or both routes enforce one shared deduplication contract. Sending the same key to two independent PSPs does not do this. A timeout or a temporary “not found” is not proof: keep the payment pending and reconcile.
 - Real-time balance materialization can reduce query latency, but authoritative facts should still be immutable Posting; Snapshot and Cache must be able to be reconstructed from Journal Replay.
 
 ## Interview questions

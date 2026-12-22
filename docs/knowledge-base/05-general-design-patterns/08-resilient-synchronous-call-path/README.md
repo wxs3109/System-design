@@ -65,7 +65,9 @@ Deadline is the latest completion time of the entire request; Timeout usually re
 - After the upstream has been canceled or the deadline has expired, the downstream should stop meaningless work as soon as possible;
 - You cannot use infinite timeouts to disguise resource leaks as reliability.
 
-For example, if the user request budget is 800 ms and the upstream local processing takes 100 ms, we cannot give the two serial downstreams 700 ms each. Budgets should be allocated by critical path and validated against tail delays rather than average delays.
+### Example: an 800 ms product page deadline
+
+After 100 ms of local work, reserve 50 ms to assemble and return the page. That leaves 650 ms for two serial calls: up to 500 ms for required product details and 150 ms for optional recommendations. If the details arrive at 600 ms, only 150 ms are available for recommendations, including any backoff and retries. At 750 ms, stop waiting and return the product without recommendations. Never restart the 800 ms clock at a downstream hop.
 
 ## Retry can only have clear boundaries
 
@@ -77,7 +79,7 @@ Suitable for automatic retries are usually transient failures, current throttlin
 - The downstream is already overloaded, and retrying will only increase the queue;
 - Multiple layers of calls are prepared to retry the same operation.
 
-Each of the three layers is retried three times. At worst, one entry request may be amplified into 27 bottom-layer attempts. A common practice is to perform limited retries at a layer close to the failed dependency and set a Retry Budget: retry traffic should only account for a small portion of the total traffic.
+Suppose the client, gateway, and service each make **at most three attempts per call**: the initial attempt plus up to two retries. If every layer exhausts its allowance, one request can trigger `3 × 3 × 3 = 27` attempts at the final dependency. Instead, give one layer responsibility for retries and limit the extra traffic with a [retry budget](../../02-core-concepts/06-idempotency-retry-and-deduplication/01-timeout-and-safe-retry.md).
 
 ## Circuit Breaker, Bulkhead and Admission Control
 
@@ -117,7 +119,7 @@ When designing Fallback, write clearly: where the data comes from, how old it is
 | The result of the write request is unknown | Use idempotent keys to query or retry, and reconcile if necessary | Do not treat Timeout as not executed |
 | Dependencies have just been restored | A small amount of detection, gradually restore traffic | Avoid recovery storms |
 
-If a request calls multiple dependencies in parallel, you also need to define whether they must all succeed, satisfy the Quorum, or allow partial results. Fan-out will amplify Tail Latency. For related principles, see [Tail Latency and Fan-out Amplification].
+For parallel calls, decide whether all results are required, a quorum is enough, or partial results are acceptable. Waiting for every result makes a single slow dependency more likely to delay the whole response. See [Tail Latency and Fan-out](../../02-core-concepts/02-latency-throughput-and-tail-latency/04-tail-latency-and-fan-out.md).
 
 ## Observation and verification
 
@@ -136,7 +138,7 @@ Verification cannot rely solely on unit tests. Slow response, connection failure
 
 Suitable for online reading and writing, inter-service calls that require immediate confirmation. For actions such as email sending, thumbnail generation, and offline analysis that do not require blocking the user, asynchronous links are usually more suitable.
 
-Common counterexamples include: all layers retry three times by default; connections and reads share a very large Timeout; all dependencies share a thread pool; Breaker only looks at the error rate but not slow calls; the cache can be downgraded by default if it exists; and downstream continues expensive calculations after the caller cancels.
+Common counterexamples include: every layer retries independently by default; connections and reads share a very large Timeout; all dependencies share a thread pool; Breaker only looks at the error rate but not slow calls; the cache can be downgraded by default if it exists; and downstream continues expensive calculations after the caller cancels.
 
 ## Interview Checklist
 

@@ -8,7 +8,18 @@ The default learning path only has three documents:
 2. [Progressive Design Mainline](01-object-storage-progressive-design-mainline.md): Continuously derived from a single node to a single Region Object Storage.
 3. [Review and Practice](02-object-storage-review-and-practice.md): Close-book reconstruction of the design and verification of mastery.
 
-Stop when you have completed the exercise. Erasure coding and layout evolution, verification and repair certificates are placed in [`optional/`](optional/); cross-region, rich S3 product capabilities and complete management are placed in [Parking Lot](PARKING-LOT.md).
+Stop after the exercises. Optional: [Calibration, repair and durability certification](optional/optional-calibration-repair-and-durability-certification.md) and [Erasure coding and layout evolution](optional/optional-erasure-coding-and-layout-evolution.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.
+
+## Interview guide
+
+| Answer section | Where to look |
+|---|---|
+| Requirements | [Learning contract](#1-learning-contract) |
+| Estimation | [Metadata and bandwidth](01-object-storage-progressive-design-mainline.md#4-the-number-of-objects-and-byte-size-exceeds-that-of-a-single-machine-metadata--data-independent-sharding) |
+| API and Data Model | [Object operations](#3-minimum-external-contract); [Core model](#4-core-model) |
+| High-Level Architecture | [Metadata and data paths](#5-target-architecture-map) |
+| Deep Dive | [Atomic publication](01-object-storage-progressive-design-mainline.md#3-writing-will-crash-immutable-staging--atomic-manifest-publish); [Repair](01-object-storage-progressive-design-mainline.md#7-copies-also-decay-together-checksum-scrub-and-repair-budget) |
+| Trade-offs and Extensions | [Replication versus erasure coding](01-object-storage-progressive-design-mainline.md#6-eb-level-cost-erasure-coding-and-versioned-layout); [Garbage collection](01-object-storage-progressive-design-mainline.md#9-deletion-and-gc-invisible-does-not-mean-erased) |
 
 ## 1. Learning Contract
 
