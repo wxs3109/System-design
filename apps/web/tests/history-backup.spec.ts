@@ -27,6 +27,8 @@ test('pages older history, archives it, and restores a complete lab backup in a 
   try {
     await target.goto('/practice/concurrent-update'); await expect(target.getByTestId('experiment-save-status')).toHaveText('当前操作已保存')
     const tools = target.locator('.experiment-history-tools'); await tools.getByText('历史管理与备份', { exact: true }).click()
+    // A file chosen while the first history load is running is ignored.
+    await expect(tools).toContainText('0 条 · 第 1 页')
     await tools.getByLabel('预览实验备份').setInputFiles({ name: 'backup.json', mimeType: 'application/json', buffer: Buffer.from(content) })
     await expect(tools).toContainText('将导入 31 条历史')
     await expect(target.getByTestId('concurrent-A')).not.toHaveText('已有本地快照')

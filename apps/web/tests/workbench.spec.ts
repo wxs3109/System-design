@@ -145,6 +145,8 @@ test('resizes workbench panels with an accessible keyboard separator and persist
   await page.goto('/')
   const separator = page.getByRole('separator', { name: 'Resize properties panel' })
   await expect(separator).toBeVisible()
+  // Before this the page is only server HTML and ignores the keyboard.
+  await expect(page.getByTestId('workbench-editing-surface')).not.toHaveAttribute('inert')
   const initial = await separator.getAttribute('aria-valuenow')
   await separator.focus()
   await page.keyboard.press('ArrowLeft')
