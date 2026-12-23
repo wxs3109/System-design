@@ -1,6 +1,6 @@
 # Optional: spatial index comparison
 
-Read after section 4 of the main line when you want to defend the index choice in depth.
+Review [spatial indexing](../01-proximity-service-the-main-line-of-progressive-design.md#4-pressure-2-d-query-on-1-d-indexes--map-space-to-cells) before this exercise.
 
 ## 1. Geohash details
 
@@ -11,7 +11,7 @@ Read after section 4 of the main line when you want to defend the index choice i
 
 ## 2. Quadtree details
 
-- Build: insert all points; split a node when it exceeds the leaf capacity (e.g. 100). Depth stays below ~25 for realistic data.
+- Build: insert all points; split a node when it exceeds the leaf capacity (e.g. 100). Cap depth and allow overflow for coincident points.
 - k-nearest: best-first search over nodes using a priority queue of minimum distance to each node's box; stops when the k-th result is closer than the next box.
 - Updates: insert/delete in a leaf, split or merge as needed. With rare edits, a common pattern is an immutable tree rebuilt every few minutes and swapped atomically on each server, with a small delta structure for recent edits.
 - Server startup: loading 200 M points and building takes minutes; do rolling restarts and keep a snapshot to load from.
@@ -23,7 +23,7 @@ Read after section 4 of the main line when you want to defend the index choice i
 | Shape | Quadrilateral cells on cube faces | Hexagons (plus 12 pentagons) |
 | Ids | 64-bit integer, Hilbert order: nearby ids usually nearby in space | 64-bit integer per resolution |
 | Hierarchy | Exact: each cell has 4 children | Approximate: children do not tile the parent exactly |
-| Strength | Region coverings with mixed levels, precise containment | Uniform neighbor distance, good for aggregation and smoothing (pricing, supply/demand) |
+| Strength | Region coverings with mixed levels, precise containment | Mostly six neighbors per cell, good for aggregation and smoothing (pricing, supply/demand) |
 | Used by (examples) | Google systems, MongoDB 2dsphere, Foursquare | Uber-originated, analytics and dispatch grids |
 
 ## 4. R-tree and database extensions

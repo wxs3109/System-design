@@ -1,10 +1,10 @@
 # Bottlenecks and upgrade signals
 
-## What is solved in this version?
+## What improves?
 
 - Reading the first page becomes reading in the local order of `user_id`.
 - A cache miss no longer requires scanning posts from every author Bob follows. Bob's own follower count affects the cost of distributing a post Bob writes, not the cost of reading Bob's feed.
-- Post requests do not wait for fan distribution to complete.
+- Post requests do not wait for follower distribution to complete.
 - Outbox and idempotent writing cover the most basic asynchronous reliability.
 
 ## New problems brought by Celebrity Account
@@ -15,18 +15,18 @@ This results in:
 
 - Queue backlog and visible latency increased sharply;
 - A large number of writes concentrated on the FeedItem shard;
-- Many inactive fans will never read these copies;
+- Many inactive followers will never read these copies;
 - A Celebrity Account consumes most of the distribution resources of the entire system.
 
-## Signal to enter the sixth edition
+## When to introduce hybrid distribution
 
 - Fan-out Latency P99 is dominated by a handful of Celebrity Accounts.
 - The number or cost of distribution batches for a single Post exceeds the budget.
 - The hot author's Followers partition has difficulty hosting scans.
 - A few Celebrity Accounts' single Post distribution costs exceeded budget.
 
-In the next version, all authors will no longer have a unified WRITE: ordinary authors will continue to Fan-out on Write, and Celebrity Account will be pulled from the Author Timeline when the homepage is read.
+Keep WRITE mode for ordinary posts. For high-fan-out authors, pull new READ posts from the author timeline instead.
 
-[Enter 06 Mixed Distribution](../06-hybrid-distribution-news-feed/README.md)
+[Next: News Feed: hybrid distribution](../06-hybrid-distribution-news-feed/README.md)
 
-[Return to the fifth edition directory](README.md)
+[Back to the version guide](README.md)

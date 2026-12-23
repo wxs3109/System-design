@@ -1,10 +1,10 @@
-# From Item to Operation: define how to become a run
+# From Item to Operation: running a saved definition
 
-Item is a static definition, Workload is the execution capability, and Capacity is the computing budget. Operation connects the three.
+An Item identifies the asset, a Workload supplies the engine, and Capacity funds the work. An Operation binds all three for one logical run.
 
-## 1. Who will create Operation
+## Triggers and submission keys
 
-| Trigger | Example | Source of idempotent keys |
+| Trigger | Example | Idempotency key |
 |---|---|---|
 | User | Click Run, execute SQL | `initiator + item_id + client_request_id` |
 | Schedule | Run Pipeline every day at 01:00 | `item_id + trigger_id + scheduled_time` |
@@ -15,7 +15,7 @@ The Operation Service enforces uniqueness on `(tenant_id, trigger_type, idempote
 
 For a schedule, `scheduled_time` is the intended UTC instant, not the delivery time. Two triggers for the same Item at 01:00 must run independently; replaying one at 01:03 must not run it twice. For an event, `item_id` identifies the target and `event_id` stays the same on redelivery.
 
-## 2. Minimal snapshot of Operation
+## What an Operation pins at submission
 
 ```text
 Operation(
@@ -26,85 +26,66 @@ Operation(
 )
 ```
 
-Among them, `tenant_id`, `definition_version`, `capacity_id` and permission context are solidified upon submission. This way after a task is queued for two hours, the platform still knows which version it should execute, who paid for it, and what access is allowed. Sensitive operations need to be rechecked to see if they have been revoked before they are actually run.
+Pin the definition version, Capacity and initiator. A job waiting two hours still runs the intended version against the original budget. A snapshot records who requested the work, not permanent permission to run it. Check current authorization before dispatch and when granting data access.
 
-## 3. Complete running link
+## An admitted table write
+
+After authenticating the request and authorizing the action, the Operation service saves the snapshot. This example follows the `ADMIT` path. Other [admission decisions](09-capacity-and-computing-units.md#admission-and-dispatch) do not grant an unrestricted lease.
 
 ```mermaid
 sequenceDiagram
-    participant T as Trigger / User
-    participant O as Operation Service
-    participant A as Authorization
-    participant C as Capacity Manager
-    participant Q as Durable Queue
-    participant W as Workload Worker
-    participant D as Data Storage
-
-    T->>O: Run item + idempotency key
-    O->>A: Check Run and Data permissions
-    A-->>O: Execution context
-    O->>O: Save SUBMITTED snapshot, then mark QUEUED when ready
-    O->>C: Request admission
-    C-->>O: CapacityAdmissionDecided (ADMIT)
-    O->>Q: Enqueue by class and workload
-    Q->>W: Lease operation
-    W->>D: Read inputs, stage outputs and commit snapshot
-    W->>C: RuntimeUsageReported
-    W->>O: WorkloadExecutionReported with snapshot ID
-    O-->>T: SUCCEEDED / FAILED
+    participant O as Scheduler
+    participant C as Capacity
+    participant Q as Queue
+    participant W as Worker
+    participant D as Data plane
+    O->>C: Request admission when ready
+    C-->>O: ADMIT with reservation
+    O->>Q: Enqueue via outbox
+    Q->>W: Deliver work
+    W->>O: Claim Attempt
+    O-->>W: Lease and fencing token
+    W->>D: Stage and commit output
+    D-->>W: Snapshot ID
+    W->>C: Report actual usage
+    W->>O: Report Attempt and snapshot ID
+    O->>D: Verify committed result
+    D-->>O: Confirm Operation and snapshot
+    O->>O: Record success
 ```
 
-Operation Service manages the status; Capacity Manager manages "whether the resource can be used now"; Workload Worker manages "how to execute it specifically". The three responsibilities cannot be mixed into one service.
+## One Operation, multiple Attempts
 
-## 4. Operation, Attempt and Worker
+- **Operation `op-100`:** build today's sales table.
+  - **Attempt 1:** worker A crashes before committing. Its lease expires.
+  - **Attempt 2:** worker B gets a new lease and commits the table.
 
-```text
-Operation op-100: a logical operation that the user wants to complete
-├── Attempt 1: Worker A crashes
-└── Attempt 2: Worker B retries successfully
-```
+The user sees one run. Record both Attempts for diagnostics and meter their actual usage separately.
 
-What the user sees is one Operation, while the platform records multiple Attempts internally. Otherwise, retrying will generate multiple unrelated running records, and the time consumption and Compute Units cannot be correctly summarized.
+## Operation states
 
-## 5. State machine
+| State | Meaning and next step |
+|---|---|
+| `SUBMITTED` | The snapshot is durable. Check dependencies and request admission. A hard rejection ends in `FAILED` with a reason. |
+| `QUEUED` | The Operation waits for admission, a retry slot or a worker. Only dispatch with a valid reservation. |
+| `RUNNING` | A worker holds an Attempt lease. Retryable failures can return the Operation to the queue. |
+| `CANCELLING` | Stop dispatch, request cancellation and resolve any concurrent commit before reporting a terminal state. |
+| `CANCELLED` | Cancellation won before a successful commit. |
+| `EXPIRED` | The deadline passed without a successful result. Fence outstanding writers before finalizing. |
+| `FAILED` | A non-retryable error occurred or the retry budget ran out. |
+| `SUCCEEDED` | The required result is confirmed. For a table write this means a committed snapshot. |
 
-```text
-SUBMITTED -> QUEUED -> RUNNING -> SUCCEEDED
-                |          |
-                |          +----> FAILED
-                |          +----> CANCELLING -> CANCELLED
-                +---------------> EXPIRED
-```
+## Publishing output without exposing partial writes
 
-- `SUBMITTED`: The request and snapshot have been persisted.
-- `QUEUED`: Wait for Capacity and Worker.
-- `RUNNING`: An Attempt holds a Lease.
-- `SUCCEEDED`: The output has finished committing, not just the code stopped running.
-- `FAILED`: The retry policy was exhausted or a non-retryable error was encountered.
-- `EXPIRED`: The interactive request has been waiting for too long and there is no value in continuing the execution.
+1. Read the input snapshot and stage files under `staging/op-100/attempt-2/`.
+2. Validate the files. At commit, check the current Attempt's fencing token and expected table version atomically with the update.
+3. Publish the new snapshot pointer, Operation commit record and outbox entry together.
+4. Return the snapshot ID. The outbox relay publishes `TableSnapshotCommitted` asynchronously.
 
-## 6. Output cannot directly cover formal data
+The [data plane](../02-business-domain-design/07-data-and-query-plane-domain.md#write-and-commit) commits at most one snapshot per Operation for this table. If a reply is lost, look up the committed result before retrying. Success does not require waiting for event delivery.
 
-The background job may crash halfway through. The safe approach is:
+## Interactive queries versus background jobs
 
-```text
-Read old version
--> Write to staging/op-100/attempt-2/
--> Verify output and check the current Attempt's fencing token at commit
--> Atomically update current_snapshot_id and record the event in the outbox
--> Publish TableSnapshotCommitted from the outbox
-```
+A Report query usually reads data rather than publishing a snapshot. Give it a short deadline, bounded priority and prompt cancellation on disconnect. Track whether the requested result completed, not just whether execution started. Scope cached results to tenant, effective permissions, query and data version.
 
-The [data plane](../02-business-domain-design/07-data-and-query-plane-domain.md) commits at most one snapshot per Operation for this table. A retry after a lost reply returns the committed snapshot. Only then can the Operation Service mark the run `SUCCEEDED`; it need not wait for event delivery.
-
-## 7. What is the difference between interactive Query
-
-Opening a Report also produces an Operation, but it usually:
-
-- higher priority;
-- Has a shorter deadline;
-- When the client is disconnected, it should be canceled as soon as possible;
-- Mainly reads data and does not produce long-term output;
-- Allow result caching, but the Cache Key must contain Tenant, permissions and data version.
-
-This explains why backend Pipeline and Report Query share a platform governance model but require different queues and execution strategies.
+Background jobs can wait longer and retry from durable state. Both paths use the same permission and Capacity checks but separate queues.

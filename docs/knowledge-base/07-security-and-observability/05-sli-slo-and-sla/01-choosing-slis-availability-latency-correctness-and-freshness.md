@@ -6,28 +6,24 @@ Teams often measure what is easy (CPU, pod restarts, "service is up") rather tha
 
 ## 2. SLI as a ratio
 
-Express every SLI as:
-
-```text
-SLI = good events / valid events  × 100%
-```
+For an event-based SLI, divide the number of good events by the number of valid events. Multiply by 100 to express the result as a percentage. If there are no valid events, report no data, not perfect service.
 
 - **Valid** excludes what you should not be judged on: requests rejected because of invalid input (4xx), health checks, synthetic traffic (or counted separately), traffic from abusive clients that were deliberately blocked.
 - **Good** is defined per SLI type below.
 
-Ratios aggregate cleanly across instances and regions and map directly to error budgets.
+Sum the good counts and valid counts separately across instances or regions, then divide. Averaging regional percentages gives small regions too much weight.
 
 ## 3. SLI types
 
 | Type | Good event | Typical for | Measurement point |
 |---|---|---|---|
-| **Availability** | Request answered without server error (5xx, timeout, connection failure) | Request/response APIs | Load balancer logs, client telemetry |
-| **Latency** | Request completed faster than threshold T | Interactive APIs, pages | Server histogram at the edge, real user monitoring |
+| **Availability** | Valid request succeeds without a server error, timeout or connection failure | Request/response APIs | Load balancer logs, client telemetry |
+| **Latency** | Request succeeds within threshold T | Interactive APIs, pages | Server histogram at the edge, real user monitoring |
 | **Correctness / quality** | Response was correct (verified) or full-quality (not degraded) | Payments, search, pricing, recommendations | Probers with known answers, reconciliation, degradation flags |
 | **Freshness** | Data read is newer than threshold T | Replicas, feeds, search indexes, dashboards | Watermark age / heartbeat records |
 | **Coverage / completeness** | Records processed out of records expected | Batch and streaming pipelines | Pipeline counters vs source counts |
 | **Durability** | Objects readable as written | Storage | Periodic integrity scans |
-| **Throughput** | Jobs completed within window | Batch processing | Job scheduler metrics |
+| **Timeliness** | Expected job finishes by its deadline | Batch processing | Job scheduler metrics |
 
 ### Latency SLIs use thresholds, not averages
 
@@ -38,24 +34,24 @@ Ratios aggregate cleanly across instances and regions and map directly to error 
 A system that returns wrong prices quickly is worse than one that is down. Techniques:
 
 - **Black-box probers** issue requests with known correct answers (synthetic accounts, canary data).
-- **Reconciliation** compares two independent sources (ledger vs payment provider, see [DLQ, replay, reconciliation and verification](../../02-core-concepts/06-idempotency-retry-and-deduplication/04-dlq-replay-reconciliation-and-verification.md)).
+- **Reconciliation** compares two independent sources (ledger vs payment provider, see [DLQ, replay, reconciliation and verification](../../02-core-concepts/06-idempotency-retry-and-deduplication/04-dlq-replay-reconciliation-and-verification.md#reconciliation-catches-failures-that-retries-miss)).
 - **Degradation marker**: responses served from fallback (stale cache, default recommendations) are marked and counted as "degraded", a separate quality SLI.
 
 ### Freshness for asynchronous systems
 
 ```mermaid
-flowchart LR
-  P[Producer writes heartbeat<br/>ts=now every 10s] --> Q[(Pipeline / replica / index)]
+flowchart TB
+  P["Producer writes heartbeat<br/>ts=now every 10s"] --> Q[("Pipeline / replica / index")]
   Q --> R[Reader checks newest heartbeat]
   R --> F["freshness = now - heartbeat.ts"]
 ```
 
-Inject a heartbeat record at the source and measure its age where users read. This captures every stage's lag (queue, consumer, index refresh, cache) as one user-level number, unlike per-component lag metrics.
+Inject a heartbeat record at the source and measure its age where users read. A heartbeat measures the path it actually follows. Use one per relevant partition, account for clock skew and verify that heartbeats do not bypass the queues or caches that serve real data.
 
 ## 4. User perspective vs component perspective
 
 ```mermaid
-flowchart LR
+flowchart TB
   U[User] --> CDN --> GW[Gateway] --> S1[Service A] --> DB[(DB)]
   S1 --> S2[Service B]
   m1((Client RUM)) -.-> U
@@ -65,16 +61,11 @@ flowchart LR
 
 | Measurement point | Sees | Misses |
 |---|---|---|
-| Client (RUM, mobile SDK) | Everything the user experiences, incl. DNS, CDN, network | Noisy (user networks), delayed, sampled |
-| Edge / load balancer | All server-side failures incl. gateway | Client network, DNS, CDN issues before the LB |
+| Client (RUM, mobile SDK) | Instrumented user experience including network delay | Noisy (user networks), delayed, sampled |
+| Edge / load balancer | Requests and failures observed at that edge | Client network, DNS, CDN issues before the LB |
 | Service itself | Its own processing | Requests that never reached it (LB 502, connection refused) |
 
-Rule: the **journey SLO** is measured at the edge (or client) and owned by the product-facing team; **component SLOs** for internal services are measured at their callers' side and are **tighter**, because a journey that calls five components multiplies their unreliability:
-
-```text
-journey availability ≈ product of serial dependencies
-0.999^5 ≈ 0.995
-```
+Measure the **journey SLO** at the client or edge and component SLOs at their callers. For five independent serial dependencies that must all succeed, each with availability 0.999, journey availability is about $0.999^5 \approx 0.995$ (rounded). Each dependency therefore needs a tighter target to deliver 99.9% end to end. Shared failures, retries and fallbacks change this calculation. Measure the actual journey directly.
 
 Internal platforms (databases, queues) publish SLOs to their consumers, which lets dependents design for the published level (retries, caching, degradation) instead of assuming 100%.
 
@@ -88,7 +79,7 @@ Pick 3–5 critical user journeys, not every endpoint:
 | Checkout | Availability, latency, correctness (order total matches ledger), payment success rate excluding user declines |
 | Search | Availability, latency, freshness of index (< 5 min), zero-result anomaly |
 | Notifications | Delivery within 1 min (freshness), completeness |
-| Nightly report | Completed by 06:00 (throughput), correctness by reconciliation |
+| Nightly report | Completed by 06:00 (timeliness), correctness by reconciliation |
 
 ## 6. Failure modes
 
@@ -96,5 +87,3 @@ Pick 3–5 critical user journeys, not every endpoint:
 - Excluding too much from "valid" (all 4xx) hides a broken client release that sends invalid tokens → monitor 4xx rate separately.
 - Synthetic probes only → miss real-user paths and data-dependent failures; combine probes with real traffic SLIs.
 - SLIs without per-region/tenant slicing hide a total outage for a small region inside a healthy global ratio → evaluate SLOs per region or cell for alerting.
-
-[Return to the entrance of this chapter](README.md) · [Next section: SLO Targets, Error Budgets and Release Decisions](02-slo-targets-error-budgets-and-release-decisions.md)

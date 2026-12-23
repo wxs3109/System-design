@@ -10,7 +10,7 @@ Answers in this chapter:
 - How WAF, CDN and DDoS protection absorb attacks before they reach your origin;
 - How bans, takedowns and appeals work as an operational and product process.
 
-## Chapter Navigation
+## Topics
 
 1. [Rate Limiting Dimensions, Algorithms and Quotas](01-rate-limiting-dimensions-algorithms-and-quotas.md)
 2. [Bots, Credential Stuffing, Spam and Fraud](02-bots-credential-stuffing-spam-and-fraud.md)
@@ -19,7 +19,7 @@ Answers in this chapter:
 
 The algorithm-level design of a distributed rate limiter (token bucket, sliding window, Redis counters, consistency) is a full case: [Rate Limiter](../../06-case-design/01-common-basic-system/04-rate-limiter/README.md). This chapter treats rate limiting as one tool inside abuse defence.
 
-## One minute judgment method
+## Quick design questions
 
 1. What **resource** is being protected: CPU, a database, a third-party paid API, inventory, user attention, money?
 2. Who is the **abuser**, and what identifier do they control cheaply (IP, account, device, card)? Limit on dimensions that are expensive for them to rotate.
@@ -37,7 +37,7 @@ The algorithm-level design of a distributed rate limiter (token bucket, sliding 
 | Service / business rules | Knows the business action and history | Runs after request cost is paid |
 | Async risk scoring / review | Rich features, ML, humans | Latency; damage may already be done |
 
-## A principle
+## Key principle
 
 Make abuse **expensive for the attacker and cheap for you**. Limits on identifiers the attacker gets for free (IPs from residential proxies, new accounts) slow them only a little; limits on scarce identifiers (verified phone, payment instrument, account age, reputation) and progressive friction (challenges, delays) change the economics.
 

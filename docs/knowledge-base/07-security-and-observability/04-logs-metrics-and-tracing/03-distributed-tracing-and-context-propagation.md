@@ -24,10 +24,10 @@ gantt
   GET /price              :65, 120
   section payments
   POST /charge            :130, 390
-  call psp-a              :140, 380
+  PSP request (psp-a)     :140, 380
 ```
 
-Reading this trace: the PSP call is the critical path (240 ms of 420 ms); pricing and cart are minor. Optimizing the database would not help.
+The provider request occupies 240 ms of the 420 ms journey. It is the longest leaf span and accounts for most of the 260 ms `POST /charge` call. The cart lookup and pricing are also serial here, so speeding them up can help, but the available savings are smaller.
 
 ## 3. Context propagation
 
@@ -35,11 +35,12 @@ Trace context must cross every process boundary. The standard is **W3C Trace Con
 
 ```text
 traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
-             ver-trace-id(16 bytes)-------------parent-id(8 bytes)-flags(sampled)
-tracestate:  vendor-specific key=value list
+tracestate: vendor=example
 ```
 
-**W3C Baggage** carries application key-values (`tenant.id=t-7, feature.flag=new-checkout`) to downstream services, which can add them to their own telemetry. Baggage is sent on every hop: keep it small, never put secrets or PII in it, and strip it at the trust boundary for inbound external requests (clients can forge it).
+The fields in `traceparent` are the version, 16-byte trace ID, 8-byte parent span ID and flags. `tracestate` is optional.
+
+**W3C Baggage** carries application key-values (`tenant.id=t-7, feature.flag=new-checkout`) to downstream services, which can add them to their own telemetry. Baggage may propagate across service boundaries: keep it small, never put secrets or PII in it, and strip it at the trust boundary for inbound external requests (clients can forge it).
 
 ### Across protocols
 
@@ -52,13 +53,13 @@ tracestate:  vendor-specific key=value list
 | Database | Optional SQL comment (`/*traceparent='...'*/`, sqlcommenter) to correlate slow-query logs |
 | Workflow engines | Persist context with workflow state so resumed steps continue the trace or link to it |
 
-Propagation breaks silently: one hand-written HTTP client or a thread pool that does not carry context splits the trace. Use auto-instrumentation and context-aware executors, and test that a request through the full path yields one connected trace.
+Propagation breaks silently: one hand-written HTTP client or a thread pool that does not carry context splits the trace. Use auto-instrumentation and context-aware executors, and test that a request through the full path yields connected spans or explicit trace links.
 
 Async causality has a subtlety: a message consumed hours later should usually be a **new trace linked** to the producer, not a child that makes the original trace last hours. See also [Message idempotency, deduplication and out-of-order](../../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md) for why redelivered messages produce multiple consumer spans for one producer span.
 
 ## 4. OpenTelemetry
 
-OpenTelemetry (CNCF) is the vendor-neutral standard for traces, metrics and logs (profiles in development):
+OpenTelemetry (CNCF) is a vendor-neutral framework for traces, metrics and logs:
 
 - **API + SDK** per language; **auto-instrumentation** for common frameworks and clients.
 - **OTLP** wire protocol to send telemetry.
@@ -76,9 +77,9 @@ Tracing every request in a high-volume system is costly. Options:
 | Head-based probabilistic | At root span; `sampled` flag propagated | Cheap, consistent across services | Misses rare errors and slow outliers |
 | Parent-based | Follow upstream decision | Complete traces | Inherits upstream mistakes |
 | Rate-limited / per-route | Fixed traces per second per route | Rare routes still covered | More configuration |
-| **Tail-based** | After trace completes, in collector | Keep all errors and slow traces, sample the boring ones | Collector must buffer all spans of a trace (route by `trace_id`), memory cost, decision delay |
+| **Tail-based** | At a collector after a decision window | Prioritize received error and slow traces, sample routine successes | Collector must buffer all spans of a trace (route by `trace_id`), memory cost, decision delay |
 
-Common production setup: head sample a modest percentage, always record errors at the SDK when possible, and run tail-based sampling in a collector tier with policies like "keep 100% errors, 100% > p99 latency, 100% for tenants under investigation, 1% of the rest". Record the sampling rate so counts can be re-weighted.
+A tail sampler cannot recover spans dropped by a head sampler. If rare failures matter, send all candidate spans to the tail tier, route by `trace_id`, and budget for buffering, late spans and overload. With head sampling, retention percentages apply only to received traces. Compute SLOs from unsampled event counters, not a biased trace sample.
 
 ## 6. What to put in spans
 
@@ -97,5 +98,3 @@ Common production setup: head sample a modest percentage, always record errors a
 | Untrusted inbound `traceparent` / baggage | Attackers force sampling (cost) or inject data | Restart or validate context at the edge |
 | Span explosion (span per loop iteration) | Cost, unreadable traces | Span per boundary; events for inner steps |
 | Clock skew | Child appears before parent | Trust structure; skew adjustment in backend |
-
-[Previous section: Structured Logs, Correlation and Sampling](02-structured-logs-correlation-and-sampling.md) · [Return to the entrance of this chapter](README.md) · [Next section: Telemetry Pipeline, Case Study and Checklist](04-telemetry-pipeline-case-study-and-checklist.md)

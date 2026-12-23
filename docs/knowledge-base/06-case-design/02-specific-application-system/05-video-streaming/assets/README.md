@@ -12,8 +12,6 @@ This directory saves the detailed architecture diagram of the case: SVG for Mark
 - Dotted arrow: asynchronous events, CDN Origin Fetch or derived data flow;
 - Cylinder: database; multi-layer disk: object storage; stacked rectangle: service cluster; queue shape: messaging system.
 
-It is recommended to use the Draw.io Integration extension of VS Code to edit the source file and export the SVG with the same name after modification.
-
 ## Editable source file
 
 - [Video Streaming Architecture Diagram](video-streaming-architecture.drawio): Editable nodes, connecting lines, colors and groups.

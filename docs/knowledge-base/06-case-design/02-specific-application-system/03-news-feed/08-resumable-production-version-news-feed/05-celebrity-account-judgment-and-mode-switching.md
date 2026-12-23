@@ -1,17 +1,17 @@
-#Celebrity Account judgment and mode switching
+# Choosing and switching distribution modes
 
 ## Two modes
 
-| Pattern | Meaning |
+| Mode | Meaning |
 |---|---|
-| `WRITE` | Ordinary author; write FeedItem for fans asynchronously after Post is created |
+| `WRITE` | Ordinary author; write FeedItem for followers asynchronously after Post is created |
 | `READ` | Celebrity Account; do not write large-scale FeedItem, get it from Author Timeline when reading the home page |
 
-The judgment is not just based on the number of fixed fans, but whether the expected distribution cost exceeds the budget. Key inputs include number of followers, frequency of posting, proportion of active followers, current queue backlog, and FeedItem write capacity.
+The judgment is not just based on the number of fixed followers, but whether the expected distribution cost exceeds the budget. Key inputs include number of followers, frequency of posting, proportion of active followers, current queue backlog, and FeedItem write capacity.
 
 Use different thresholds for entering and exiting READ mode to avoid frequent switching of critical points; this strategy is called Hysteresis.
 
-## The pattern belongs to Post, not just to the author
+## Why the post retains its original mode
 
 The author has the current mode, but when each Post is created, the current mode must be copied to the Post:
 
@@ -20,11 +20,11 @@ The author has the current mode, but when each Post is created, the current mode
 | `distribution_mode` | `WRITE` or `READ` |
 | `mode_version` | Author mode version, e.g. 7 |
 
-The Worker reads the schema on the Post when retrying, and cannot reread the author's current schema.
+On retry, the worker uses the mode recorded on the post, not the author’s current setting.
 
-Otherwise, it will appear: the author is WRITE when the post is published, and the author has changed to READ when retrying. Some fans of the same post receive FeedItem, while other parts rely on reading.
+Otherwise a WRITE-to-READ switch during a retry could leave a post only partially distributed.
 
-## Pattern History
+## Distribution mode history
 
 Each mode change by the author is saved as a time interval:
 
@@ -54,11 +54,11 @@ Suppose Alice changes from READ back to WRITE at 18:00:
 - READ Posts that are still within the feed retention window before 18:00 will continue to be obtained from the Author Timeline.
 - Alice cannot be completely removed from the user's pull source list until these historical READ Posts exceed the feed retention window.
 
-Therefore, the homepage cannot only look at the author's "current mode". It needs to find the READ interval that intersects the current feed time window based on the pattern history.
+Therefore, the homepage cannot only look at the author's "current mode". It needs to find the READ interval that intersects the current feed time window based on the mode history.
 
-## Why not backfill massively on switch?
+## Why avoid backfilling on a mode change?
 
-When READ is switched to WRITE, if you backfill historical READ Post to all fans immediately, another huge fan-out will occur.
+When READ is switched to WRITE, if you backfill historical READ Post to all followers immediately, another huge fan-out will occur.
 
 A more reliable solution is:
 
@@ -67,15 +67,15 @@ A more reliable solution is:
 - The read path is compatible with both sources within a limited retention window;
 - End the transition naturally after exceeding the window.
 
-## Determination indicators
+## Signals for switching modes
 
 - Estimated number of FeedItems per Post;
 - Author's number of posts per minute;
-- Ratio of active fans;
+- Ratio of active followers;
 - Queue backlog age;
 - Write capacity of each FeedItem shard;
 - READ mode brings additional Read Amplification to the home page.
 
 Mode switching is an internal strategy and does not change the external API.
 
-[Return to the eighth edition directory](README.md)
+[Back to the version guide](README.md)

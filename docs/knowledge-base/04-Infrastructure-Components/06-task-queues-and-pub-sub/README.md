@@ -8,21 +8,26 @@ A task queue sends each delivery attempt to one of several competing workers. If
 |---|---|---|
 | Any worker in the pool can handle a job | Queue | Workers compete for deliveries; the same job may be delivered again |
 | Search, notifications, and analytics must separately process the same event | Topic + subscription | Each subscription retains its own consumption progress |
-| A consumer must later reread from an old position | Event stream | Requires addressable progress and longer retention; see [Event Streaming Platforms](../07-event-streaming-platforms/) |
-| A process must persist state across multiple steps, wait for hours, or require human confirmation | Workflow | Requires durable process state; see [Workflow and Long-Running Task Platforms](../08-workflow-and-long-running-task-platforms/) |
+| A consumer must later reread from an old position | Event stream | Requires addressable progress and longer retention; see [Event Streaming Platforms](../07-event-streaming-platforms/README.md) |
+| A process must persist state across multiple steps, wait for hours, or require human confirmation | Workflow | Requires durable process state; see [Workflow and Long-Running Task Platforms](../08-workflow-and-long-running-task-platforms/README.md) |
 
 Do not default to a topic merely because work is asynchronous. If there is only one kind of background processing, a queue is usually more direct. Independent subscriptions are needed when multiple business consumers must each see the same event.
 
 ## Position in the System
 
-```text
-Task: Producer -> Queue -> Worker Pool
-
-Broadcast: Publisher -> Topic -> Subscription A -> Consumer A
-                              -> Subscription B -> Consumer B
+```mermaid
+flowchart TD
+  subgraph Task
+    P[Producer] --> Q[Queue] --> W[Worker Pool]
+  end
+  subgraph Broadcast
+    Pub[Publisher] --> T[Topic]
+    T --> SA[Subscription A] --> CA[Consumer A]
+    T --> SB[Subscription B] --> CB[Consumer B]
+  end
 ```
 
-The broker sits between producers and consumers and handles buffering, routing, delivery, and consumption progress. Whether the business database has committed and whether a consumer's external side effects have completed remain outside the broker contract. Combining a database, outbox, and broker belongs in [Reliable Event-Publishing Flows](../../05-general-design-patterns/03-reliable-event-publishing-path/).
+The broker sits between producers and consumers and handles buffering, routing, delivery, and consumption progress. Whether the business database has committed and whether a consumer's external side effects have completed remain outside the broker contract. Combining a database, outbox, and broker belongs in [Reliable Event-Publishing Flows](../../05-general-design-patterns/03-reliable-event-publishing-path/README.md).
 
 ## Input, Output, and Success Semantics
 
@@ -41,9 +46,11 @@ Three kinds of “success” must not be conflated:
 2. The broker delivers a message: a consumer has received it but may not have finished.
 3. The consumer acknowledges a message: the broker can end this delivery attempt; this does not automatically prove that business side effects are correct.
 
-A send timeout has an **unknown outcome**: the broker may not have received the message, or it may have accepted it and lost the response. [Idempotency and Safe Retries](../../02-core-concepts/06-idempotency-retry-and-deduplication/) defines whether the producer retries and how it avoids duplicating business work.
+A send timeout has an **unknown outcome**: the broker may not have received the message, or it may have accepted it and lost the response. [Idempotency and Safe Retries](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md) defines whether the producer retries and how it avoids duplicating business work.
 
-## Common External Contracts
+## Delivery guarantees, ordering and recovery
+
+Consider a worker that commits a result and disconnects before acknowledging the message. Whether the job runs again depends on delivery policy. Whether that matters depends on the business effect.
 
 ### Delivery
 
@@ -55,16 +62,16 @@ A send timeout has an **unknown outcome**: the broker may not have received the 
 
 Products commonly guarantee order “within the same session, message group, or partition key,” not globally across the entire queue or topic. A broader ordering scope usually reduces possible parallelism. If the business requires ordering only within one order, use order_id as the ordering key instead of requesting global order for all orders.
 
-### Acknowledgment and Redelivery
+### Acknowledgment and redelivery
 
 In a pull model, the consumer typically acknowledges explicitly, and the queue redelivers after a visibility timeout or lock expires. In a push model, the consumer's HTTP response usually determines success. In either model, define:
 
 - whether acknowledgment occurs before or after the business commit;
 - whether the consumer can renew the lease if processing times out;
 - whether the maximum delivery count applies per message, subscription, or queue;
-- who repairs, replays, and validates messages after they enter the DLQ.
+- who repairs, replays, and validates messages moved to a dead-letter queue (DLQ) after repeated delivery failures.
 
-## Key Configuration
+## Queue configuration and backlog management
 
 | Configuration | If too small | If too large |
 |---|---|---|
@@ -77,7 +84,7 @@ In a pull model, the consumer typically acknowledges explicitly, and the queue r
 
 Large files usually go in object storage, and the message carries only an object ID, version, and checksum. This prevents the broker from becoming storage for media or export files.
 
-## Capacity and Backlog
+### Capacity and backlog
 
 Before selecting a product, estimate at least the peak send rate, average message size, number of subscriptions, per-instance consumer processing rate, allowed backlog duration, and burst duration.
 
@@ -91,7 +98,7 @@ Key observations include:
 - DLQ growth and primary failure types;
 - independent backlog for every subscription.
 
-## Failure and Overload Behavior
+## Delivery failures, overload and replay
 
 | Scenario | What a caller or consumer observes | What the design must verify |
 |---|---|---|
@@ -103,9 +110,9 @@ Key observations include:
 | Consumers fall behind | Message age and backlog grow | Whether retention covers the recovery time |
 | One subscription fails | That subscription accumulates backlog while others usually continue | Whether the product truly isolates subscription capacity and quotas |
 
-A DLQ is an isolation area, not a recovery solution. Without alerts, repair tools, controlled replay, and business reconciliation, moving a message into the DLQ merely hides the failure.
+A DLQ isolates messages that exhaust the delivery policy. It does not repair them. Without alerts, repair tools, controlled replay, and business reconciliation, moving a message into the DLQ merely hides the failure.
 
-## Selecting Common Products
+## Choosing a broker and planning safe replay
 
 | Product form | Typical products | Better suited for | Verify during selection |
 |---|---|---|---|
@@ -115,7 +122,7 @@ A DLQ is an isolation area, not a recovery solution. Without alerts, repair tool
 
 A product name does not replace its contract. FIFO behavior, transactional sending, deduplication windows, and ordering guarantees all have specific conditions. Use the official contract for the selected SKU, region, and configuration.
 
-## Remaining Application Responsibilities
+### Application responsibilities
 
 - Define the message schema, compatibility policy, and business success semantics.
 - Design correct behavior for duplicate, out-of-order, and late messages.
@@ -124,7 +131,7 @@ A product name does not replace its contract. FIFO behavior, transactional sendi
 - Establish DLQ handling, replay, reconciliation, and audit processes.
 - Avoid unnecessary sensitive data in messages, and define retention and deletion requirements.
 
-For the principles, see [Synchronous, Asynchronous, and Event-Driven Systems](../../02-core-concepts/05-synchronous-asynchronous-and-event-driven-architecture/) and [Idempotency, Retries, and Deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/). Cross-component reliable flows belong in [General Design Patterns](../../05-general-design-patterns/).
+For the principles, see [Synchronous, Asynchronous, and Event-Driven Systems](../../02-core-concepts/05-synchronous-asynchronous-and-event-driven-architecture/README.md) and [Idempotency, Retries, and Deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md). For a worked example, see [publishing a post and updating a feed](../../05-general-design-patterns/03-reliable-event-publishing-path/README.md#what-each-success-means).
 
 ## Interview Checklist
 

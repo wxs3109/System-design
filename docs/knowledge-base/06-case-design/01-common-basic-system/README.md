@@ -1,45 +1,34 @@
-# Common basic system
+# Shared infrastructure systems
 
-This part treats common basic components as complete system design issues. They usually do not have a single product interface, are mainly called by other services, and are reused by multiple specific applications.
+These systems serve many applications. Choose a case by the contract a caller needs, then test that contract under load and failure.
 
 ## Case Map
 
-| State | Case | Externally provided capabilities | Main in-depth points | Common users |
-|---|---|---|---|---|
-| ✅ | [Load Balancer](01-load-balancer/) | Distribute requests to healthy instances | L4/L7, Health Check, Algorithm, Session and Failover | All online services |
-| 🚧 | [API Gateway](02-api-gateway/) | Provides a unified policy entrance for business APIs | Routing, authentication, Rate Limiting, Control Plane, timeout and Canary Release | Almost all external business APIs |
-| ✅ | [Distributed Cache](03-distributed-cache/) | Provides low-latency temporary data access | Sharding, replication, eviction, consistency and hotspots | Feed, search, items, sessions |
-| ✅ | [Rate Limiter](04-rate-limiter/) | Limit request rate by rules | Algorithm, distributed counting, rule publishing and failure strategy | API Gateway, login, payment |
-| ✅ | [Object Storage](05-object-storage/) | Persistently save and read large-scale objects | Metadata, object data, replication, erasure coding and life cycle | Video, network disk, backup |
-| ✅ | [Job Scheduler](06-job-scheduler/) | Execute tasks under specified time and constraints | Lease, Retry, DAG, fairness and scheduling accuracy | Transcoding, billing, cleanup, workflow |
-| ✅ | [Notification System](07-notification-system/) | Reliable delivery of notifications through multiple channels | Preferences, priorities, vendors, retries and unsubscribes | Social, transactional, security alerts |
-| ✅ | [Search Autocomplete](08-search-autocomplete/) | Return low-latency Top-K suggestions based on prefix | Trie, offline build, incremental update and personalization | Search, e-commerce, map |
-| ✅ | [Web Crawler](09-web-crawler/) | Discover, schedule and crawl web content | URL Frontier, courtesy strategy, deduplication and incremental crawling | Search, archiving, data platform |
-| ✅ | [Metrics Monitoring](10-metrics-monitoring/) | Collect, query indicators and trigger alarms | Time series storage, High Cardinality, Downsampling (downsampling) and alarm calculation | All production systems |
-| 🚧 | [Message Queue / Event Stream](11-message-queue-event-stream/) | Reliable delivery of tasks, broadcasting events to subscribers, or retaining replayable partition logs | Contract boundaries of Work Queue, Pub/Sub, Partitioned Log; Ack, subscription progress, Ordering, Replay and Backpressure | Asynchronous tasks, notifications, Feeds, payments, searches, flow analysis |
-| ✅ | [Key-Value Store](12-key-value-store/) | Store and fetch opaque values by key with tunable consistency | Consistent Hashing, replication, Quorum, conflict resolution, failure detection, LSM storage | Sessions, carts, profiles, metadata, feature stores |
+| State | Case | Design question |
+|---|---|---|
+| ✅ | [Load Balancer](01-load-balancer/) | How do health checks and draining affect routing? |
+| 🚧 | [API Gateway](02-api-gateway/) | Which policies belong at the API boundary? |
+| ✅ | [Distributed Cache](03-distributed-cache/) | What protects the origin during a cold start? |
+| ✅ | [Rate Limiter](04-rate-limiter/) | Who spends a shared quota atomically? |
+| ✅ | [Object Storage](05-object-storage/) | When are bytes durable and visible? |
+| ✅ | [Job Scheduler](06-job-scheduler/) | Who may claim work after a crash? |
+| ✅ | [Notification System](07-notification-system/) | What does acceptance prove about delivery? |
+| ✅ | [Search Autocomplete](08-search-autocomplete/) | How do trends and removals reach cached results? |
+| ✅ | [Web Crawler](09-web-crawler/) | How can a frontier respect host limits at scale? |
+| ✅ | [Metrics Monitoring](10-metrics-monitoring/) | How do series limits protect alert evaluation? |
+| 🚧 | [Message Queue / Event Stream](11-message-queue-event-stream/) | Who owns progress and what can be replayed? |
+| ✅ | [Key-Value Store](12-key-value-store/) | When do quorums overlap and how do replicas converge? |
 
-✅ full reading path &nbsp;·&nbsp; 🚧 partial content &nbsp;·&nbsp; 📋 skeleton only.
-Markers are derived from the tree by `node .tools/case-status.mjs`; do not edit them by hand.
+✅ Full reading path · 🚧 Partial reading path · 📋 Outline only.
 
 ## Learning requirements
 
-Each case should not only talk about algorithms or individual nodes, but also cover:
+For each design, trace one request from the caller to the authoritative state. Then ask:
 
-- External API or protocol;
-- Control Plane and Data Plane;
-- Where the status exists;
-- How to expand, shard and handle hotspots;
-- Whether data is lost, executed repeatedly, or temporarily unavailable when a node fails;
-- Which specific applications will reuse it.
+- What do success, failure and timeout mean? Can a retry duplicate work or return stale data?
+- What changes when one node, tenant or key exceeds its budget?
+- Which state survives a crash, and which can be rebuilt from a log or snapshot?
+- How does the data plane behave during a configuration rollout or control-plane outage?
+- Which responsibilities stay with the application, such as authorization, idempotency or reconciliation?
 
-The common base system is the contract boundary that other cases rely on, not just algorithmic problems. Each article should also clarify:
-
-- Semantics that clients can rely on: Ordering, Durability, Consistency, Delivery, Freshness, TTL or Fairness;
-- How to publish, version, and rollback the control plane configuration, and what data plane behavior is maintained when the control plane fails;
-- Whether the client may see duplicate, out-of-order, old values ​​or Unknown Outcome after timeout, retry or disconnection and reconnection;
-- Per-tenant / Per-key / Per-partition isolation, quotas, hotspots and backpressure;
-- Which states are authoritative facts and which can be reconstructed from Log, Replica or Snapshot;
-- The client must still bear its own responsibilities after accessing it, such as Idempotency, Reconciliation, permission judgment or service degradation.
-
-When writing a specific application, you can link to the principles in this directory, but you must still explain the specific semantics, failure impact, and recovery responsibilities that the application relies on; just writing "use Cache / Queue / Scheduler" does not complete the reuse design.
+For example, a queue can redeliver an invoice job after a crash. The billing service must still prevent a second charge.

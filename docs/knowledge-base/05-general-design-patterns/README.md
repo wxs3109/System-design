@@ -1,105 +1,43 @@
-# General design patterns
+# General Design Patterns
 
-This chapter only covers reusable collaboration methods between two or more components, services, or state boundaries. Each pattern must have clear data flow or control flow, Source of Truth, Success Semantics, Failure Window, Recovery and Verification.
+A design pattern explains how components cooperate across state boundaries. For example, a queue can redeliver a message, but it cannot recover a message that the producer never sent. A transactional outbox closes the gap between committing a change and publishing its event.
 
-Individual concepts, algorithms, or products do not belong in this chapter; nor do complete business systems.
+## Choosing a pattern by problem
 
-## Position in the entire set of notes
+Start with [choosing and explaining design patterns](00-how-to-select-and-express-patterns/README.md). Then follow the pressure in your case rather than applying every pattern.
 
-| Chapter | Responsible Questions | How to use this chapter |
+| Problem | Pattern | Decision |
 |---|---|---|
-| 02-Core concepts | CAP, idempotence, Retry, Backpressure, Saga, RPO/RTO and other principles | Provide semantics and Trade-off |
-| 03-Data and Storage | Data model, index, authority and derivation relationships | Determine the role of each state in the link |
-| 04-Infrastructure components | Database, Cache, Broker, Workflow, Mesh, etc. Black-box Contract | Provides composable component capabilities |
-| 05-General Design Patterns | How multiple states and components form a stable link | Responsibilities of this chapter |
-| 06-Case Design | News Feed, YouTube, Booking and other complete systems | Reuse the pattern in this chapter and evolve step by step |
+| Repeated reads overload the database | [Cache read path](01-cache-read-path/README.md) | Which values can be stale, and for how long? |
+| Queries need more capacity or a different layout | [Read scaling and derived read models](02-read-scaling-and-derived-read-model/README.md) | Replica, materialized view or search index? |
+| A committed change must reach consumers | [Reliable event publishing](03-reliable-event-publishing-path/README.md) | How will publication survive a crash? |
+| Work outlasts the request | [Long-running tasks](04-long-running-task-submission-and-execution/README.md) | What does acceptance guarantee? |
+| One action affects many targets | [Fan-out and aggregation](05-fan-out-and-aggregation/README.md) | When should distribution and merging happen? |
+| Several services must complete one process | [Sagas and business workflows](06-saga-and-business-workflow/README.md) | Which steps require compensation? |
+| Reports need repeatable inputs | [Batch and streaming pipelines](07-batch-and-streaming-data-pipeline/README.md) | When is output safe to publish? |
+| A dependency can exhaust the request budget | [Resilient synchronous calls](08-resilient-synchronous-call-path/README.md) | Which attempts and fallbacks are safe? |
+| One fault affects too many tenants | [Cells and multi-region topologies](09-cell-and-multi-region-topology/README.md) | Who owns writes during isolation? |
+| A live system must be replaced | [Evolution and data migration](10-evolution-and-data-migration/README.md) | What evidence permits cutover or rollback? |
 
-For example, exponential backoff is 02; Kafka Consumer Group is 04; the collaboration of Database, Outbox, Relay, Broker, and Consumer is 05; and how News Feed uses this link is 06.
+## Following a design through failure
 
-## Mode admission criteria
+1. **Normal path:** identify the source of truth, show each read and write, and mark the point at which the API responds. What remains unfinished?
+2. **Failure path:** interrupt execution between two commits. What might be missing, duplicated, stale, partially complete or unknown to the caller?
+3. **Recovery path:** identify who scans, retries, compensates, rebuilds or reconciles. How is progress recorded, and what proves recovery is complete?
 
-Before a topic can enter this chapter, both of the following must be met:
+For a concrete example, compare [message idempotency](../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md), the [queue delivery contract](../04-Infrastructure-Components/06-task-queues-and-pub-sub/README.md), [outbox publication](03-reliable-event-publishing-path/README.md#commit-publish-and-consume) and the [news feed case](../06-case-design/02-specific-application-system/03-news-feed/README.md).
 
-1. Involves at least two components or two clear state boundaries;
-2. Can be reused in multiple business systems;
-3. Able to draw stable normal data flow or control flow;
-4. Be able to point out the Source of Truth and API Success Semantics;
-5. Able to enumerate important Failure Window and the results seen by the caller;
-6. There are Recovery, Rebuild, Compensation or Reconciliation methods;
-7. There are simple solutions, applicable conditions, counterexamples and upgrade signals.
+## Distinguishing similar patterns
 
-Just listing the components, just drawing the normal flow, or just saying "eventually consistent" does not complete a pattern.
-
-## Table of Contents and Learning Sequence
-
-| Sequence | Topics | Problems solved |
-|---|---|---|
-| 00 | [How to select and express patterns](00-how-to-select-and-express-patterns/) | How to select and express patterns from Invariant and Failure Window |
-| 01 | [Cache Read Link](01-cache-read-path/) | How Cache and Source of Truth form a low-latency read path |
-| 02 | [Read Scaling and Derived Read Model](02-read-scaling-and-derived-read-model/) | Replica, Materialized View and Search How to scale reading |
-| 03 | [Reliable event publishing link](03-reliable-event-publishing-path/) | How to publish and consume events recoverably after business submission |
-| 04 | [Long task submission and execution](./04-long-running-task-submission-and-execution/) | How API, Operation, Queue and Worker complete background tasks |
-| 05 | [Fan-out and Aggregation](05-fan-out-and-aggregation/) | How to distribute and merge results through Fan-out on Write or Fan-out on Read |
-| 06 | [Saga and business workflow](06-saga-and-business-workflow/) | How multiple local submissions form a recoverable business process |
-| 07 | [Batch and Streaming Data Pipeline](07-batch-and-streaming-data-pipeline/) | How Source, Processing and Sink continuously produce analysis results |
-| 08 | [Flexible Synchronization Call Chain](08-resilient-synchronous-call-path/) | How to cooperate with deadline, retry, isolation and degradation |
-| 09 | [Cell and Multi-region Topology](09-cell-and-multi-region-topology/) | How to control Routing, Data Ownership and Isolation Blast Radius |
-| 10 | [Evolution and Data Migration](./10-evolution-and-data-migration/) | How Backfill, Change Capture, Validation and Cutover collaborate |
-
-**Start with 00.** Then follow the case rather than reading every pattern in order. For a slow read, start with 01 and consider 02 if the query needs a different data layout. For background work, read 03 (reliable publishing) before 04 (task execution). For a synchronous dependency, go straight to 08 (deadlines and retries). Use 05–07 and 09–10 only when the case calls for them.
-
-## Three fixed expression paths
-
-Each pattern must express:
-
-### Happy Path
-
-What each component reads and writes, where the API returns, and how the asynchronous steps continue.
-
-### Failure Path
-
-When a break occurs between two status commits, will it be missing, duplicated, stale, partially completed, or will the result be unknown.
-
-### Recovery Path
-
-Who scans, retries, compensates, rebuilds or reconciles, how progress is recorded, and how recovery completion is proven.
-
-## Key differences between themes
-
-| Similar looking questions | Actual boundaries |
+| Alternatives | Key distinction |
 |---|---|
-| Cache and Derived Read Model | Authoritative Read can be executed after Cache miss; Derived Read Model reorganizes data for specific queries and requires reconstruction verification |
-| Reliable event publishing with Saga | Outbox propagates committed facts; Saga manages business intermediate state and Compensation of multiple services |
-| Long tasks and workflow | Ordinary long tasks revolve around an Operation and Worker; business workflow coordinates multiple steps with independent states |
-| Follow Bidirectional Index and Fan-out | Bidirectional index provides two Query Directions; Fan-out distributes a job or result to a large number of targets |
-| Batch pipelines vs. online migration | Pipelines continuously generate analysis or derived results; migration involves transferring authority and eventually exiting the old system |
-| Multi-region Replication and Cell | Multi-region focuses on geographical availability; Cell first focuses on Blast Radius and Tenant data ownership |
+| Cache or derived view | A miss can often load one object. A query-specific view may need a full rebuild. |
+| Outbox or Saga | An outbox propagates committed facts. A Saga coordinates steps and compensations. They can work together. |
+| Task or workflow | One worker can complete an independent task. A workflow persists decisions across steps and waits. |
+| Bidirectional index or fan-out | An index supports two lookup directions. Fan-out sends work to many targets. |
+| Pipeline or migration | A pipeline produces ongoing results. A migration eventually retires the old path. |
+| Region or cell | Regions address geographic needs. Cells limit the scope of a fault. |
 
-## Fixed output for each pattern
+## Interview practice
 
-1. Problems to be solved and business invariants;
-2. Why the simplest solution is not enough, and the signals for upgrading;
-3. Participating components, status roles and owners;
-4. Happy Path and API Success Semantics;
-5. Failure Window and the caller can see the result;
-6. Fallback, Recovery, Rebuild, Compensation and Verification;
-7. Latency, throughput, correctness, availability and cost Trade-off;
-8. Applicable conditions, counterexamples and alternatives;
-9. In which cases it is reused.
-
-The product name only needs to help positioning, and the specific contract should be linked to 04. There is no need to repeat the product encyclopedia in this chapter.
-
-## You should be able to answer after studying
-
-- Why do you need this composition instead of a component or a local transaction?
-- Which is the authoritative fact and which is just cached, transmitted state or derived results?
-- When the API returns success, where has the entire link been reliably completed?
-- How is each Failure Window discovered (Detection), recovered (Recovery) and verified (Validation)?
-- What latency, write amplification, state, and operational costs does the pattern add?
-- What upgrade signals are worth introducing and when should they be kept simple?
-
-## Terminology convention
-
-Mode names and mechanism names are preferably kept in common English, such as `Fan-out`, `Backfill`, `Replay`, `Watermark`, `Lease`, `Circuit Breaker`, `Jitter` and `Write Amplification`. Explain each term in plain English on first use, then use the same name throughout.
-
-If the content can be finished with only one product, you should go back to 04; if you start to answer all the needs of a specific business, you should go to 06.
+Choose a [case](../06-case-design/README.md) and fill out a [one-page pattern card](00-how-to-select-and-express-patterns/README.md#building-a-one-page-pattern-card). Explain why a local transaction or direct call no longer meets the target. Separate [authoritative facts from derived copies](../03-data-and-storage/05-source-of-truth-and-derived-view/README.md), identify the most important failure window and name a recovery check. Finish with the added latency, storage, write amplification and operating cost.

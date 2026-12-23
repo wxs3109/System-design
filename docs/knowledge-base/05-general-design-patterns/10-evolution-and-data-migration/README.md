@@ -1,216 +1,109 @@
 # Evolution and Data Migration
 
-System evolution often requires migrating traffic and data from the old implementation to the new implementation while continuing to accept online requests. This pattern combines Backfill, Change Capture, Shadow, Verification, Cutover, and Rollback to make migration an observable, pauseable, and provably complete process.
+Suppose a catalog must move to a new database. If the copy fits a maintenance window, pause writes, copy the data, verify it and switch. Online migration saves downtime but introduces two versions, replication lag and the need to account for every write during cutover and rollback.
 
-This article discusses how multiple old and new components work together. For field compatibility, TTL and data life cycle, see [Schema Evolution and Data Life Cycle](../../03-data-and-storage/09-schema-evolution-and-data-life-cycle/); deployment tools such as Canary and Blue-Green themselves are not expanded here.
+## Choosing the migration boundary
 
-## 1. Invariant to be protected
+Use online migration when the copy exceeds permitted downtime, writes cannot stop for the whole copy, or the replacement needs a gradual rollout. Choose a stable unit such as a tenant, region or key range. Two requests for the same object must agree on its write authority, even during a percentage rollout.
 
-- There is only one clear writing authority at any time, or there is only one conflicting interpretation of the double writing rules;
-- All historical data before the migration starts will eventually enter the target;
-- New writes during migration will not fall behind Backfill;
-- Deletions, permission revocations and version changes are migrated together with ordinary records;
-- Before switching, it can be verified that the target meets key business invariants;
-- Pause, Resume or Rollback on failure instead of relying on manual guessing of Watermark.
+For each unit, identify one authoritative writer at a time. Preserve historical records in scope and every subsequent committed change, including deletions and permission revocations. A successful API response means the current authority has committed the write, not that the target has caught up.
 
-If you can't tell which side has the final say, you shouldn't start double-writing or switching.
+## Components and migration state
 
-## 2. First determine whether online migration is required
-
-The simplest solution is to stop writing, copy, verify, and switch. This is usually safest if the data volume is small and the maintenance window is acceptable.
-
-Online migration is only required when the following signals occur:
-
-- The full copy time exceeds the acceptable downtime window;
-- Business cannot stop writing during migration;
-- New implementations need to pass real traffic verification first;
-- Migration must be gradual by Tenant, Region or percentage;
-- Rollback requires keeping the old system for a period of time.
-
-Online migration reduces downtime but increases dual-version, change lag, late writing, and rollback data compatibility.
-
-## 3. Participate in Component and State
-
-| Component or state | Role | Authority relationship |
-|---|---|---|
-| Old System | Current production read and write | Usually authoritative before switch |
-| New System | Migration target | Take over authority after verification |
-| Backfill Worker | Copies historical snapshots | Does not create business facts on its own |
-| Change Capture/Log | Deliver deltas during migration | Based on source commit order and version |
-| Migration State | Logging Scope, Phase, Watermark, and Errors | Source of Truth for Migrating Control Plane |
-| Validator | Compares records, versions, and invariants | Only reports or prevents switches, does not modify facts |
-| Router / Feature Flag | Decide whether to read or write old or new | Follow approved migration status |
-
-Migration State should at least record Scope, Phase, Snapshot Watermark, Change Watermark, Validation Status, Cutover Version and Owner.
-
-## 4. Standard Migration Phase
-
-### 4.1 Expand: Create a compatible entrance
-
-Old and new code first understands compatible APIs, schemas, or events. The target system has not yet taken over authoritative traffic.
-
-### 4.2 Snapshot/Backfill: Copy History
-
-Start scanning the Source Data from the clear Watermark, and write to the Target based on the stable Key. Backfill must be Idempotent, Partitionable, Rate Limitable, and Pauseable, and a failure list must be recorded. Watermark indicates the position that a certain stage has been processed to, not a vague "progress".
-
-### 4.3 Change Capture: Catch Up incremental changes
-
-Captures additions, updates, and deletions that occur after the Snapshot and applies them to the target in a source version or sequence. Late, old Backfill results cannot overwrite newer deltas.
-
-### 4.4 Validate: Verify completeness and correctness
-
-Compare quantities, checksums, version distributions, references, and business invariants. Key data such as amounts, permissions, and Tenant isolation cannot be switched based on just a small sample approval.
-
-### 4.5 Shadow: Verify behavior with real requests
-
-The main request is still answered by the old system, and safe read requests or side-effect-free traffic are copied to the new system and the results and performance are compared. Shadow results cannot affect users or produce real side effects.
-
-### 4.6 Cutover: Gradual switching
-
-First perform a read cutover on the controlled Scope, and then perform a write cutover after the conditions are met. Cutover can be advanced by Tenant, Region, Key Range or percentage, and an Observation Window is set for each step.
-
-### 4.7 Contract: Exit the old path
-
-After confirming that there is no old caller, all increments have been caught up to the target Watermark, and the Rollback Window has ended, stop Dual Write, delete the old Route, and take the old Storage offline. Contract is always the last step.
-
-## 5. Happy Path and Success Semantics
-
-The normal link can be summarized as follows: historical data enters the New System through Backfill; the online increment of the Old System is caught up through Change Capture; the Validator compares both sides; after the Lag and invariants meet the standards, the Router switches the controlled Scope from Old to New.
-
-The meaning of API success before the switch is still defined by Old System commits. Change Capture and target updates can be completed later, but must be recoverable and meet migration aging goals.
-
-After switching the write authority, all normal write paths must comply with the new routing version; you cannot rely solely on deployment time and assume that all instances are updated at the same time.
-
-## 6. How to prevent backfill and online writing from overwriting each other
-
-The danger window is when Backfill first reads the old value, the online request then writes the new value, and finally Backfill writes the old value to the target.
-
-Common data contracts include:
-
-- Each record carries the source version or monotonic sequence;
-- The target only accepts higher versions;
-- Backfill uses conditional writing and cannot overwrite existing new versions;
-- Delete the use of Tombstone or delete the version to prevent the old value from being resurrected;
-- Repeated writing of the same version yields the same result;
-- Unsortable conflicts go into exception list, no silent guessing.
-
-This is just the version requirement for migration; see [Core Concepts](../../02-core-concepts/) for the principles of concurrency, idempotence and sequence.
-
-## 7. Why is Dual Write not the default solution?
-
-When the application writes Old and New at the same time, network failure will cause one side to succeed and the other side to fail. If there is no common business, you must answer:
-
-- Which side is written first, which side determines the success of the API;
-- Where to recover the write intent after the second side fails;
-- Both sides are successful but the content is different, who covers whom;
-- Whether retrying will produce repeated side effects;
-- How to roll back writes unique to the new system back to the old system.
-
-Therefore, it is usually preferred to use "single authoritative write + recoverable change capture" instead of letting the request path directly bear unconstrained double writes. When double writing is really necessary, the duration and scope should be limited, and reconciliation repairs should be retained.
-
-## 8. Shadow Read and Double Read
-
-### Shadow Read
-
-The old system results are returned to the user, the new system results are only used for comparison. It is suitable for verifying correctness, latency and capacity without changing user behavior.
-
-Note: Asynchronous Shadow may see different time points; random fields and sorting Tie-breakers require standardized comparisons; sensitive data must maintain authorization and audit boundaries; Shadow traffic should have an upper limit.
-
-### Dual Read and Fallback
-
-The new system reads it first, and falls back to the old system if it is missing or wrong. This reduces cutover risk but may mask migration gaps in the long term. The Fallback Rate must be monitored and the exit date must be set. Fallback cannot be regarded as a permanent correctness mechanism.
-
-## 9. Failure Window and Recovery
-
-| Failure Window | External Behavior | Recovery | Validation |
-|---|---|---|---|
-| Backfill Worker interrupted | Part of history not copied | Continue from Partition Watermark | Scope coverage and Key collection |
-| Change Capture lags behind | Target data is older | Rate-limit Backfill, expand Consumer to catch up | Change Lag and source target version |
-| Missing deletion events | Deleted records appear in the target | Replay Tombstone, differential scan | Deletion and permissions Invariant |
-| Shadow results are different | Users still read old results | Classification Schema, time point or logical differences | Difference rates and business samples |
-| Some Scope cutover failed | Different Scope uses different Source of Truth | Router rollback by Route Version | Routing and writing location of each Scope |
-| Old writes are late after Cutover | Disagreement between the two sides | Reject the old Epoch and capture late writes | Source write QPS is reset to zero and version reconciliation |
-| Rollback occurs | Older systems may lack new writes | Reverse Sync, or stop writing after executing Rollback | Rollback Checkpoint with Invariant |
-
-The migration control plane must allow Pause instead of automatically expanding the Scope when an error occurs.
-
-## 10. Verification cannot only compare the total number of rows
-
-There are at least four levels:
-
-1. **Coverage**: Whether each Scope is scanned and whether failed items are reset to zero;
-2. **Record**: Key, version, checksum and deletion status are consistent;
-3. **Relationship**: Whether reference, uniqueness, tenant boundary and quantity aggregation are established;
-4. **Behavior**: Whether representative APIs are equivalent in terms of permissions, sorting, paging, and error handling.
-
-The verification results need to be bound to Snapshot and Change Watermark. Just saying "it was consistent yesterday" cannot prove that it is still consistent when switching today.
-
-## 11. Cutover Gate
-
-- Backfill coverage reaches the target and exceptions have been classified;
-- Change Lag is lower than the upper limit and can continue to catch up to the latest Change Watermark;
-- Key invariants and difference rates pass the threshold;
-- The new system capacity, tail latency and error rate are verified by real traffic;
-- Routing changes can be rolled back by Scope;
-- On-call, Dashboard and repair tools are ready;
-- The old system can still accept traffic within the rollback window;
-- The direction of rollback data and the last safe point are clear.
-
-Switches are evidence-based state transitions, not release times on the calendar.
-
-## 12. Usage boundaries of Strangler Fig
-
-Strangler Fig allows the Router to gradually shift traffic from the old system to the new system by API, tenant, or business capabilities. It's suitable for long-term replacement where the scope can be clearly demarcated.
-
-The main risk is that the old and new systems call each other for a long time, forming circular dependencies and repeated business rules. Each Scope should have a completion definition: authoritative writes have been switched, old calls have been zeroed out, data has been verified, the rollback period has ended, and old code can be deleted.
-
-If you can't find stable boundaries, refactor the interface or data ownership first, don't hide the coupling with a more complex Router.
-
-## 13. Trade-off
-
-| Revenue | New consideration |
+| Component | Responsibilities |
 |---|---|
-| Reduce or eliminate downtime | Long-term coexistence of old and new versions |
-| Real traffic verification available | Shadow, double read and comparative costs |
-| Risks can be limited by scope | Routing and Migration State are more complex |
-| Rollbackable | Requires preservation of old capacity and reverse data plan |
-| Provable Data Correctness | Backfill, Change Capture, Verification and Repair Tool Costs |
+| Source and target | Accept authoritative writes only under the current ownership rules |
+| Backfill workers | Copy a consistent snapshot in resumable, rate-limited partitions |
+| Change capture | Retain and deliver committed changes across the snapshot boundary |
+| Migration controller | Persist scope, owner, phase, checkpoints, errors, validation results and routing epoch |
+| Validator | Compare records and business invariants; block an unsafe transition |
+| Router | Follow the approved assignment and attach the routing epoch |
 
-The more gradual the migration, the more states and the longer they last. Small systems should not mechanically replicate the entire online migration topology.
+A watermark identifies a precise processing boundary, such as the last contiguous source log position applied per partition. A percentage complete cannot tell a restarted worker which changes remain.
 
-## 14. Case reuse
+## Copying history without losing live changes
 
-- Database replacement: historical Backfill, Change Capture catch-up, Dual Read Validation, press Tenant cutover;
-- Search index upgrade: create new index, Backfill, Dual Query comparison, Alias ​​Cutover;
-- Single-unit disassembly service: Router gradually changes data authority according to its business capabilities;
-- Object Key migration: copy objects, verify Checksum, cut metadata references, and clean up old objects;
-- Multi-tenant platform: Migrate to a new cell by Tenant Placement and verify tenant-level integrity.
+1. **Expand.** Make both versions understand compatible APIs, events and [schemas](../../03-data-and-storage/09-schema-evolution-and-data-life-cycle/README.md). Keep the source authoritative.
+2. **Capture a boundary.** Arrange change retention before scanning. Record a snapshot and matching log positions so no committed change falls into a gap.
+3. **Backfill.** Copy by stable key. Persist partition checkpoints and failed keys. Make the copy safe to pause and retry.
+4. **Catch up.** Apply inserts, updates, deletions and access changes since the snapshot. Track lag and ensure the source retains the log long enough.
 
-The complete business structure is still responsible for [Case Design](../../06-case-design/).
+### Preventing stale writes and resurrection
 
-## 15. Common mistakes
+A worker reads version 7, then a live change deletes the record at version 8. If the target physically removes the row and forgets its version, the delayed copy can recreate it.
 
-- Start double writing without single writing authority;
-- Backfill has no version conditions and covers new online values;
-- Only new additions and updates are migrated, deletions and permission revocation are omitted;
-- Shadow requests produce real side effects;
-- Double read fallback exists for a long time, covering up the lack of target data;
-- Only compare totals and do not check business invariants;
-- Delete the old Schema or old system first, and then find that it needs to be rolled back;
-- All Tenants switch at once, no controllable Scope;
-- Claims to be rollbackable, but does not handle new writes after the switch.
+Propagate and retain a **tombstone or deletion version** until no older backfill, replay, retry or restored copy can reintroduce the value. Apply a full record only if its source version is newer, using an atomic condition. Replaying an identical version is a no-op. Investigate conflicting values at the same version. For incremental deltas, preserve order and repair gaps rather than discarding required earlier operations.
 
-## 16. Checklist
+### Why two independent writes are fragile
 
-- [ ] Clarify the writing authority at each stage before and after migration;
-- [ ] Snapshot, Change Capture and Cutover Watermark are trackable;
-- [ ] Backfill is idempotent and will not overwrite later versions;
-- [ ] Deletions, permissions and tombstones are migrated along with normal records;
-- [ ] Shadow has no side effects, and there are exit conditions for double-read rollback;
-- [ ] Validation covers records, relationships, behaviors and business invariants;
-- [ ] Cutover can be paused and rolled back by Scope;
-- [ ] Rollback can handle new writes after the switch;
-- [ ] Contract will only be executed after the rollback window ends;
-- [ ] In small-scale scenarios, consider downtime migration first.
+Without a shared transaction, one write can commit while the other times out. Prefer one authoritative commit plus recoverable change capture. If temporary dual writes are unavoidable, define which commit determines success, where repair intent is stored, how retries are deduplicated and which side wins a conflict. Bound the rollout and reconcile both copies.
 
-[Return to the table of contents of this chapter](../README.md)
+## Verifying data and behavior before cutover
+
+Tie every comparison to a snapshot and applied change positions. Equal row counts can hide both missing keys and extra rows.
+
+- **Coverage:** check all partitions, key sets and unresolved exceptions.
+- **Records:** compare versions, checksums and deletion status.
+- **Relationships:** test references, uniqueness, monetary totals, tenant isolation and access rules. Sampling alone cannot establish critical invariants.
+- **Behavior:** compare representative queries, ordering, pagination, authorization and errors.
+
+### Shadow reads versus fallback
+
+A shadow read returns the original result and compares it with a side-effect-free request to the target. Cap shadow load, preserve authorization and audit boundaries, and normalize nondeterministic fields. Distinguish different observation times from logic errors.
+
+A dual read may serve the target result and fall back to the source. Only do this if the source is still valid for that request. A missing target record may represent a deletion, not a migration gap. Measure fallback frequency and set an exit date so it cannot conceal missing data.
+
+## Transferring write authority and rolling back
+
+Start with a canary tenant. Verify coverage, lag, latency, capacity and error thresholds, and confirm that operators can pause the rollout. Shift eligible reads first if their freshness contract allows it.
+
+1. Fence the old writer for the selected tenant and drain in-flight writes. Record the final committed boundary.
+2. Catch up through that boundary and verify all critical invariants. Low average lag is not enough.
+3. Assign the target a new epoch and route writes to it. Enforce epochs at the write boundary so stale routers cannot keep writing to the source.
+4. Observe the tenant before expanding. Keep the old system compatible and provisioned throughout the rollback window.
+
+**Rollback after new writes is a second handoff.** Reverse-synchronize new commits to the old system, or freeze writes and copy the missing changes. In either case, fence and drain the new writer, reconcile through its final commit and verify the old system **before** restoring its authority under a fresh epoch. If the old schema cannot represent the new writes, pause and repair forward rather than switching back blindly.
+
+## Recovering from interrupted migration
+
+| Failure | Recovery | Evidence |
+|---|---|---|
+| Interrupted backfill | Resume from partition checkpoints | Complete key coverage |
+| Growing change backlog | Throttle copies and expand consumers | Lag falls within retention limits |
+| Missing deletes | Replay tombstones and scan for discrepancies | Deleted data stays hidden |
+| Shadow mismatch | Isolate timing, schema or logic differences | Equivalent behavior at matching versions |
+| Partial rollout failure | Pause expansion and identify each tenant's writer | Routing epoch matches actual commits |
+| Late source write | Reject stale epochs and reconcile any accepted writes | No unexplained source commits |
+| Rollback requested | Synchronize and verify before restoring authority | Both sides agree through the final boundary |
+
+Retire the old route, compatibility code and storage only after all callers have migrated, reconciliation has passed and the rollback window has closed. This final removal is the **contract** phase of expand-and-contract.
+
+## Incremental replacement and its costs
+
+The strangler fig pattern replaces a system by routing one business capability at a time to a new implementation. First establish clear ownership. Bidirectional calls and duplicated business rules make it hard to prove that an old component can be removed.
+
+| Benefit | Cost |
+|---|---|
+| Shorter downtime | Operating two versions |
+| Real traffic comparisons | Shadow traffic and validation capacity |
+| Smaller failure scope | Per-tenant routing and durable migration state |
+| Reversible cutover | Standby capacity and reverse synchronization |
+
+### Example migrations
+
+- **Database:** backfill, catch up and cut over tenant by tenant.
+- **Search index:** rebuild from source, compare queries and switch the read alias.
+- **Monolith:** transfer one capability and its write ownership at a time.
+- **Objects:** copy immutable versions, verify checksums and update metadata references before cleanup.
+- **Tenant placement:** use a [cell migration](../09-cell-and-multi-region-topology/README.md#moving-a-tenant-between-cells) and check tenant-level integrity.
+
+## Interview checklist
+
+- [ ] Would a maintenance window suffice?
+- [ ] Which system owns each tenant's writes in each phase?
+- [ ] Can the copy restart without losing changes or resurrecting deleted data?
+- [ ] What evidence permits expansion, and which signals pause it?
+- [ ] How are writes made after cutover preserved during rollback?
+- [ ] When is it safe to retire the old path?
+
+[More design patterns](../README.md)

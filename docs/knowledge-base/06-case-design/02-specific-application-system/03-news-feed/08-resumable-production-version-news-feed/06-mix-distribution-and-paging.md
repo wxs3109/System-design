@@ -1,32 +1,32 @@
-# Mix distribution and paging
+# Hybrid distribution and cursor pagination
 
 ## Two types of sources
 
-| Patterns of Post | Home Page Candidate Sources |
+| Post distribution mode | Home Page Candidate Sources |
 |---|---|
 | `WRITE` | Pre-written FeedItem |
 | `READ` | Author's Author Timeline |
 
-The homepage only selects the source based on the `distribution_mode` solidified by each Post, and does not reinterpret historical posts based on the author's current mode.
+The homepage only selects the source based on the `distribution_mode` recorded by each Post, and does not reinterpret historical posts based on the author's current mode.
 
 ## Reading process
 
 Take Bob as an example:
 
 1. Read Bob’s FeedItem and obtain the WRITE Post candidate.
-2. Read the author Bob is currently following and the `followed_at` he follows each time.
-3. Find the authors in the READ mode interval within the feed retention window.
-4. Read READ Post candidates from these authors' Author Timelines.
-5. Press `(rank_time, post_id)` to do k-way merge.
-6. Press post_id to remove duplicates.
-7. Read the Post and Follow facts and filter candidates that have been deleted or do not belong to the current focus period.
-8. Return to the top 20 items.
+2. Fetch Bob's active follow intervals, including `follow_id` and `followed_at`.
+3. Find followed authors with READ intervals in the feed retention window.
+4. Fetch READ posts from their timelines.
+5. Merge candidates in descending `(rank_time, post_id)` order.
+6. Deduplicate by `post_id`.
+7. Check current post and follow state and remove ineligible candidates.
+8. Return up to 20 items.
 
 Author Timeline saves all Post IDs, but this read path only accepts `distribution_mode = READ` Posts. FeedItem only corresponds to WRITE Post.
 
-## Why do we still need to re-do it?
+## Why deduplicate candidates?
 
-Normally, a Post comes from only one source. However, deployment, Replay (replay), mode switching and historical data repair may cause short overlap. Deduplication by post_id is a cheap defense to avoid users seeing it twice.
+Normally, a Post comes from only one source. However, deployment, Replay, mode switching and historical data repair may cause short overlap. Deduplication by post_id is a cheap defense to avoid users seeing it twice.
 
 ## Stable sort key
 
@@ -56,28 +56,24 @@ The Cursor is opaque to the client and should be signed to prevent tampering.
 
 Both FeedItem and Author Timeline sources apply the same boundaries:
 
-- `rank_time <= snapshot_time`；
+- `rank_time <= snapshot_time`;
 - The sort key is strictly less than `(last_rank_time, last_post_id)`.
 
 The two types of results are combined again to get the next page.
 
 New Posts generated during browsing are not inserted into the next page, but appear when the user refreshes the feed and creates a new snapshot.
 
-## Whether deletion and unblocking are also frozen
+## Visibility changes between pages
 
-Does not freeze.
+`snapshot_time` limits the range of publication times. It is not a snapshot of the underlying indexes: late arrivals can be missed until refresh. Recheck visibility on every page.
 
-`snapshot_time` only stabilizes the post sorting range. Deletion and removal are visibility rules, and each page is rechecked based on the current facts:
+- Reject deleted posts even if an old candidate remains cached.
+- If Bob unfollows Alice, reject candidates for the ended interval.
+- If Bob follows Alice again, require a matching current `follow_id` for WRITE posts and `rank_time >= followed_at` for READ posts.
 
-- Post has been deleted. Even if it still exists on the first page, it cannot be displayed on the next page.
-- Bob has unblocked Alice, and Alice's candidates are immediately filtered.
-- Bob follows Alice again and only accepts Posts after the new `follow_id` and the new `followed_at`.
+## Filling a short page
 
-This choice may reduce a few items in a round of pagination or skip expired content, but it will not continue to display content that has been deleted or closed by the user for the sake of stable pagination.
-
-## What to do when there are not enough candidates
-
-Deletion, unblocking, and expired attention cycles will filter out some candidates. So you can't just read exactly 20 IDs.
+Deletion and unfollowing can remove candidates. Fetch more than 20 IDs, but cap the work per request.
 
 You can take a small batch of each of the two sources at a time, for example 50, after filtering and merging:
 
@@ -85,6 +81,6 @@ You can take a small batch of each of the two sources at a time, for example 50,
 - If there is insufficient, continue to take a batch from the source that has not been exhausted;
 - When the internal scan limit is reached and still insufficient, return to a shorter page and record the metrics.
 
-A sudden increase in scan magnification usually indicates a problem with deletion cleaning, off cleaning, or derived data quality.
+A sudden rise in candidates scanned per returned post can indicate delayed cleanup after deletions or unfollows.
 
-[Return to the eighth edition directory](README.md)
+[Back to the version guide](README.md)

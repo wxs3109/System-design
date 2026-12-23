@@ -1,12 +1,10 @@
 # Proximity Service: case review
 
-## Conclusion
+## Design question
 
-One pressure-driven path from a SQL range scan to a replicated, cached spatial index, plus the moving-objects variation. Index comparison is optional; ranking, polygons, ETA and privacy are parked.
+How do you find nearby businesses across cell boundaries without scanning the map?
 
-```text
-README → 01 main line → 02 review and practice → stop
-```
+[Scope](README.md) · [Worked design](01-proximity-service-the-main-line-of-progressive-design.md) · [Practice](02-proximity-service-review-and-practice.md)
 
 ## What is kept on the main line
 

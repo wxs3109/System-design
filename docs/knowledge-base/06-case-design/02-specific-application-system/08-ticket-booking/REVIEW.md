@@ -1,14 +1,10 @@
 # Ticket Booking: Case Review
 
-## Conclusion
+## Design question
 
-The outline became a pressure-driven case. Kept from the outline: Scarce-resource Transaction archetype, correctness → fairness → peak availability, 1,000,000 read QPS and 100,000/s hold attempts at a hot on-sale, core writes controlled by a waiting room, fail-closed when inventory is uncertain, 5-minute hold TTL with reallocation within 30 s, hold result P99 < 1 s, second-level staleness for search, and Pending + query/reconciliation for unknown payments.
+What happens when a charge succeeds after another buyer has acquired the seat?
 
-Default path:
-
-```text
-README → 01 Progressive Design Mainline → 02 Review and Practice → stop
-```
+[Scope](README.md) · [Worked design](01-ticket-booking-progressive-design-mainline.md) · [Practice](02-ticket-booking-review-and-practice.md)
 
 ## Core content
 

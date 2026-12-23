@@ -1,124 +1,67 @@
-# CAP, Partition and PACELC
+# CAP, Network Partitions and PACELC
 
-## What on earth is CAP talking about?
+## What CAP guarantees mean
 
-CAP discusses whether a data system with Replication can provide the following three properties at the same time when Network Partition occurs.
+Imagine two replicas that both serve requests but cannot exchange messages. A client writes a new value on one side. Can a reader on the other side always get a valid response **and** observe the completed write?
 
-- **Consistency**: This specifically refers to Linearizability - each operation appears to happen atomically in the instant between call and return, as if there is only one copy. Note that it is not the same as the C in ACID.
-- **Availability**: Every request that reaches a non-faulty node will eventually get a non-error response, but there is no guarantee that the latest value will be returned. This definition is much stricter than the "99.99% availability" in the daily SLO - it requires a response to **every** request.
-- **Partition Tolerance**: Messages between nodes can be arbitrarily delayed or dropped, while the system still has well-defined behavior.
+- **Consistency (C)** means linearizability: each operation appears to take effect at one instant between invocation and response, respecting real-time order. This is not the C in ACID.
+- **Availability (A)** means every request to a non-failing node eventually receives a valid response under the operation's contract. Refusing service does not count. Unlike a latency SLO, this definition has no fixed deadline.
+- **Partition tolerance (P)** means accounting for executions in which messages between groups of nodes can be lost indefinitely.
 
-When two replicas that are still providing services cannot communicate with each other, they have no way to confirm each other's latest status, so there are only two ways:
+While communication is cut, the isolated reader cannot distinguish a successful remote write from no write. Returning its local value can violate linearizability. Waiting indefinitely or rejecting the read sacrifices availability. CAP rules out guaranteeing both for every such execution.
 
-- Both sides continue to accept and answer requests → Availability is preserved, but may give conflicting or out-of-date results;
-- At least one side rejects, waits, or becomes read-only to maintain a single order → the availability of this operation is sacrificed.
+## When CAP matters
 
-So the accurate statement is: During **Network Partition, for a certain type of operation, you choose between "consistent response" and "continuous response". **
+Ask what happens when replicas, clients and the authority for a shared record lose contact. This matters for inventory, leases, configuration and replicated storage across zones or regions. A timeout cannot reliably distinguish a failed peer from a slow or isolated one.
 
-## When do you need to consider CAP?
+A single-process race, disk durability, transaction isolation on one copy and scaling a stateless HTTP tier are different problems. CAP does not decide how to solve them.
 
-CAP must be explicitly discussed when the following four conditions are simultaneously true:
+## Choose per operation, not per product
 
-1. There are multiple copies of the same logical data that can be used externally;
-2. Communication between replicas relies on a network that may fail and may be delayed for a long time;
-3. More than one replica can independently receive reads or writes;
-4. The business really cares about "whether to continue the service during the Partition or to maintain a single fact."
+### Prefer consistency during a partition (CP)
 
-Typical scenarios: cross-AZ database, cross-region Active-Active, multi-master Cache, Distributed Lock, configuration center, and inventory service. Even if the cloud network is reliable, long-tail delays, switch failures, certificate expirations, routing configuration errors, and GC Pause will all create the same kind of uncertainty—is the other party dead or just slow? ** From this point of view, these two situations look exactly the same.
+A replica that cannot establish authority must wait or reject the operation. This protects seat ownership, ledger decisions, unique names, leader election and sensitive permission changes. A consensus-backed service may continue on the side with a quorum, but requests on the isolated side cannot all complete.
 
-The following scenarios should not be applied rigidly to CAP:
+Show users what is known: confirmation unavailable, an existing operation still pending, or a read-only view. A pending response is not successful confirmation.
 
-- Data structure concurrency within a single process;
-- Discuss whether the disk can be persisted;
-- Transaction Isolation of single-copy database;
-- Scaling of Stateless HTTP service without replicated state.
+### Prefer availability during a partition (AP)
 
-They each have their own concurrency, durability, or availability issues, but none fall under CAP's model.
+Allow disconnected replicas to serve requests and reconcile after communication resumes. This can suit offline drafts, cart edits, preferences and telemetry. Define how to reconcile concurrent writes: timestamp order can discard an edit, while a naive set union can restore a deleted item.
 
-## CP and AP are not permanent labels affixed to the entire product.
+### Mix guarantees within a checkout
 
-### Partition is consistent in time partiality (often referred to as CP)
+A store can serve stale descriptions and recommendations, allow offline edits and still revalidate prices and inventory at checkout. If it cannot reach the inventory authority, it must not confirm a sale based on the cached count.
 
-The side that cannot form a legitimate quorum refuses or awaits action. Suitable:
+## Why network partitions cannot be ignored
 
-- Balance deduction and ledger entry;
-- Seat confirmation, unique username registration;
-- Leader Election, Lock and Lease;
-- Security-sensitive operations such as permission changes.
+Starting with a single database can simplify coordination. It does not make the network reliable. If a distributed service stops serving during a partition, it has sacrificed availability, not eliminated the partition. State which links may fail and what each side can safely do.
 
-The cost is that some requests will time out or fail during Partition, and cross-regional coordination will also increase delays. The product level must design "processing", "standby", "retry later" or read-only mode for this, instead of throwing the technical Timeout directly to the user.
+## PACELC and normal-operation latency
 
-### Partition time bias is available (often referred to as AP)
+PACELC adds a second question: **during a partition**, how do availability and consistency trade off? **Otherwise**, how much latency will the normal path pay for stronger consistency?
 
-The quarantined replica continues to accept requests and merges again after communication is restored. Suitable:
+| Cross-region design | Normal path | Failure or visibility cost |
+|---|---|---|
+| Require remote acknowledgment | At least one remote round trip | Writes can stall if required replicas are unreachable. |
+| Acknowledge locally and replicate asynchronously | Low local write latency | Remote reads may lag; failover may lose unreplicated writes. |
+| Route a session to its home region | Easier to provide read-your-writes | Remote users pay extra latency; failover must preserve the session's minimum version. |
 
-- Offline shopping cart and drafts;
-- Likes, playback events, Telemetry collection;
-- User preferences that can be merged;
-- DNS or configured Data Plane continues to use the Last-Known-Good version.
+Replication timing alone does not establish a read guarantee. Specify which versions are committed and how a reader checks them.
 
-The price is that you have to clearly define conflict semantics. Simple Last-Write-Wins may silently lose writes; direct union of collections may "resurrection" deleted items; sorting based on client timestamp will be affected by clock drift.
+## Worked partition decisions
 
-### The same system is mixed according to operations.
+### Ticket booking
 
-A shopping website can be arranged like this:
+For each show and seat, at most one order may own a confirmed reservation. Route the seat to an authoritative shard. Conditionally move it from `AVAILABLE` to `HELD`, then confirm only a matching, unexpired hold. During a partition, show a timestamped map if useful but do not invent a second owner. After recovery, resolve pending requests against the committed log.
 
-- Read the old value in Cache when product details are in Partition;
-- The shopping cart allows offline modification on multiple devices and then merges it;
-- Recheck price and inventory at checkout;
-- Inventory deductions are refused to be confirmed if the authoritative Partition cannot be contacted;
-- Recommendations, search and analytics continue to be served using old data.
+### Shopping cart
 
-This set of answers is much more credible than the sentence "Choose AP for e-commerce systems".
+Give each addition a unique ID. A removal can refer to the additions the client actually observed, so an old tablet cannot simply restore them by syncing its copy. Define how concurrent additions and quantity changes merge. Checkout is a separate authoritative operation.
 
-## P is not a function that you can choose not to use
+### Configuration platform
 
-A real distributed system cannot guarantee that the network will never partition. What is called a "CA system" usually means one of three things:
+Serialize publication in the control plane and assign each committed configuration a monotonic version. A disconnected data plane can continue using a validated last-known-good version within its safety window. Once that window expires, fail closed for sensitive rules. Compare the [control plane and data plane](../../06-case-design/01-common-basic-system/02-api-gateway/02-control-plane-and-data-plane.md) in the API Gateway case.
 
-- Reduce the system boundary to a single node or a single synchronized fault domain;
-- During Partition, all external services will be stopped;
-- Or simply ignore the behavior during the failure and not think about it.
+## Interview test
 
-The first two may be completely reasonable engineering choices - it is normal for small-scale systems to load a single master database first - but it cannot be inferred that "network Partition does not exist".
-
-## In addition to CAP, look at PACELC
-
-CAP only talks about how to choose during Partition, but most of the time the system does not have Partition at all. PACELC makes up for normal period trade-offs:
-
-> **If Partition (P), choose between Availability (A) and Consistency (C); Else (E) Normal period, choose between Latency (L) and Consistency (C). **
-
-Three typical options across regions:
-
-- All writes are synchronized to the remote majority replica before returning: the order is stronger and the RPO is smaller, but the write delay requires at least one cross-region RTT;
-- Return to the nearest region first, background asynchronous replication: low latency, but remote reads may be old, and region-level failures will lose writes that have not yet been replicated;
-- Pin users to the main region (Sticky Routing): This Session is easier to do Read-Your-Writes, but Failover and global load balancing are more complicated.
-
-So even if there is no Partition, we must ask: In order to reduce the delay of normal requests, how much lag do I allow the replica to lag, and how much data do I allow to be lost in the event of a failure?
-
-## Three cases
-
-### Case 1: Booking tickets
-
-Invariant is a maximum of one seat confirmed for one order. Seat IDs can be routed to a single authoritative Partition, using version number or status to do a Conditional Update: only valid `AVAILABLE -> HELD -> CONFIRMED` conversions will succeed.
-
-If you cannot contact the authoritative copy during the Partition, you cannot "sell first and then merge" on the other side, otherwise it will be a double sale - and the double sale of seats cannot be smoothed out with compensation. Old snapshots of the seating map can be shown, but the confirmation request must be moved to Pending, Alternate, or Failed. This is consistent in operation.
-
-### Case 2: Shopping cart
-
-Users should be able to add things to the car when they are offline, so each end can record operations with unique IDs, or maintain versioned collections and merge them after being connected to the Internet. There must be clear rules for quantity and deletion: deletion should be for "the version of the item that has been observed", rather than blindly taking the union of the two sets - otherwise the items deleted on the phone will be added back by the old copy on the tablet.
-
-Checkout is not a continuation of cart merging, it is revalidated against authoritative inventory and prices. This means that browsing/editing is more usable and checkout is more consistent.
-
-### Case 3: Configuration platform
-
-Control Plane requires Quorum and a monotonically increasing version number to publish new configurations, preventing two administrators from concurrently publishing two different "latest versions"; when Data Plane loses contact with Control Plane, it continues to use the verified Last-Known-Good configuration to ensure that business traffic is not interrupted.
-
-The Control Plane is more consistent, and the Data Plane is more usable. The [control plane and data plane](../../06-case-design/01-common-basic-system/02-api-gateway/02-control-plane-and-data-plane.md) in the API Gateway case is also disassembled in the same way.
-
-## How to express CAP in an interview
-
-Don’t just say “I choose CP”, tell the whole chain:
-
-> Seat confirmation cannot be sold twice. Each seat only accepts Conditional Write from its master Shard, and success will be returned after the majority of replicas have submitted. When the Quorum is lost, the seat map with timestamp is still allowed to be read, but the order is not confirmed; the client receives "temporarily unable to confirm" and can be placed on the waiting list. Press Commit Log after recovery to continue processing rather than merging the two confirmed owners.
-
-This paragraph includes: consistency objects, mechanisms, behavior during Partition, semantics for users, and recovery rules.
+Name the object, authority, behavior on each side of a partition, user-visible result and recovery procedure. For a ticket, explain why a stale seat map can be useful while a stale confirmation is unacceptable.

@@ -1,6 +1,6 @@
 # Optional: Storage Encoding and Downsampling
 
-Read this only if you want to know why ~1.5 bytes per sample is plausible and how rollups stay correct. Return to the [Progressive Design Mainline](../01-metrics-monitoring-progressive-design-mainline.md) afterwards.
+Read this only if you want to know why ~1.5 bytes per sample is plausible and how rollups stay correct. Return to the [Progressive design](../01-metrics-monitoring-progressive-design-mainline.md) afterwards.
 
 ## 1. Why per-series chunks compress so well
 
@@ -28,18 +28,15 @@ Immutability makes caching, replication to object storage and compaction simple:
 1. **Vertical**: merge the three replica blocks of the same 2 h range, deduplicate identical samples.
 2. **Horizontal**: merge adjacent blocks into larger ranges (for example 2 h → 12 h → 24 h) to reduce the number of index lookups per query.
 3. **Downsample**: after ~2 days, write a 5-minute resolution block.
-4. **Retention**: delete raw blocks older than 15 days only after their rollup block exists (invariant 5); delete rollups older than 13 months.
+4. **Retention**: delete raw blocks older than 15 days only after their rollup block exists ([invariant 5](../README.md#5-core-invariants)); delete rollups older than 13 months.
 
 ## 4. Correct rollups
 
-For each 5-minute bucket store `min`, `max`, `sum`, `count` and, for counters, the counter value adjusted for resets. Then:
+For each five-minute gauge bucket keep `min`, `max`, `sum` and `count`. For a union of complete buckets, add the sums and counts separately before dividing. Minima and maxima compose exactly over those same boundaries.
 
-- `avg = sum / count` across any union of buckets;
-- `max_over_time`, `min_over_time` remain exact;
-- `rate()` over counters stays correct because resets are already handled;
-- quantiles come from histogram bucket counters, which are counters and roll up like any other.
+For counters, preserve reset-aware increases, elapsed time and boundary samples so the merge accounts for changes between buckets. A last value alone loses resets. For a histogram, aggregate increases by compatible bucket boundary before estimating a percentile. Never average precomputed percentiles.
 
-What cannot be recovered: a 10-second spike's exact shape. `max` preserves its height, not its timing within the 5-minute bucket.
+A rollup cannot recover the exact shape of a ten-second spike or an arbitrary partial-bucket query. Expose the resolution in the result.
 
 ## 5. Storage alternatives
 

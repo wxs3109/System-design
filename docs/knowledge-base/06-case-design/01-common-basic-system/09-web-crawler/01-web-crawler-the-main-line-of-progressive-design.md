@@ -1,4 +1,4 @@
-# Web Crawler: the main line of progressive design
+# Web Crawler: progressive design
 
 Each step: pressure or failure → why the current solution fails → minimum new mechanism → guarantee → cost and boundary. Numbers come from the [README](README.md#3-non-functional-assumptions).
 
@@ -35,9 +35,9 @@ Consumers read `PageFetched` from a stream and the content from object storage. 
 | Seen-set | 20 B URLs; a Bloom filter at 1% false positive needs ~9.6 bits/URL ≈ 24 GB | Fits across a handful of nodes or per-shard in memory; false positives drop new URLs, so keep the rate low |
 | Outlinks | ~50 links per page → 5 M discovered links/s at peak | Discovery is 50× fetch rate: dedup before writing, batch writes, and route to owner shard |
 | DNS | Without caching, 100 k lookups/s against public resolvers | Local caching resolvers; per-host IP cached with TTL |
-| Hosts | 200 M hosts, 1 fetch at a time per host and ≥ 1 s gap | Each host yields at most 1 page per (fetch time + delay): ≥ 2 s at the 1 s floor, ~11 s with the adaptive delay of section 4 (k ≈ 10 × 1 s response) → roughly 200 k–1 M hosts must be in rotation at any moment; scheduling breadth across hosts is mandatory |
+| Hosts | 200 M hosts, 1 fetch at a time per host and ≥ 1 s gap | Each host yields at most 1 page per (fetch time + delay): ≥ 2 s at the 1 s floor, ~11 s with the adaptive delay in the [politeness policy](01-web-crawler-the-main-line-of-progressive-design.md#4-pressure-politeness) (k ≈ 10 × 1 s response) → roughly 200 k–1.1 M hosts must be in rotation at any moment; scheduling breadth across hosts is mandatory |
 
-Two conclusions shape everything: **discovered links outnumber fetches 50:1**, so deduplication is on the hot path; and **politeness caps each host at about 1 page/s**, so throughput comes from parallelism across hosts, not depth within a host.
+Two conclusions shape everything: **discovered links outnumber fetches 50:1**, so deduplication is on the hot path; and **politeness caps each host at 1 page/s before accounting for fetch time**, so throughput comes from parallelism across hosts, not depth within a host.
 
 For a fixed deadline, divide pages by available seconds first. A one-off crawl of 10 B pages in five days requires about 23 k successful fetches/s. At 2 MB transferred per page, that is about 46 GB/s (370 Gbit/s), or at least 370 hosts at 1 Gbit/s usable each before retries. Keeping all raw pages takes 20 PB; extracted text alone is much smaller. Even 8-byte URL fingerprints take 80 GB before indexing. Check that enough independent sites are ready: extra machines cannot override per-site delays.
 
@@ -46,16 +46,18 @@ For a fixed deadline, divide pages by available seconds first. A one-off crawl o
 ```text
 queue = seeds; seen = set(seeds)
 while queue:
-    url = queue.pop()
+    url = queue.pop_front()
     page = http_get(url)
     store(page)
     for link in extract_links(page):
-        if link not in seen: seen.add(link); queue.push(link)
+        if link not in seen:
+            seen.add(link)
+            queue.push_back(link)
 ```
 
 It works for a few thousand pages. It fails immediately on:
 
-- **Politeness:** BFS from one site's page enqueues hundreds of links to the same host, which are then fetched back to back. We are a denial-of-service attack against small sites.
+- **Politeness:** BFS from one site's page enqueues hundreds of links to the same host, which are then fetched back to back. This can overwhelm a small site.
 - **Memory:** `seen` and `queue` grow to billions.
 - **Durability:** a crash loses the queue.
 - **Priority:** all URLs are equal; we spend effort on calendar pages instead of home pages.
@@ -67,13 +69,13 @@ It works for a few thousand pages. It fails immediately on:
 Separate **what is important** from **when a host may be contacted**.
 
 ```mermaid
-flowchart LR
-    In[Due URLs] --> P[Front queues by priority]
-    P --> Sel[Biased selector]
-    Sel --> H[Back queues: one per host]
-    H --> Heap[Min-heap of host next-allowed-time]
-    Heap --> W[Fetch worker]
-    W -->|done, set next time = now + delay| Heap
+flowchart TB
+    In["Due URLs"] --> P["Front queues by priority"]
+    P --> Sel["Biased selector"]
+    Sel --> H["Back queues: one per host"]
+    H --> Heap["Host ready times"]
+    Heap --> W["Fetch worker"]
+    W -->|reschedule| Heap
 ```
 
 - **Front queues** hold URLs by priority (for example 3–10 levels). A selector pulls more often from higher levels.
@@ -92,7 +94,7 @@ This structure is the classic design from Mercator-style crawlers; see [Frontier
 
 ### Guarantee and cost
 
-The per-host rate cannot exceed policy regardless of how many URLs a host has. Cost: a host with 10 M URLs needs 10 M seconds ≈ 116 days at 1 req/s. That is correct behaviour; big sites that want faster crawling provide sitemaps or agreements.
+The per-host rate cannot exceed policy regardless of how many URLs a host has. Cost: a host with 10 M URLs needs 10 M seconds ≈ 116 days at 1 req/s even before fetch time. A sitemap helps prioritize pages but does not grant a higher rate.
 
 ## 5. Pressure: scale beyond one machine
 
@@ -150,7 +152,7 @@ See [timeouts and overload](../../../02-core-concepts/07-fault-tolerance-gracefu
 
 5 M discovered links/s, most already known. Steps:
 
-1. **Canonicalize:** lowercase scheme/host, remove default port and fragment, resolve relative paths, sort query parameters, drop known session and tracking parameters, honor `rel=canonical` after fetch.
+1. **Canonicalize:** resolve relative paths, lowercase the scheme and host, and remove the default port and fragment. Drop known tracking and session parameters only when they do not affect the content. Preserve query order unless a site-specific rule proves it irrelevant. Treat canonical links as hints, not permission to merge arbitrary URLs.
 2. **Batch and route** canonical URLs to the owner shard by host. Compute a URL fingerprint for the seen-set, separate from the body fingerprint below.
 3. **Seen check:** a per-shard Bloom filter is a compact membership test. A negative means absent from the filter; insert conditionally into the URL store. A positive may be false: skipping all positives loses about 1% of new URLs at the assumed rate. Confirm positives against the canonical URL for important sources, at the cost of extra lookups.
 
@@ -161,7 +163,7 @@ Mirrors, `www` vs non-`www`, print versions: the same content at many URLs.
 - **Exact:** hash of normalized body (for example SHA-256). Store content once; map URLs to the content hash.
 - **Near-duplicate:** SimHash (64-bit) over shingles; pages within a small Hamming distance (for example ≤ 3) are near-duplicates. Lookups use bit-block permutation tables.
 
-Duplicate content lowers the priority of its URLs and suppresses `PageFetched` events for unchanged content, which keeps the duplicate rate below 1%. Details in [Deduplication, traps and recrawl](optional/optional-dedup-traps-and-recrawl.md).
+Duplicate content lowers the priority of its URLs and suppresses `PageFetched` events for unchanged content, which helps meet the 1% target. Measure the stored duplicate rate rather than assuming the target is met. Details in [Deduplication, traps and recrawl](optional/optional-dedup-traps-and-recrawl.md).
 
 ## 8. Pressure: traps and abuse
 
@@ -170,7 +172,7 @@ Duplicate content lowers the priority of its URLs and suppresses `PageFetched` e
 - **Malicious responses:** byte caps, decompression caps, parser sandbox and timeouts.
 - **SSRF:** resolve DNS ourselves and refuse private, loopback, link-local and metadata-service addresses, including after redirects.
 
-Invariant 4 (bounded budget per host/pattern) means a trap wastes at most its budget, not the frontier.
+The [per-host and per-pattern budget](README.md#6-core-invariants) means a trap wastes at most its budget, not the frontier.
 
 ## 9. Pressure: fixed budget vs a changing web
 
@@ -187,29 +189,31 @@ The scheduler places due URLs into front queues by priority; politeness still go
 
 ```mermaid
 flowchart TB
-    subgraph Shard[Frontier shard, owns a set of hosts]
-        Sch[Recrawl scheduler] --> FQ[Front priority queues]
-        FQ --> BQ[Per-host back queues]
-        BQ --> Heap[Host ready heap]
-        Robots[(robots cache)]
-        BF[Seen Bloom filter]
+    subgraph Shard["Frontier shard, owns a set of hosts"]
+        Sch["Recrawl scheduler"] --> FQ["Front priority queues"]
+        FQ --> BQ["Per-host back queues"]
+        BQ --> Heap["Host ready heap"]
+        Robots[("Robots policy cache")] --> Gate["Check current path policy"]
+        Heap --> Gate
+        BF["Seen Bloom filter"]
     end
-    US[(URL store, sharded by host)] --> Sch
-    Heap --> Fet[Fetchers with leases]
-    Fet --> DNS[Caching DNS + SSRF filter]
-    Fet --> Web[(Web)]
-    Fet --> OS[(Object storage: raw pages)]
-    Fet --> PQ[Parse queue: content references]
-    PQ --> Par[Parser sandbox]
+    US[("URL store, sharded by host")] --> Sch
+    Gate -->|allowed| Fet["Fetchers with leases"]
+    Gate -->|defer or skip| US
+    Fet --> DNS["Caching DNS + SSRF filter"]
+    DNS -->|approved destination| Web[("Web")]
+    Fet --> OS[("Object storage: raw pages")]
+    US -->|outbox relay| PQ["Parse queue: content references"]
+    PQ --> Par["Parser sandbox"]
     OS --> Par
-    Par --> Dedup[Content fingerprint store]
+    Par --> Dedup["Content fingerprint store"]
     Par -->|links batched by shard| BF
     BF --> US
-    Fet -->|Complete| US
-    Dedup --> Stream[PageFetched stream]
+    Fet -->|commit content reference| US
+    Dedup --> Stream["PageFetched stream"]
 ```
 
-Stop here. JavaScript rendering, multi-data-center placement, and index building do not change these invariants; see the [Parking Lot](PARKING-LOT.md).
+Keep the architecture focused on the agreed scope. JavaScript rendering, multi-data-center placement, and index building do not change these invariants; see the [Parking Lot](PARKING-LOT.md).
 
 ## 11. Trade-offs
 

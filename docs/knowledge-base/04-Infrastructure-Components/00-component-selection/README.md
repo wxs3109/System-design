@@ -2,19 +2,19 @@
 
 Introducing a gateway, cache, broker, or workflow platform adds a runtime dependency, a set of quotas, and a new failure mode to the system. Selection should follow one guiding sequence: **first state the immediate problem, then verify the component's external contract, and finally identify the responsibilities that remain with the application.**
 
-## 1. First Determine Which Chapter Owns the Question
+## Distinguishing product capabilities from system guarantees
 
-| Question | Where it should be answered |
+| Question | Where to look |
 |---|---|
-| Why retries cause duplicates and how idempotency is defined | [02-Core Concepts](../../02-core-concepts/) |
-| How posts, blobs, and search documents should be stored | [03-Data and Storage](../../03-data-and-storage/) |
-| What black-box capabilities Kafka, Redis, and CDNs provide | 04-Infrastructure Components |
-| How a database, outbox, broker, and consumer collaborate | [05-General Design Patterns](../../05-general-design-patterns/) |
-| How a news feed combines an entire architecture | [06-Case Studies](../../06-case-design/) |
+| Why retries cause duplicates and how idempotency is defined | [Idempotency and retries](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md) |
+| How posts, blobs, and search documents should be stored | [Data and storage](../../03-data-and-storage/README.md) |
+| What black-box capabilities Kafka, Redis, and CDNs provide | [Infrastructure components](../README.md) |
+| How a database, outbox, broker, and consumer collaborate | [Reliable event publishing](../../05-general-design-patterns/03-reliable-event-publishing-path/README.md) |
+| How a news feed combines storage, distribution and ranking | [News feed](../../06-case-design/02-specific-application-system/03-news-feed/README.md) |
 
-A topic belongs in this chapter only if it can be independently deployed, purchased, or invoked and the application depends on its external contract.
+Evaluate a component by the contract your application depends on, not by the number of features it offers.
 
-## 2. Start with the Immediate Problem
+## Start with the Immediate Problem
 
 Begin by describing the current bottleneck or requirement in one sentence:
 
@@ -28,7 +28,7 @@ Then describe the simplest solution without the component and explain its shortc
 
 Do not start with “we should use Kafka.” That does not say whether the need is a work queue, event broadcast, historical replay, or merely changing a synchronous call to an asynchronous one.
 
-## 3. Component Contract Card
+## Component Contract Card
 
 Complete the same contract card for every candidate component:
 
@@ -48,7 +48,9 @@ Complete the same contract card for every candidate component:
 
 For example, “the broker accepted the message successfully” may mean only that the message entered some durability scope; it does not automatically mean that a consumer processed it successfully. Interpret the result according to the specific product, configuration, and API contract.
 
-## 4. Distinguish Three Layers of Guarantees
+## Distinguish Three Layers of Guarantees
+
+A product may support durable delivery without enabling it in every configuration. Even a durable message does not guarantee that an order was fulfilled.
 
 ### Product Capability
 
@@ -62,7 +64,7 @@ For the same product, durability, ordering, expiration, and failover behavior ma
 
 At-least-once delivery from a messaging system does not automatically make a charge idempotent. A gateway may validate a token without determining whether the user owns a particular item. Selection documents must record these three layers separately and must not exaggerate a product capability into a business outcome.
 
-## 5. What to Compare Among Candidates
+## What to Compare Among Candidates
 
 | Dimension | What to verify |
 |---|---|
@@ -79,13 +81,13 @@ At-least-once delivery from a messaging system does not automatically make a cha
 
 Do not invent universal performance figures divorced from workload and configuration. Filter candidates using published limits, then validate them with representative traffic.
 
-## 6. Managed Service or Self-Hosted
+## Managed Service or Self-Hosted
 
 Managed services usually reduce the burden of installation, upgrades, backups, and basic monitoring, and they integrate more easily with cloud identity and networking. The tradeoff is that quotas, versions, plug-ins, and low-level configuration are constrained by the vendor, and migration costs arise.
 
 For self-hosting, account for more than node cost: capacity planning, upgrades, certificates, data repair, monitoring, on-call work, and failure exercises also matter. Self-hosting is more reasonable only when the system truly requires control or a deployment boundary that managed products cannot provide and the team can accept long-term operational responsibility.
 
-## 7. Calculate Only the Capacity Numbers That Affect Selection
+## Calculate Only the Capacity Numbers That Affect Selection
 
 At minimum, estimate:
 
@@ -97,11 +99,11 @@ At minimum, estimate:
 - number of tenants, topics, keys, or workflows;
 - normal consumption speed and catch-up speed after a failure.
 
-For estimation methods, see [01-Back-of-the-Envelope](../../01-Back-of-the-Envelope/). This chapter only maps orders of magnitude to product limits and cost models.
+For estimation methods, see [back-of-the-envelope estimates](../../01-Back-of-the-Envelope/README.md). Compare these estimates with product limits and pricing tiers.
 
 Passing at average throughput does not prove availability. Also validate peaks, bursts, hot keys, large messages, slow consumers, and behavior during dependency failures.
 
-## 8. Design for Failure Before Approving the Dependency
+## Design for Failure Before Approving the Dependency
 
 For every candidate, walk through at least these cases:
 
@@ -112,9 +114,9 @@ For every candidate, walk through at least these cases:
 5. one tenant, key, topic, or consumer becomes hot;
 6. accumulated work replays in a burst after recovery.
 
-Record whether the caller observes a timeout, rejection, stale value, duplicate, missing value, origin fetch, or fallback. For the principles behind deadlines, backpressure, isolation, and recovery, see [Core Concepts](../../02-core-concepts/).
+Record whether the caller observes a timeout, rejection, stale value, duplicate, missing value, origin fetch, or fallback. Review [backpressure and overload protection](../../02-core-concepts/02-latency-throughput-and-tail-latency/05-queueing-backpressure-and-overload-protection.md) before sizing fallback capacity.
 
-## 9. State When Not to Introduce the Component
+## State When Not to Introduce the Component
 
 Keeping the simple solution is often better when:
 
@@ -127,21 +129,23 @@ Keeping the simple solution is often better when:
 
 Also state the upgrade signal, such as the database-fallback QPS, backlog duration, or global latency at which the component should be introduced.
 
-## 10. Two Short Examples
+## Choosing a cache or a task queue
 
-### Does the Home-Page Detail View Need a Cache?
+Repeated reads and slow background jobs both put pressure on the request path, but they call for different remedies.
 
-The immediate problem is that popular posts drive peak database QPS close to safe capacity. A candidate cache must support point lookups by post ID, the target TTL, capacity eviction, and acceptable database fallback. The application remains responsible for deletion and permission checks; the complete Cache-Aside flow belongs in [General Design Patterns](../../05-general-design-patterns/).
+### Do popular posts need a cache?
+
+The immediate problem is that popular posts drive peak database QPS close to safe capacity. A candidate cache must support point lookups by post ID, the target TTL, capacity eviction, and acceptable database fallback. The application remains responsible for deletion and permission checks; see the [cache-aside read path](../../05-general-design-patterns/01-cache-read-path/README.md).
 
 If the database still has enough headroom, optimize queries and indexes first. Do not add Redis merely to conform to a “standard architecture.”
 
-### What Should Transcoding Tasks Use?
+### How should workers receive transcoding jobs?
 
 Use a work queue to distribute transcoding jobs among competing workers. If a worker finishes but its acknowledgment is lost, another worker may receive the same job. Use a stable job ID to avoid publishing the result twice. If the system requires multiple independent consumers, long-term retention, and replay by offset, evaluate an event streaming platform. Execution lasting hours and containing timers and multi-step state may require a workflow platform.
 
-All three product forms can appear together, but they are not synonyms.
+A queue distributes jobs, a stream retains events for replay, and a workflow tracks the steps still to run.
 
-## 11. Minimal ADR (Architecture Decision Record)
+## Minimal ADR (Architecture Decision Record)
 
 At minimum, every component-selection decision should record:
 

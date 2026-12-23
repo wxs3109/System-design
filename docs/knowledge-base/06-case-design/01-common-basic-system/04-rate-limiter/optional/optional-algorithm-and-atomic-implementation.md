@@ -1,6 +1,6 @@
 # Optional: algorithm and atomic implementation
 
-This article is only read when you need to confirm algorithm semantics or achieve atomicity. It is not a prerequisite for completing the main line.
+Compare fixed windows and token buckets, then identify which operations must be atomic.
 
 ## 1. Fixed Window and Token Bucket
 
@@ -25,7 +25,7 @@ $$
 T_{new}=T_{available}-cost
 $$
 
-Otherwise, it will not be consumed and returned:
+Otherwise, deny without debiting. For a positive refill rate, the earliest retry delay in milliseconds is:
 
 $$
 retryAfter=\left\lceil\frac{cost-T_{available}}{r}\right\rceil
@@ -35,27 +35,27 @@ The empty state is usually initialized to a full bucket, allowing normal burstin
 
 ## 3. Minimal semantics of atomic scripts
 
+Assume a positive refill rate, a cost between zero (exclusive) and capacity (inclusive), and fractional tokens. A missing key starts full. Run the entire operation atomically at the counter owner:
+
 ```text
-Input: counterKey, capacity, refillRate, cost
-
-Read current tokens and lastRefill
-Read the controlled server time
-Calculate available
-if available >= cost:
-save available-cost
-Return ALLOW, remaining
-else:
-Save the replenished available, but do not consume the cost
-Return DENY, remaining, retryAfter
-Update TTL
+atomic(counterKey):
+    tokens, last = load_or_initialize(counterKey)
+    now = max(server_time(), last)
+    available = min(capacity, tokens + (now - last) * refillRate)
+    if available >= cost:
+        remaining = available - cost
+        result = ALLOW
+    else:
+        remaining = available
+        result = DENY(retryAfter=ceil((cost - available) / refillRate))
+    save(counterKey, remaining, now, ttl)
+    return result, remaining
 ```
-
-The entire process must be performed as an atomic operation within the Counter Store. The application layer `GET → Judge → SET` will cause multiple RLS to consume the last Token at the same time.
 
 ## 4. Time and TTL
 
-- Client time is not accepted as the basis for release.
-- Use Redis side or controlled server time; elapsed is at least truncated to zero when the clock is set back.
+- Use the owner’s clock, never the client’s clock.
+- When the clock moves backward, retain the previous refill timestamp to avoid crediting the same interval twice.
 - Token Bucket TTL should cover the time to recover from an empty bucket to a full bucket, with a margin.
 - Fixed Window TTL adds a shorter Grace Period to the remaining time of the window.
 - Rely on TTL recycling after deleting the Rule, and do not fully scan the Counter in the hot path.
@@ -72,7 +72,7 @@ refillPerMs = integer(refillTokens * scale / refillPeriodMs)
 
 Low rates may be truncated to zero, resulting in never replenishing or dividing by zero when calculating `retryAfter`; advancing `lastRefill` on every request may also continually lose fractional margin. Options include saving the fractional margin, or calculating in numerator/denominator and only normalizing on writeback.
 
-Common numerical types in Redis Lua are not equivalent to arbitrary precision `int64` / BigInt. Using microTokens does not automatically eliminate IEEE-754 security scope issues. If you implement a fixed-point algorithm, you must define parameter upper limits, scale, overflow checks, and cross-language consistency testing.
+Fixed-point arithmetic still needs explicit bounds on intermediate values. Redis Lua uses double-precision floating-point numbers, so not every integer above $2^{53}$ is exactly representable. Check overflow, rounding and consistency across clients and servers. A larger scale alone does not guarantee accuracy.
 
 Core learning only requires mastering formulas, atomicity, and precision risks, without having to choose the final numerical format.
 
@@ -83,10 +83,10 @@ The same strict Counter Key must be processed by an authoritative order, therefo
 - Ordinary Shard can only disperse different Keys;
 - Pipeline and batching can reduce network costs but cannot eliminate single-key serial boundaries;
 - Isolating the Hot Key can protect other tenants and prevent the Key from unlimited expansion;
-- Local Token Lease can improve throughput, but will introduce calculable over-issuance.
+- Local Token Lease can improve throughput, but will introduce calculable quota overshoot.
 
-Only after the business gives `maxOvershoot`, the Lease size should be deduced from the upper bound.
+Only after the caller defines `maxOvershoot` can you size leases against that bound.
 
 ## 7. Stopping point
 
-Can explain algorithm selection, atomic scripts, time/TTL, numerical precision, and stop after Hot Key boundaries. No further design of the complete Redis Key format, Lua source code, Cluster client or benchmark parameters will be conducted.
+Explain why refill, check, debit and expiry must be coordinated. What happens if the clock moves backward, the rate rounds to zero or one hot key saturates its owner?

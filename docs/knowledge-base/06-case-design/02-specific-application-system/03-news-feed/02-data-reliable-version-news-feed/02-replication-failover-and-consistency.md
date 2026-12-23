@@ -2,17 +2,18 @@
 
 ## Topology
 
-```text
-News Feed API → DB Proxy / Stable Endpoint → Primary
-                                             ├─ synchronous Standby
-                                             └─ asynchronous DR replica
+```mermaid
+flowchart LR
+  API[News Feed API] --> P[DB Proxy / Stable Endpoint] --> PR[Primary]
+  PR --> SB[synchronous standby]
+  PR --> DR[asynchronous DR replica]
 ```
 
 Synchronous Standby protects against single node failures; asynchronous DR replica and WAL Archive protect against larger-scale failures.
 
 ## Write confirmation
 
-Primary writes the transaction to WAL and waits for confirmation from local persistence and synchronization replicas before committing. The trade-off is:
+Primary writes the transaction to WAL and waits for confirmation from local persistence and synchronous replicas before committing. The trade-off is:
 
 - Waiting for replicas: higher latency, but single-node RPO can be 0;
 - Only wait for Primary: lower latency, but confirmed writes may be lost if Primary becomes corrupted before replication.
@@ -27,19 +28,18 @@ This version chooses the former because Post and Follow are non-reconstructible 
 4. The Stable Endpoint points to the new Primary.
 5. The application re-establishes the connection and retries the idempotent request.
 
-You can’t just “point DNS there”. Without fencing, both Primarys may receive attention and delete posts.
+Changing DNS alone is not fencing. Without it, both primaries could accept conflicting follow changes or post deletions.
 
 ## Uncertain result
 
 The client received a timeout during commit and the transaction may have succeeded. The solution is not to blindly retry:
 
-- Post using `Idempotency-Key`;
-- Pay attention to using unique keys;
-- Offset and soft delete themselves are idempotent state changes;
-- The same business result is returned before and after retrying.
+- Retry post creation with the original `Idempotency-Key` and payload.
+- A unique pair prevents duplicate active follows, but does not distinguish separate follow intervals. Deduplicate retried operations by request ID or check the expected relationship version so a delayed unfollow cannot undo a later follow.
+- For post deletion, verify the owner and return the recorded outcome if the post is already deleted.
 
 ## Why Standby is not responsible for reading
 
-If Read Routing is introduced at the same time in this version, the two issues of "data not lost" and "read expansion" will be mixed together. Standby was first specifically used for Failover; in the third edition, independent Read Replica was added.
+The standby is reserved for failover. Independent [read replicas](../03-read-the-extended-version-news-feed/README.md) can scale queries without putting the failover target under the same load.
 
-[Return to the second version directory](README.md)
+[Back to the version guide](README.md)

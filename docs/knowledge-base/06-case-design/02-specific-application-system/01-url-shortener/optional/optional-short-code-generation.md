@@ -1,6 +1,6 @@
 # Optional: Short-code generation
 
-Read only if you want the math and failure windows behind section 5 of the [main line](../01-url-shortener-the-main-line-of-progressive-design.md).
+Review [code allocation](../01-url-shortener-the-main-line-of-progressive-design.md#5-pressure-1--generating-unique-short-codes) before this exercise.
 
 ## 1. Code length
 
@@ -20,13 +20,14 @@ The probability that a new random code hits an existing one is the fill ratio $f
 
 ## 3. Hash and truncate
 
-Truncating a hash to $b$ bits, the birthday bound says a first collision is expected around $2^{b/2}$ items. For 42 bits (7 Base62 chars) that is ~2 M links — reached in about half an hour at 1 k creates/s. So a collision branch is not an edge case; it is the normal path. Hashing helps only when the product wants "same URL → same code".
+Truncating a hash to $b$ bits, the birthday bound says a first collision is expected around $2^{b/2}$ items. For roughly 42 bits (seven Base62 characters) that is ~2 M links — reached in about half an hour at 1 k creates/s. So a collision branch is not an edge case; it is the normal path. Hashing helps only when the product wants "same URL → same code".
 
 ## 4. Counter blocks
 
 ```text
 allocator row: next_block = 1_234_567
-instance asks: CAS(next_block, 1_234_567 → 1_234_568)  → owns [123_456_700_000 .. +100_000)
+CAS(next_block, 1_234_567, 1_234_568)
+allocated IDs: [123_456_700_000, 123_456_800_000)
 ```
 
 - Blocks are never returned; a crash loses at most one block. 100,000 IDs per block at 10 k creates/s spread over ~100 instances means each instance asks roughly once every 1,000 s.

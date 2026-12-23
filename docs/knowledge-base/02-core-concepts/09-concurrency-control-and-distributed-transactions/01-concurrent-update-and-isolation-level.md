@@ -1,19 +1,18 @@
-# Concurrent Update and Isolation Level
+# Concurrent Updates and Transaction Isolation
 
-## 1. The question is not "can the database be concurrent", but whether the invariant will be destroyed
+## A race for the last seat
 
 Assume that there is only one seat left and two requests are executed at the same time:
 
-```text
-Request A: Read available = true
-Request B: Read available = true
-Request A: write held_by = A
-Request B: write held_by = B
-```
+| Step | Request A | Request B |
+|---|---|---|
+| Read | Sees `AVAILABLE` | Sees `AVAILABLE` |
+| First write | Sets `held_by = A` | Still relies on the earlier read |
+| Second write | Reports success | Sets `held_by = B` and reports success |
 
-Both requests may declare to the user that the lock socket was successful. This is a classic check-then-act race. It is not enough to simply make reading and writing into atomic operations. **Conditional judgment and state changes must be located on the same atomic boundary**.
+Both clients believe they reserved the seat. Atomic reads and writes alone do not prevent this check-then-act race. **Check the condition and change the state in the same atomic operation.**
 
-## 2. The most practical solution: conditional update
+## Conditional seat reservation
 
 ```sql
 UPDATE seats
@@ -25,82 +24,79 @@ WHERE show_id = :show_id
   AND state = 'AVAILABLE';
 ```
 
-Success is only achieved if the number of affected rows is 1. Source-of-Truth Database completes checking and modification in the same Atomic Write.
+Require a unique `(show_id, seat_id)` and report success only after exactly one row changes and the transaction commits. Zero rows means the predicate did not match; query by hold ID if this is a retry.
 
-Suitable:
+Use a conditional update when:
 
-- Individual seats or inventory items;
-- The state transition conditions are simple;
-- The hotspot is not so high that the database cannot handle it.
+- The invariant concerns one seat or inventory record;
+- The predicate can be evaluated atomically at the store;
+- The database can sustain the write rate on that record.
 
-Note: The application cannot read the status once and then `UPDATE` unconditionally. The read results used for display may expire at any time.
+A read for display is not a reservation. Another request can change the seat before the next write.
 
-## 3. Common concurrency exceptions
+## Common concurrency anomalies
 
-| Exception | Meaning | Example |
+| Anomaly | Meaning | Example |
 |---|---|---|
-| Lost Update | Write later and overwrite first | Two people edit Item at the same time |
-| Dirty Read | Read uncommitted data | See balances that will be rolled back later |
-| Non-repeatable Read | The same transaction reads the same row twice with different results | Order status changes during the review process |
-| Phantom | A new row appears in the query with the same condition | The number of valid reservations counted twice is different |
-| Write Skew | Each of the two strokes of writing is legal, but the combination breaks the constraints | Two doctors on duty went offline at the same time |
+| Lost update | A write based on stale data overwrites another edit | Two editors change a document and one edit disappears. |
+| Dirty read | A transaction sees uncommitted data | A balance includes a transfer that later rolls back. |
+| Non-repeatable read | Re-reading a row returns a different value | A reviewer sees the same order change status mid-transaction. |
+| Phantom read | Repeating a predicate query returns a different set of rows | A new reservation appears in a second scan. |
+| Write skew | Independent writes based on the same snapshot jointly break an invariant | Both on-call doctors go off duty. |
 
-The stronger the isolation level, generally the higher the conflict, wait, Abort, and coordination costs. Not all APIs require Serializable.
+Stronger isolation can increase waiting, coordination or aborts. Choose the weakest level that, together with constraints and conditional writes, preserves the invariant.
 
-## 4. How to choose isolation strength
+## How to choose isolation strength
 
 ### Read Committed
 
-Suitable for normal CRUD and conditional updates by primary key. It avoids Dirty Read, but the compound "check multiple rows first, then write based on the total result" can still go wrong.
+Read committed prevents dirty reads. A conditional update by primary key can protect one seat, but counting reservations and then inserting another row can race with a competing transaction.
 
-### Repeatable Read / Snapshot Isolation
+### Repeatable read and snapshot isolation
 
-Suitable for transactions that require stable reading of snapshots, such as generating a consistent report slice. Write Skew may still occur with Snapshot Isolation, and cross-row invariants must be protected with unique constraints, explicit locks, or Serializable.
+Check how the database implements repeatable read. Snapshot isolation provides a stable snapshot but permits write skew across rows. Protect the shared invariant with an appropriate constraint, a common write target or serializable execution.
 
 ### Serializable
 
 Suitable for critical invariants that must behave like serial execution of transactions, such as complex allocations of scarce inventory. The cost is more lock waits or transaction retries.
 
-Don't just report the name of the isolation level during the interview; explain the specific exception and whether the database is implemented by locking or SSI and other mechanisms.
+Explain the anomaly and how the chosen database prevents it. The isolation level name alone is not an implementation argument.
 
-## 5. Push down invariants to authoritative storage
+## Enforce invariants at the authoritative store
 
-Preferred use:
+Match the safeguard to the invariant:
 
-- Unique constraint: the same business key can only be created once;
-- Check Constraint: illegal status cannot be written;
-- Condition update: only the old status can be converted if it meets the conditions;
-- Transaction: related lines are submitted together;
-- Version/CAS: Reject overrides based on older versions.
+- Unique constraint: prevent duplicate live keys;
+- Check constraint: reject invalid values in a row;
+- Conditional update: change a row only if its prior state matches;
+- Transaction: commit related rows together;
+- Compare-and-set: reject a write based on an obsolete version.
 
-```sql
-UNIQUE (show_id, seat_id)
-UNIQUE (merchant_id, idempotency_key)
-```
+For example, enforce `UNIQUE (show_id, seat_id)` on the current inventory table and `UNIQUE (merchant_id, operation, idempotency_key)` on merchant requests.
 
-Cache locks or in-app Mutexes do not replace database constraints: processes are restarted and requests may bypass the same instance.
+An in-process mutex cannot protect against writes from another instance. A cache lock can expire. Keep the final invariant at the authoritative store.
 
-## 6. Case: lock seat
+## Seat hold lifecycle
 
-In [Ticket Reservation System](../../06-case-design/02-specific-application-system/08-ticket-booking/README.md):
+In [Ticket Reservation System](../../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#5-pressure-concurrent-buyers-on-the-same-seat):
 
 1. `Seat` is the inventory fact and the database is the authoritative source.
-2. Conditional update makes `AVAILABLE -> HELD` an atomic state transition.
-3. `hold_id` is the stable identity of this lock base.
-4. `expires_at` prevents resources from being permanently occupied due to the disappearance of the client.
-5. When the payment is successful, the status can only be changed from the same `hold_id` to `SOLD`.
+2. A conditional update moves the seat from `AVAILABLE` to `HELD` atomically.
+3. Reuse the same `hold_id` across retries of one logical hold request.
+4. Use authoritative time to enforce `expires_at` and reclaim expired holds.
+5. Confirm the booking only after payment succeeds and the matching hold is still valid. If the hold expired, resolve the charge separately.
 6. Conditional updates are also used for expired releases to avoid releasing seats that have been renewed or sold.
 
-A single event may become a hot spot when it goes on sale. At this time, you should route to Single Writer/Partition according to `show_id`, use Queue Buffering to absorb short-term peaks, or pre-allocate inventory instead of relaxing the invariant of "not oversold".
+A popular show can saturate one partition. Give it a dedicated shard, bound admission and buffer short spikes. If you shard by seating area instead, restrict each atomic hold to one area so all seat updates commit in one local transaction.
 
-## 7. Trade-off and misunderstandings
+## Concurrency control trade-offs
 
 | Solution | Advantages | Cost |
 |---|---|---|
-| Conditional update | Simple, atomic, no need to read first | Limited expression of complex cross-line rules |
-| Row lock | Intuitive semantics | Dangers of queuing, deadlock, and long transactions in hot spots |
-| Serializable | Protect complex invariants | Abort/retry too many, throughput reduced |
-| Single partition serialization | Simple conflict logic | There is an upper limit on hotspot partition throughput |
-| Asynchronous Queue | Queue Buffering, control sequence | The user cannot know the final result immediately |
+| Conditional update | Simple atomic predicate | Limited support for cross-row rules |
+| Row lock | Serializes conflicting changes | Queueing, deadlocks and long waits on hot rows |
+| Serializable isolation | Protects invariants across rows when the transaction checks them | Aborts and retries can reduce throughput |
+| Single-partition serialization | Simple conflict handling | One hot partition can cap throughput |
+| Asynchronous queue | Buffers bursts and can order requests by key | Acceptance does not guarantee a seat |
 
-A common misunderstanding is to use Redis `SETNX` to lock the seat, but there is no unique constraint in the database. Duplicate Writes may still occur during Lock Expiration, Failover, or process suspension; ultimately the Source-of-Truth Store must reject illegal results.
+A cache lock alone cannot protect a seat through lease expiry, failover or a paused process. Enforce ownership at the authoritative store.

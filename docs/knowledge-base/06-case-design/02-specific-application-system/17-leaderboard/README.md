@@ -59,7 +59,7 @@ Out of scope:
 | Freshness | p99 ≤ 1 s from match end to visible rank |
 | Latency | `top(10)` p99 < 20 ms; `rank(player)` p99 < 50 ms |
 | Board size | 50 M members × ~100 B in a sorted set ≈ 5 GB memory |
-| Score | Non-negative integer, sum of match points, < $2^{31}$ (so the tie-break composite fits a double, section 6) |
+| Score | Non-negative integer, sum of match points, < $2^{31}$ (so the tie-break composite fits a double, [section 6](01-leaderboard-the-main-line-of-progressive-design.md#6-pressure-equal-scores--total-order-with-a-tie-breaker)) |
 | Seasons | Monthly; history retained 2 years (24 boards, archived) |
 
 These numbers drive the main line; they are not a product SLA.
@@ -71,44 +71,42 @@ These numbers drive the main line; they are not a product SLA.
 | Match result event | `(event_id, player_id, season_id, points, ended_at)`, produced by the game server; the source of truth |
 | Player score | Aggregate of points per player per season |
 | Board | Ordered structure `season_id → [(player_id, composite_score)]` |
-| Composite score | Score combined with a tie-breaker so the order is total |
+| Composite score | Score and achievement second packed into one number; break remaining ties by descending fixed-width player ID |
 | Snapshot | Persisted copy of the board for rebuild and season archive |
 
 ## Target architecture map
 
 ```mermaid
-flowchart LR
+flowchart TD
     GS[Game server] -->|match result| API[Score API]
     API --> Log[(Event log / score DB)]
     Log --> Upd[Score updater]
     Upd --> ZS[(Sorted set store, primary + replica)]
     Client --> LBAPI[Leaderboard API]
-    LBAPI --> TopCache[(Top-K cache, 1 s)]
+    LBAPI --> TopCache[(Top-K cache, bounded TTL)]
     LBAPI --> ZS
     LBAPI --> Profile[Profile service]
     ZS --> Snap[(Snapshots / season archive)]
 ```
 
-Pressure chain:
+What justifies each part of the design?
 
-```text
-SQL ORDER BY score → rank-of-user is O(n) per query
-→ In-memory sorted set: O(log n) update and rank
-→ Memory store crash loses the board → event log as truth, rebuildable board, replica
-→ Duplicate or replayed results → idempotent event ids
-→ Equal scores → composite score with tie-breaker
-→ Monthly seasons → one key per season
-→ Everyone reads top 10 → cache Top-K for 1 s
-→ 10× players or many boards → shard; rank needs counts across shards
-→ Stop
-```
+| Pressure | Mechanism |
+|---|---|
+| Counting rows to find one rank is linear | Use a sorted set with span counts |
+| Memory store crash loses the board | event log as truth, rebuildable board, replica |
+| Duplicate or replayed results | idempotent event ids |
+| Equal scores | Composite score, then player ID |
+| Monthly seasons | one key per season |
+| Everyone reads top 10 | Cache Top-K within the remaining freshness budget |
+| 10× players or many boards | shard; rank needs counts across shards |
 
 ## Core invariants
 
 1. Only the game server can submit scores; the client never sends a score.
 2. Each `event_id` changes a player's score at most once.
 3. The board for a season can be rebuilt from the event log and must equal the live board.
-4. The order is total: for equal scores the tie-breaker decides, and the same input always yields the same ranks.
+4. The order is total: for equal scores prefer the earlier achievement second, then the larger fixed-width player ID, and the same input always yields the same ranks.
 5. A finished season's board is frozen; late events go to an explicit correction path, not silently into the closed board.
 
 ## Core topics
@@ -141,14 +139,6 @@ Without the documents, you can:
 - [Hotspot and cross-shard operation](../../../02-core-concepts/08-partition-sharding-and-hotspot/04-hotspot-and-cross-shard-operation.md)
 - [Batch and streaming data pipeline](../../../05-general-design-patterns/07-batch-and-streaming-data-pipeline/README.md)
 
-## Directory
+## Further practice
 
-```text
-README.md
-01-leaderboard-the-main-line-of-progressive-design.md
-02-leaderboard-review-and-practice.md
-optional/
-  optional-sharded-rank-computation.md
-PARKING-LOT.md
-REVIEW.md
-```
+[sharded rank computation](optional/optional-sharded-rank-computation.md). See also the [case review](REVIEW.md) and [deferred design questions](PARKING-LOT.md).

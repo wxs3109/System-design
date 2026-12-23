@@ -5,31 +5,31 @@
 | Failure | User Impact | Processing |
 |---|---|---|
 | Upload Session created successfully but not uploaded | No public content | TTL + orphan cleanup |
-| File upload completed but event lost | Always PROCESSING | Storage Inventory / Metadata Reconciliation (difference check and repair) reissue |
+| Upload completes but the event is lost | Media remains in PROCESSING | Compare storage inventory to metadata and reissue missing work |
 | A certain variation of the image failed | Some clients do not have the appropriate size | Try again independently, publishing the existing safe variant first |
-| The video part rendition failed | The highest image quality is missing | Release the low bit rate first and make up for it in the background |
-| Worker repeated execution | Repeated objects or state rollback | generation + variant idempotent keys, CAS state machine |
+| An optional video rendition fails | Reduced playback quality | Publish approved base renditions and retry the missing output separately |
+| Worker repeated execution | Repeated objects or state rollback | generation + variant idempotency keys, CAS state machine |
 | CDN available but Metadata Store down | New authorization failed | Public media continues CDN hit; protected media fail closed |
-| Counter Queue backlog | Count stale | Fact interaction still correct, impression count downgraded |
-| Notification Worker re-submission | Duplicate notification | event_id deduplication and aggregation window |
+| Counter queue backlog | The displayed count may be stale | Preserve the interaction record and let the counter worker catch up |
+| Notification redelivery | Duplicate notification | Deduplicate by event ID and aggregate within a time window |
 | Delete event delay | Derived index still has candidates | Post/Policy read-time filtering, CDN permissions or purge |
 
 ## Reconciliation Task
 
 - READY Media must have the required variants and objects.
-- Overaged, unreferenced objects in Object Storage should be recycled.
-- PROCESSING Media that exceeds the threshold fails to be requeued or marked.
+- Reclaim unreferenced objects after their retention and upload grace periods.
+- Requeue stalled PROCESSING jobs within their retry budget; mark permanent failures FAILED.
 - Recalculate when the difference between Interaction fact and Counter exceeds the threshold.
 - Reply Post and Conversation Index missing items are checked against each other.
-- DELETED/BLOCKED Media cannot continue to obtain new broadcast authorizations.
+- Do not issue new playback authorizations for `DELETED` or `BLOCKED` media.
 
-## Cost bulk
+## Main cost drivers
 
 | Cost | Main means of control |
 |---|---|
 | Object storage | Life cycle, cold storage, orphan deletion, multi-copy strategy |
 | Video transcoding | On-demand ladder, task priority, hardware encoder, avoid invalid upscale |
-| CDN export | High hit rate, suitable compression, segment size, multi-CDN negotiation |
+| CDN egress | High hit rate, suitable compression, segment size, multi-CDN negotiation |
 | Feed Hydration | Batch RPC, local/request cache, avoid copying highly variable fields |
 | Review | Hierarchical model, frame extraction, risk priority, manual review queue |
 
@@ -41,22 +41,12 @@
 - time-to-first-playable, play the first frame, rebuffer ratio;
 - CDN hit ratio, origin egress, purge delay;
 - Feed hydration P95/P99 and downstream batch size;
-- Counter/Notification lag and de-rehit;
-- Remove invisible end-to-end delays to API, feed, and CDN;
-- Daily orphan object bytes and recycling volume.
+- Counter and notification lag, duplicate events suppressed;
+- Time from deletion to removal from API responses, feeds and CDN responses;
+- Bytes in orphaned objects and bytes reclaimed per day.
 
-## Suggestions for subsequent versions
+## Where the design branches
 
-| Release Candidates | Core Issues |
-|---|---|
-| 10 Recommendation and Discovery Edition | For You candidate generation, ranking, feature store, feedback loop |
-| 11 Search and Trend Edition | Inverted index, real-time index, trending window, anti-manipulation |
-| 12 private message version | inbox, end-to-end delivery, group chat, device synchronization, encryption |
-| 13 Spaces / Live version | Real-time audio and video, SFU, low latency, recording and review |
-| 14 Community and Lists version | membership, role, moderation, exclusive feed |
-| 15 Community Notes Edition | Collaborative Contributions, Ratings, Bridging Consensus, Presentation Eligibility |
-| 16 Commercial version | Ads, subscription, payment, accounting, anti-fraud |
+Choose [recommendations](../../15-recommendation-system/README.md) for ranking and feedback, [search](../../11-search-and-autocomplete/README.md) for indexing and query freshness, or [chat](../../04-chat-system/README.md) for private messages and multi-device delivery. For the media path, compare this design with [video streaming](../../05-video-streaming/README.md).
 
-If you want to continue the main line of News Feed in the next step, give priority to 10 recommendations and discovery; if you want to continue the main line of media, design a separate live broadcast system.
-
-[Return to the ninth edition directory](README.md)
+[Back to the version guide](README.md)

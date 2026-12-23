@@ -1,66 +1,64 @@
-# Hotspot and Cross-shard Operation
+# Hotspots and Cross-Shard Operations
 
-## 1. There are different types of hotspots
+## Identifying the source of a hotspot
 
 | Types | Examples | Common Signals |
 |---|---|---|
-| Hot keys | Star posts, popular products | Single key QPS/lock conflict is high |
-| Hot partition | Large tenants, popular events | Single partition CPU, queue, P99 high |
-| Hot Range | Monotonic Time Write End | Last Range Write IOPS High |
-| Hot nodes | Multiple medium-hot partitions accidentally co-located | Node load is high but no single hot spot |
-| Hot dependency | All Shards access the same Registry | Each shard is normal and public services are saturated |
+| Hot key | Popular post or product | High QPS or lock contention for one key |
+| Hot partition | Large tenant or popular event | High CPU, queue depth and p99 on one partition |
+| Hot range | Monotonically increasing timestamps | Write IOPS concentrated in the newest range |
+| Hot node | Several busy partitions on the same node | High node load with no single dominant key |
+| Hot dependency | All shards call one registry | Healthy shards but a saturated shared service |
 
-Average QPS masks hotspots; Top-K, skew factor, and queue age must be logged by key/partition/tenant.
+Average QPS masks hotspots. Compare per-partition load, top keys, tenant skew and oldest queue age using bounded metrics.
 
-## 2. Read hot topics
+## Read hotspots
 
-Can be combined with: CDN/multi-level caching, request merging, read replicas, precomputation and hotspot replication.
+Combine a CDN, layered caches, request coalescing, replicas or precomputed views depending on the access pattern.
 
-After copying a hot key, reads are more dispersed, but write failure and consistency are more complicated. Inventories, permissions, and balances cannot be finalized by stale cache alone; they can be exposed to read cache and confirmed writes back to authoritative shards.
+Replicating a hot key spreads reads but complicates invalidation. A cached seat map can help browsing; use the authority for reservations, balance checks and permission decisions.
 
-## 3. Write hot spots
+## Write hotspots
 
-Writing hotspots is harder because the same invariant usually needs to be serialized. Options include:
+A single invariant can force serialization. Match the mechanism to the operation:
 
-- **Batch/Combiner**: Combine Like, View, etc. Commutative Increment;
-- **Striped Counter**: Split the count into multiple buckets and sum them when reading;
-- **Single Writer + Queue**: Keep the order and do Queue Buffering, but there is still an upper limit on Throughput;
-- **Pre-allocation**: Allocate detachable inventory/Quota to multiple Sub-partitions;
-- **Change business path**: Celebrity Account switches from Fan-out on Write to Fan-out on Read.
+- **Batching:** combine commutative increments such as view counts.
+- **Striped counters:** distribute increments across buckets and sum them on reads.
+- **Single writer:** buffer bursts without pretending the queue raises sustained throughput.
+- **Preallocation:** assign disjoint inventory or quota to independent partitions.
+- **Change the read path:** merge posts from high-follower accounts at read time.
 
-Trade-off is the exact real-time value, Write Throughput, Read Cost and implementation complexity. For example, Bucketed Counter can improve Write Throughput, but the real-time accurate total requires querying all Buckets; Async Aggregation will generate Freshness Window.
+Striped counters trade cheaper writes for costlier reads. A consistent exact total may require a coordinated snapshot; asynchronous totals introduce a freshness window.
 
-## 4. Cross-shard reading
+## Cross-shard reads
 
-Scatter-gather will cause the number of requests and tail latency to grow with the number of shards:
+Let $p$ be the probability that one shard meets a latency target. For $N$ independent shards with the same $p$, if the request waits for all of them:
 
 $$
-P(\text{At least one shard is slow}) = 1 - (1-p)^N
+P(\text{at least one shard misses the target}) = 1-p^N
 $$
 
-If the probability of a single-shard slow request is $p$, the probability of at least one slow request after accessing $N$ shards will be magnified. Common optimizations:
+This is a latency-target miss, not necessarily a timeout. Shared dependencies can correlate delays, so measure real branch behavior rather than treating the [independent fan-out model](../02-latency-throughput-and-tail-latency/04-tail-latency-and-fan-out.md#why-fan-out-amplifies-tail-latency) as a guarantee. To reduce read amplification:
 
 - Create derived indexes organized by query dimensions;
-- Limit the number of fan-outs and deadlines;
-- Hierarchical aggregation, returning partial results and indicating completeness;
-- Top-K first partially truncates each shard and then merges it;
+- Limit fan-out width and propagate the remaining deadline;
+- Aggregate in stages and flag partial results if the contract allows them;
+- For a shared stable sort order, merge each shard's local top K into a global top K;
 - Co-locate high-frequency paging data by owner.
 
-Derived indexes reduce read costs but increase write amplification, asynchronous consistency, and reconstruction processes.
+Derived indexes reduce read costs but add write amplification, lag and rebuild work.
 
-## 5. Cross-shard writing and transactions
+## Cross-shard writes and transactions
 
-Prioritize changing the data model so that invariants fall on a single shard. When you really need to cross shards, choose:
+First try to colocate data that shares an invariant. If the operation must span shards, match the mechanism to its guarantee:
 
-- 2PC: Strong atomicity, but high coordination, lock holding and failure recovery costs;
-- Saga: Each step is submitted and compensated locally, suitable for compensable business processes;
-- Reservation/Escrow: Reserve quota locally first and then complete the business;
-- Asynchronous derivation: Only one fact is submitted synchronously and the rest are updated via Outbox.
+- **Two-phase commit:** commit across participating shards atomically, at the cost of coordination and potentially blocking recovery;
+- **Saga:** commit steps locally and compensate when a later step fails definitively;
+- **Escrow:** allocate disjoint shares of a global quota and spend only the local share. Coordinate transfers between shards;
+- **Asynchronous derivation:** commit an authoritative change and its outbox row together, then update derived views later.
 
-Transfers, locks, etc. cannot just rely on "eventual post-consistency correction" to hide invariants; notifications, search indexes, and statistics can usually be asynchronous.
+Transfers and locks require explicit invariants. Notifications, search indexes and statistics can often be updated asynchronously.
 
-## 6. Multi-tenant hot spots and fairness
+## Multi-tenant hotspots and fairness
 
-A large tenant can overwhelm a shared shard. In addition to migrating to dedicated shards, limit ingress concurrency, queue weights, background replay rates, and storage quotas on a per-tenant basis. Otherwise, even if the data is uniform, expensive queries from a certain tenant will still form noisy neighbors.
-
-[Previous section: Rebalancing and migration](03-rebalancing-migration-and-failure.md) · [Return to the entrance of this chapter](README.md) · [Next section: Cases and checklist](05-case-study-and-design-checklist.md)
+Evenly distributed data can hide a noisy neighbor whose queries consume most of the CPU. Set per-tenant concurrency limits, scheduling weights, replay rates and storage quotas. Move large tenants to dedicated shards when shared limits are insufficient.

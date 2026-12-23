@@ -1,12 +1,12 @@
-# Distributed Cache: Progressive design mainline
+# Distributed Cache: Progressive design
 
-This article is the only thread of knowledge in this case. Each evolution answers:
+For each change, explain:
 
 > Pressure or failure → Why the current solution fails → Minimum new mechanism → Guarantee obtained → Cost and boundary
 
-The core scenario is limited to a single Region, checked by Key, and Value can be reconstructed from the Source of Truth. Even though sessions, locks, and throttling counts may also use Redis, they still belong to different data contracts.
+Assume a single region and point lookups by key. Every value can be rebuilt from an external source of truth. Sessions, locks and quota counters require separate contracts.
 
-## 1. Fix the contract first: Cache is a loseable derived copy
+## 1. The cache is a disposable copy
 
 The caller relies on only three logical operations:
 
@@ -28,7 +28,7 @@ The first invariant is this: clearing the entire cache will only degrade perform
 
 ## 2. Single node: first make repeated reads cheaper
 
-### pressure
+### Pressure
 
 A Service reads the same batch of data repeatedly, the read load or latency of the Source Database is close to the upper limit, and the business allows staleness within a clear range.
 
@@ -36,8 +36,8 @@ A Service reads the same batch of data repeatedly, the read load or latency of t
 
 ```mermaid
 flowchart LR
-    Service --> Cache[In-memory Cache Node]
-    Service -->|MISS / bounded fallback| Origin[(Source of Truth)]
+    Service --> Cache["In-memory Cache Node"]
+    Service -->|MISS / bounded fallback| Origin[("Source of Truth")]
 ```
 
 Cache Node saves `key → value + expireAt` in the in-memory index. A typical read is:
@@ -56,18 +56,18 @@ Continuous `SET` will eventually run out of memory, so a single node will need f
 - Eviction: Remove low-value entries in advance when the memory reaches the Watermark for capacity management.
 - Write access: limit Key/Value size; non-critical Fill can be rejected when pressure is out of control.
 
-TTL is an input that satisfies the business Staleness Window, but is not a sufficient proof; concurrent Late Fill and failure delays still need to be calculated separately. The Eviction strategy is then optimized based on access distribution and Origin cost. Maintaining an exact global LRU results in expensive updates for each `GET`, and in practice approximate Recency/Frequency is often used.
+TTL alone cannot prove a bound on staleness. Account for late fills and invalidation delays separately. Choose an eviction policy based on access patterns and origin cost. Exact global LRU requires an update on every `GET`, so caches often approximate recency or frequency.
 
-### Guarantees, Prices and Boundaries
+### Guarantees, costs and limitations
 
 - A hit only requires one memory access, and repeated reads no longer all reach Origin.
 - Cache adds Staleness and a new runtime dependency.
 - TTL does not promise that Value will be kept until expiration; Eviction can make it become `MISS` earlier.
-- Database and Cache are not a transaction, and concurrent Fill may still cause old values ​​​​to reappear briefly. Core accepts bounded staleness; stricter requirement for on-demand reads [cache to source data boundary](./optional/optional-cache-and-source-data-boundaries.md).
+- The database write and cache fill are not atomic. A late fill can briefly restore an old value. This design accepts bounded staleness. For stricter requirements, see [cache and source data boundaries](./optional/optional-cache-and-source-data-boundaries.md).
 
-## 3. The working set and throughput exceed that of a single node: sharding by Key
+## 3. Shard by key when one node reaches capacity
 
-### pressure
+### Pressure
 
 Assume the number of active Entries is $N_{active}$, and the average serialized Value size is $B_{value}$:
 
@@ -77,7 +77,7 @@ $$
 
 When $N_{active}=10^9$, $B_{value}\approx2\ \text{KB}$, only the Value Payload is about $2\ \text{TB}$, not counting Key, metadata, replicas, fragments and safety margin. A peak of $5{,}000{,}000$ GET/s may also exhaust single-node network or operation throughput first.
 
-Based on rough calculation only based on the average Value, the logical outbound bandwidth returned by cache hits is approximately:
+At a hit rate near 100%, the peak response payload bandwidth is roughly:
 
 $$
 BW_{read}\approx Q_r\times H\times B_{value}\approx10\ \text{GB/s}
@@ -87,11 +87,13 @@ Protocol, key, and replica traffic will continue to amplify it. If any of the wo
 
 ### Minimal mechanism: Logical Partition and Routing Snapshot
 
-```text
-normalized key
-→ hash
-→ logical partition
-→ current owner node
+```mermaid
+flowchart LR
+  n0["normalized key"]
+  n1["hash"]
+  n2["logical partition"]
+  n3["current owner node"]
+  n0 --> n1 --> n2 --> n3
 ```
 
 - Different Keys are dispersed into multiple Logical Partitions.
@@ -102,16 +104,16 @@ normalized key
 
 Client-side Routing reduces one proxy jump and is suitable for strict latency goals, but increases the responsibility for SDK and topology refresh; Proxy Routing can be managed centrally at the cost of one more hop and proxy capacity. The mainline chooses the former, as the sharding semantics of both are the same.
 
-### Guarantees, Prices and Boundaries
+### Guarantees, costs and limitations
 
 - The total memory, QPS and bandwidth of different keys can be scaled horizontally.
 - Single Key operations are still performed atomically by an Owner.
 - Sharding introduces routing, member management and rebalancing; the core does not provide cross-Key transactions.
 - Adding ordinary Shards cannot increase the upper limit of a single Hot Key.
 
-## 4. Member changes: expansion cannot be turned into a full cold start
+## 4. Rebalance without a full cold start
 
-### pressure
+### Pressure
 
 If `hash(key) mod nodeCount` is used, when the number of nodes changes from $N$ to $N+1$, most keys will change Owner. If the new Owner does not have these Entries, the large area `MISS` will turn the expansion into an Origin traffic accident.
 
@@ -123,78 +125,78 @@ If `hash(key) mod nodeCount` is used, when the number of nodes changes from $N$ 
 4. Continuously observe the Hit Rate, Origin QPS and node load, and suspend subsequent batches when the budget is exceeded.
 5. Warm up Top Keys or relocate Value from the old Owner only if the controlled backfill still exceeds the Origin margin.
 
-Cache is not a fact store, so there is no need to relocate all entries for "zero data loss". What really limits the switching speed is Origin's security capacity, not the hash ring update speed.
+Cache is not a fact store, so there is no need to relocate all entries for "zero data loss". The safe migration rate depends on spare origin capacity, not on how fast the routing table can change.
 
-### Guarantees, Prices and Boundaries
+### Guarantees, costs and limitations
 
 - Only part of the working set will be cooled during one expansion and contraction, and the cooling speed is controlled by the budget.
-- When the Control Plane fails, the Client continues to use the Last Known Good Snapshot; a new Ownership cannot be safely generated.
+- If the control plane fails, clients can keep routing with the last known good snapshot, but cannot safely assign new owners. With the leases introduced in section 5, owners must stop serving when their leases expire.
 - Switching Keys may still briefly `MISS`, retry, or see old copies.
 - Consistent Hashing, Rendezvous Hashing and Virtual Nodes are just mapping options; comparison and migration details are in [Shard Migration and Hotspots](./optional/optional-shard-migration-and-hotspots.md).
 
-## 5. Node failure: Asynchronous Replica is guaranteed to be available, but business facts are not guaranteed.
+## 5. Asynchronous failover: less downtime, not guaranteed durability
 
-### pressure
+### Pressure
 
-When there are no replicas, an Owner failure can make the entire Partition unavailable or cold at the same time. Entry can be rebuilt, but centralized back-to-origin may exceed SLO and Origin capacity.
+When there are no replicas, an Owner failure can make the entire Partition unavailable or cold at the same time. Entry can be rebuilt, but centralized origin fallback may exceed SLO and Origin capacity.
 
 ### Minimal mechanism: Replica and controlled Failover
 
 ```mermaid
-flowchart LR
-    Client --> P[Partition Owner]
-    P -.async copy.-> R[Replica in another failure domain]
-    Authority[Metadata Authority] -.routing generation.-> Client
+flowchart TB
+    Client --> P["Partition Owner"]
+    P -.async copy.-> R["Replica in another failure domain"]
+    Authority["Metadata Authority"] -.routing generation.-> Client
     Authority -.ownership lease.-> P
     Authority -.promote.-> R
 ```
 
 - The Owner of each Partition asynchronously copies the Entry to another Failure Domain.
-- Metadata Authority Serialization Ownership Generation.
-- Node only serves when holding the current, time-limited Ownership Lease; Authority only promotes Replica after the old Lease expires or is reliably isolated, and stops serving after the old Owner expires.
-- After receiving the new Snapshot, the Client accesses the new Owner and makes a limited retry to the Wrong-owner.
+- The metadata authority serializes ownership changes using increasing generations.
+- An owner stops serving when its lease expires. The authority may promote a replica only after the old lease expires or the old owner is reliably fenced.
+- On a wrong-owner error, refresh routing and retry against the new owner within the deadline.
 
-The mainline does not expand the consensus protocol of Metadata Authority, but it must be acknowledged that when Authority is unavailable, the existing data plane can continue to serve within valid Ownership, but a new Failover cannot be safely completed.
+If the metadata authority is unavailable, existing owners may serve only until their leases expire. Without a new ownership decision, failover cannot safely proceed.
 
-### Guarantees, Prices and Boundaries
+### Guarantees, costs and limitations
 
-- Replica reduces the unavailability time and full cooling miss after node failure.
-- The most recent `SET` that the Owner has acknowledged but not yet replicated may be missing, appearing as `MISS`.
-- `DELETE` that has not yet been copied may be briefly "resurrected" after a Failover, appearing as bounded staleness.
+- A warm replica can reduce downtime and cold misses; it cannot guarantee availability.
+- The most recent `SET` that the Owner has acknowledged but not yet replicated may be missing, causing a miss or a stale hit.
+- If a `DELETE` has not replicated, failover can bring back an old value until expiry or a new invalidation. Preserve the original expiry across replicas.
 - Copies consume additional memory and bandwidth; ordinary reads still go to the Owner to maintain a simple single-Key sequence.
 
 If the caller cannot accept recent cache write losses or ephemeral old values, it needs a stronger data contract and cannot treat the asynchronous cache copy as a persistent database.
 
-## 6. Miss Amplification: Protect Origin before restoring
+## 6. Miss amplification and origin protection
 
-### pressure
+### Pressure
 
-When the read QPS is $Q_r$ and the Hit Rate is $H$, the normal return to the source is about:
+For read rate $Q_r$ and hit rate $H$, potential origin traffic before coalescing and shedding is:
 
 $$
 Q_{origin}=Q_r(1-H)
 $$
 
-When $Q_r=5{,}000{,}000/s$, $H=99\%$ still generates $50{,}000$ times back to the source per second. When the cold start drops to $H=80\%$, the back-to-origin rises to $1{,}000{,}000/s$, which far exceeds the $100{,}000/s$ Origin security budget in this case.
+At 5 million reads/s, a 99% hit rate leaves 50,000 origin reads/s. A cold start at 80% produces 1 million misses/s, ten times the safe origin fallback budget of 100,000 reads/s.
 
 When the same hot key expires, many Service Instances will also perform the same authoritative read at the same time, forming a Cache Stampede.
 
 ### Minimal mechanism
 
-1. Combine In-flight Load with the same Key in each Service instance, and push this instance back to the source at one time; it cannot provide the upper bound of the entire Fleet alone.
-2. Execute a feasible Origin Fallback concurrency budget for global, tenant and single Key; fail quickly when exceeded, or return the old value when the specially reserved copy does not exceed the business hard staleness limit.
+1. Coalesce simultaneous misses for a key into one in-flight origin read per service instance. This is not a fleet-wide limit.
+2. Bound fallback rate and concurrency globally, per tenant and per key. When the budget runs out, fail quickly or serve a retained value only within the agreed staleness bound.
 3. Add a small amount of Jitter to TTL to avoid a large number of Keys from expiring at the same time.
-4. During Cold Start, give priority to preheating a small amount of Top Keys, and gradually increase the amount along with the remaining Origin.
+4. Warm the most popular keys first. Increase the fill rate only while the origin has spare capacity.
 
-### Guarantees, Prices and Boundaries
+### Guarantees, costs and limitations
 
-- Cache failure and recovery will not directly bring down Source of Truth through unbounded return to source.
+- Caps on fallback traffic protect the origin during failure and recovery.
 - Coalescing adds waiter management; rate limiting and degradation means some requests are slower, fail, or see old values.
 - Hit Rate is not an isolated target; it must be observed simultaneously with the Origin QPS, concurrency, and tail latency it produces.
 
-## 7. Hotspots vs. Big Key: Load average does not prove security
+## 7. Hot and large keys: averages hide capacity limits
 
-### pressure
+### Pressure
 
 Uniform Hash can only disperse different keys, but cannot eliminate business access skew:
 
@@ -209,22 +211,22 @@ Uniform Hash can only disperse different keys, but cannot eliminate business acc
 - Hot Partition: Move or split a Logical Partition and verify adjacency load.
 - Hot Key: Do request merging and isolation first; use short TTL L1 or explicit hotspot read copy only when there are more reads and less writes and staleness is allowed.
 - Big Key: Set the upper limit of Value; split Value only when the call semantics allow it.
-- Hot Tenant: Limit Entry, memory, QPS and back-to-origin budget to avoid one tenant evicting other tenants' working sets.
+- Hot Tenant: Limit Entry, memory, QPS and origin fallback budget to avoid one tenant evicting other tenants' working sets.
 
-L1 and hotspot replication use failure costs and longer stale windows in exchange for read throughput; write hotspots still need to propagate updates, which cannot be solved by infinitely increasing read replicas.
+L1 caching and read replicas improve read throughput but raise invalidation costs and can extend stale windows. More read replicas do not solve write hotspots: each update still has to propagate.
 
-## 8. Closing: Final architecture and invariants
+## 8. Final architecture and invariants
 
 ```mermaid
-flowchart LR
-    Service --> SDK[Cache Client<br/>routing + coalescing]
-    SDK --> P1[Partition Owner 1]
-    SDK --> PN[Partition Owner N]
-    P1 -.async.-> R1[Replica 1]
-    PN -.async.-> RN[Replica N]
-    Service -->|MISS / bounded fallback| Origin[(Source of Truth)]
+flowchart TB
+    Service --> SDK["Cache client: route and coalesce"]
+    SDK --> P1["Partition Owner 1"]
+    SDK --> PN["Partition Owner N"]
+    P1 -.async.-> R1["Replica 1"]
+    PN -.async.-> RN["Replica N"]
+    Service -->|MISS / bounded fallback| Origin[("Source of Truth")]
 
-    CP[Metadata Control Plane] -.immutable routing snapshot.-> SDK
+    CP["Metadata Control Plane"] -.immutable routing snapshot.-> SDK
     CP -.ownership generation.-> P1
     CP -.ownership generation.-> PN
 ```
@@ -244,8 +246,8 @@ Ultimately, six invariants must be maintained:
 2. `HIT/MISS/ERROR` semantic separation, unknown results will not trigger unbounded return to the source.
 3. Within a Routing Generation, each Partition has only one valid Owner.
 4. Sharding expands with different Keys; Hot Partition, Hot Key and Big Key are processed separately.
-5. TTL, Eviction and Failover may cause Entry to disappear early; TTL does not alone prove the stale upper bound relative to Source; Replica does not improve the factual persistence commitment.
-6. The recovery speed of rebalancing, Failover and Cold Start is subject to the Origin safety capacity.
+5. Eviction and failover may remove entries before expiry. TTL alone cannot bound staleness from the source commit; asynchronous replication cannot guarantee durability.
+6. The recovery speed of rebalancing, Failover and Cold Start is subject to the safe origin capacity.
 
 ## 9. Verify and stop
 
@@ -260,4 +262,4 @@ Minimal validation only covers core promises:
 
 The minimum metrics are `HIT/MISS/ERROR` ratio and latency, memory/QPS/bandwidth per Shard, Eviction and Expiration, Routing Generation distribution, Top Keys, and Origin QPS, concurrency and tail latency generated by Miss. Average hit rate is not a substitute for these distributions.
 
-After completing [Review and Exercise](02-distributed-cache-review-and-practice.md), you can deduce sharding, rebalancing, Failover, Eviction and Origin protection from a single node and then stop. Optional: [Cache and source data boundaries](optional/optional-cache-and-source-data-boundaries.md) and [Shard migration and hotspots](optional/optional-shard-migration-and-hotspots.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.
+Try the [review exercises](02-distributed-cache-review-and-practice.md). Optional: [Cache and source data boundaries](optional/optional-cache-and-source-data-boundaries.md) and [Shard migration and hotspots](optional/optional-shard-migration-and-hotspots.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.

@@ -1,66 +1,55 @@
-# Case study and design checklist
+# State Management Case Studies and Design Checklist
 
-## 1. Shopping cart: Should I put cookies, instance memory, or database?
+## Shopping cart: where should state live?
 
-### Instance memory
-
-It's fast and simple, but it will be lost if you change instances, releases or failures. Sticky Routing can only reduce the probability of this happening, but cannot meet the requirements of cross-device access and failure recovery.
-
-### Put the complete content in Cookie
-
-Server-side storage is eliminated, but the size is limited and the content is fully visible to the client. The signature must be tamper-proof; the price and inventory must be done an Authoritative Read at checkout anyway - the shopping cart in the cookie can never be the source of fact for the price, otherwise the user can place an order at the old price if he changes it.
-
-### Share Cart Store
-
-Supports cross-instance, cross-device and failure recovery at the expense of remote access latency and concurrent merge semantics. This is usually chosen to let the client carry the Cart ID; users who are not logged in use a short-term anonymous ID, and then merge it explicitly when logging in.
-
-## 2. Video upload: why can’t we just record the progress in the API memory?
-
-The multi-part upload of large files may take several minutes. During this period, Gateway releases and network interruptions are common. The upload session, completed Part list, and final object version should be persisted by the object storage or upload metadata service; the API instance is only responsible for verifying and issuing the upload certificate.
-
-The client must use the same upload ID when retrying `CompleteUpload` and return the same result idempotently. In this way, the API layer can be expanded statelessly, and the real object state is managed by the Data Plane, which specializes in handling large objects. See [YouTube](../../06-case-design/02-specific-application-system/05-video-streaming/README.md).
-
-## 3. Common mistakes
-
-| Presentation | Missing questions | Should be added |
+| Location | Benefit | Limitation |
 |---|---|---|
-| "Services are stateless, so highly available" | Shared dependencies themselves may be single points | Database/Cache replicas, timeouts and degradation scenarios |
-| "Save the session with Sticky Session" | What to do if the instance disappears | External, rebuildable, or explicitly accept re-login |
-| "State is stored in Redis" | Is Redis the source of truth or Cache | Persistence, backup, loss semantics, and the path to read back to the source |
-| "Worker has Lease and will not be executed repeatedly" | Old Worker may be restored | Fencing Token, idempotent submission |
-| "With a copy, data will not be lost" | Copying will also make a copy of accidental deletions | Backup, PITR, recovery drills |
-| "Autoscaling can solve traffic growth" | State dependencies and hotspots will not expand | Connection budget, sharding strategy, tenant fairness |
+| Instance memory | Simple, fast reads | Affinity cannot survive process loss or guarantee cross-device access. |
+| Client cookie | No server lookup for display | Size and privacy limits. A signature detects modification but does not guarantee current prices. |
+| Shared cart store | Cross-device access and recoverability | Remote latency and concurrent merge rules |
 
-## 4. Design template
+A shared cart can use an anonymous cart ID before sign-in and an explicit merge on login. Always revalidate price and availability against their authorities at checkout.
 
-Fill out one copy for each component:
+## Video upload: durable multipart progress
 
-```text
-Components:
-Authoritative status:
-Temporary/derived state:
-Status scope: request/user/connection/partition/global
-Effects of instance disappearance:
-Recovery source and RTO:
-Routing mode: any /sticky/directory/partition
-Possibility of concurrent owners:
-Epoch / Fencing rules:
-Migration during expansion and contraction:
-Connection Draining：
-Key indicators:
+An upload can outlast an API instance. Persist the upload ID, completed parts and final object version in storage or a metadata service. Keep API instances replaceable by using them for authorization and scoped upload credentials.
+
+Retry `CompleteUpload` with the original upload ID and part list. Record the result so a retry can return the same object version. Reject a different part list under the same completed ID. See [Video Streaming](../../06-case-design/02-specific-application-system/05-video-streaming/README.md#end-to-end-request-flow).
+
+## Common state management mistakes
+
+| Claim | Missing safeguard |
+|---|---|
+| Stateless APIs are highly available. | Shared dependencies still need fault isolation and recovery. |
+| Sticky sessions preserve state. | Externalize or rebuild state, or explicitly accept a new sign-in. |
+| The cache owns the data. | Identify the authoritative store and its backup policy. |
+| A lease prevents duplicate execution. | Fence former owners and make commits idempotent. |
+| Replicas prevent data loss. | Test backup restoration after accidental deletion. |
+| Autoscaling solves growth. | Check downstream quotas, connection limits and hot partitions. |
+
+## State management worksheet
+
+Copy once for each component:
+
+```markdown
+- Component and authoritative state:
+- Temporary or derived state:
+- Scope: request, user, connection, partition or global
+- Impact of instance loss:
+- Recovery source and time objective:
+- Routing and ownership rules:
+- Fencing and concurrent writers:
+- Migration and connection draining:
+- Metrics and recovery tests:
 ```
 
-## 5. Review questions
+## State management checklist
 
-- The moment the user sees "success", where does the fact exist and how many fault domains has it been replicated to?
-- After each local state is lost, is it performance degradation, session interruption, or business error?
-- When the shared Session/Cache is unavailable, choose Fail Open or Fail Closed?
-- How to restore requests or connections after Sticky expires?
-- How to do Connection Draining when the long connection service is released, and how does the client avoid reconnection storms?
-- Status Partition Is there any hotspot? When the Owner changes, how can the old Owner be fencing out?
-- Can Snapshot and log replay be completed within RTO?
-- Will Backfill and replay consume online traffic?
-- Will Autoscaling fill up the database connection pool or downstream quota?
-- Was the backup and recovery drill really performed, or was it only confirmed that "the backup task was executed successfully"?
-
-[Previous section: Recovery of Stateful Service](04-scaling-and-recovery-of-stateful-service.md) · [Return to the entrance of this chapter](README.md)
+- When success is reported, where is the result durable and across which failure domains?
+- Does losing local state affect latency, interrupt a session or violate correctness?
+- What happens if the session store is unavailable or affinity breaks?
+- How do clients resume after draining without reconnecting all at once?
+- Which partitions are hot, and what fences the old owner after reassignment?
+- Can snapshot restoration and replay finish within the recovery time objective?
+- Can backfill or autoscaling exhaust capacity reserved for live requests?
+- Has a restore drill verified the recovered data, not just the backup job?

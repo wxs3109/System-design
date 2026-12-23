@@ -1,25 +1,19 @@
 # Fault Tolerance, Graceful Degradation and Disaster Recovery
 
-Fault tolerance is not "retry every error", downgrade is not "just return old data", and disaster recovery is not "have a backup". The three jointly answer: When a component inevitably fails, how to limit the impact, preserve key business semantics, and restore to a verifiable state within the target time.
+When a component fails, limit the impact, preserve critical invariants and restore verifiable service within the recovery target.
 
-## Learning sequence
+## Recovery lessons
 
-1. [Fault model, timeout and overload protection](01-failure-model-timeout-and-overload-protection.md)
-2. [Bulkhead, Circuit Breaker and Graceful Degradation](02-bulkhead-circuit-breaker-and-graceful-degradation.md)
-3. [Replica, Failover and Disaster Recovery](03-replication-failover-and-disaster-recovery.md)
-4. [Recovery drills, observations and cases](04-recovery-drill-observability-and-case-studies.md)
+1. [Failure Model, Timeout and Overload Protection](01-failure-model-timeout-and-overload-protection.md)
+2. [Bulkhead, Circuit Breaker & Graceful Degradation](02-bulkhead-circuit-breaker-and-graceful-degradation.md)
+3. [Replication, Failover and Disaster Recovery](03-replication-failover-and-disaster-recovery.md)
+4. [Recovery Drills, Observability and Case Studies](04-recovery-drill-observability-and-case-studies.md)
 
-## Remember four points first
+## From failure to recovery
 
-- Use deadlines, bounded resources, and isolation to limit the failure radius before considering retrying.
-- Downgrades must protect business invariants; authorizations, funds, and inventory are often fail-closed when they cannot be confirmed.
-- Online copies address hardware failures and are not a substitute for recoverable backups to deal with accidental deletions and corruption.
-- Fact data, derived indexes and caches should have different RPO, RTO and recovery order.
+1. Identify the failure domain and protect healthy paths with deadlines, bounded resources and isolation.
+2. Retry only safe operations. Degrade optional features rather than guessing authorization, payment or inventory outcomes.
+3. Restore authoritative data first. Online replicas help with node loss, but accidental deletion and corruption may require backups.
+4. Rebuild derived views and caches. Reconcile affected records and compare actual data loss and downtime with recovery objectives.
 
-## Decision main line
-
-> Clarify Failure Domain → Set up Resource Boundary → Isolate fault → Press Invariant to do Graceful Degradation → Restore Source-of-Truth Data → Rebuild Derived Data → Reconciliation
-
-The penetration cases include API Gateway dependency failure, News Feed sharding backlog, ticket inventory master node loss, and database accidental deletion.
-
-[Return to core concept entrance](../)
+Apply the sequence to a failed gateway dependency, a feed shard backlog, a lost inventory primary or an accidental table deletion.

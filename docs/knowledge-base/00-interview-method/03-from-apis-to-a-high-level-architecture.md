@@ -2,9 +2,10 @@
 
 Requirements and estimates answer, "What problem and scale must the system handle?" APIs, data models, and a high-level architecture turn that answer into a system that can be discussed. The right sequence is not to list technologies first, but to follow a traceable chain:
 
-```text
-Core user flows → API contracts → Access patterns → Data model → Read/write paths → Component boundaries
-```
+1. Choose a user action and specify its API contract.
+2. List the reads and writes needed to fulfill the contract.
+3. Model the records and keys that support those operations.
+4. Trace requests across components and mark who owns each record.
 
 ## 1. Derive APIs from Core Flows
 
@@ -83,22 +84,29 @@ One way to explain the choice is:
 
 ## 4. Draw the Smallest Working High-Level Architecture
 
-The first version should contain only the components needed to complete the primary path:
+For point reads and writes, start with steps 1–3. If search can lag behind creation, add steps 4–6 to build its index in the background. Step 7 serves a later search request. Solid arrows are synchronous calls and dashed arrows are asynchronous work.
 
-```text
-Client → Traffic Entry → Stateless Service → Primary Store
-                              │
-                              └→ Queue → Async Worker → Derived Store
+```mermaid
+flowchart TD
+  C[Client] -->|1 Request| T[Gateway]
+  T -->|2 Route| S[Stateless service]
+  S -->|3 Read or commit| P[Primary store]
+  P -.->|4 Relay changes| Q[Queue]
+  Q -.->|5 Deliver| W[Worker]
+  W -->|6 Update| D[Search index]
+  S -->|7 Search| D
 ```
+
+The create API returns after the primary commit. A relay forwards committed changes from an outbox, so an index outage need not block creation.
 
 Write responsibilities next to component names rather than drawing unlabeled boxes:
 
-- Traffic Entry: routing, TLS, and rate limiting.
-- Stateless Service: authentication, business validation, and orchestration.
-- Primary Store: source of truth.
+- Gateway: routing, TLS, and rate limiting.
+- Stateless service: authentication, authorization, validation and orchestration.
+- Primary store: source of truth and pending outbox entries.
 - Queue: decouples non-immediate work and absorbs bursts.
 - Worker: retries, transforms, or distributes data.
-- Derived Store: cache, search index, feed, or analytics data.
+- Search index: derived data for keyword queries.
 
 Add a CDN, sharding, replication, multi-region deployment, or other components only when the requirements call for them. For each addition, answer: which bottleneck does it solve, and which new failure modes does it introduce?
 
@@ -152,14 +160,14 @@ Explain the following at critical boundaries:
 - How replica lag affects users.
 - Whether requests fail, queue, or degrade when a dependency is unavailable.
 
-A crash after the database commit but before publication can lose the event. A [transactional outbox](../02-core-concepts/05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md) saves the item and a pending event in the same database transaction. A background worker publishes the event and retries on failure, so consumers must tolerate duplicates.
+A crash after the database commit but before publication can lose the event. A [transactional outbox](../02-core-concepts/05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md#transactional-outbox) saves the item and a pending event in the same database transaction. A background worker publishes the event and retries on failure, so consumers must tolerate duplicates.
 
 ## 8. Common Mistakes
 
 - **Listing components before finding reasons for them**: derive them again from requirements and data flows.
 - **Defining too many APIs**: cover only the core flows in scope.
 - **Defining entities without queries in the schema**: list access patterns and indexes first.
-- **Drawing the final complex architecture immediately**: start with a minimal closed loop, then evolve it in response to bottlenecks.
+- **Drawing the final complex architecture immediately**: start with a working end-to-end path, then evolve it in response to bottlenecks.
 - **Drawing arrows without semantics**: specify the protocol, whether the interaction is synchronous or asynchronous, and what data moves across it.
 - **Discussing only the happy path**: include timeouts, duplicates, stale reads, and partial failures.
 - **Using product names instead of designing**: state the required capability first, then give implementation options.

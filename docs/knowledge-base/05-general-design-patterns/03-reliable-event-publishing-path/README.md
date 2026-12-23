@@ -1,182 +1,91 @@
-# Reliable Event Publishing Path
+# Reliable Event Publishing
 
-How do we publish an event even if the service crashes just after committing a business change? A **transactional outbox** stores the event in the same database transaction as the change. A background publisher (the relay) polls the outbox or uses change data capture (CDC) to read committed changes from the database log and forward them to a broker.
+How do we publish an event even if the service crashes just after committing a business change? A **transactional outbox** stores the event in the same database transaction as the change. A background publisher, called a relay, forwards committed events to a broker.
 
-This section explains how these components work together. For the principles of At-least-once Delivery, Idempotency and Retry, see [Synchronization, Asynchronous and Event-Driven](../../02-core-concepts/05-synchronous-asynchronous-and-event-driven-architecture/) and [Idempotent, Retry and Deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/); for Broker’s External Contract, see [Task Queue and Pub/Sub](../../04-Infrastructure-Components/06-task-queues-and-pub-sub/) and [Event Streaming Platform](../../04-Infrastructure-Components/07-event-streaming-platforms/).
+## Why two independent writes are unsafe
 
-## 1. Why is the simplest solution not enough?
+- **Commit first:** the service can crash before publishing. The order exists, but downstream systems never hear about it.
+- **Publish first:** the transaction can fail after a consumer acts on an order that never committed.
 
-Direct double writing usually has two orders:
+Retries alone cannot close this gap. A timeout leaves the outcome unknown. The invariant is that every committed change requiring publication has a recoverable publication intent, and a rolled-back transaction creates neither the change nor its event.
 
-### Write Database first, then send Broker
+## Commit, publish and consume
 
-The process crashed after the Database was submitted, and the Broker had no events. The facts exist, but the downstream never knows.
-
-### Send Broker first, then write Database
-
-The consumer may see the event first, but the database eventually fails to write. This resulted in non-existent business results downstream.
-
-Retrying does not eliminate this window because after the timeout the producer has no way of knowing whether the previous action was successful. What really needs to be bound is "the existence of authoritative facts" and "the existence of a record that can be republished."
-
-## 2. Invariant and participants
-
-| Participants | Responsibilities | Status held |
+| Participant | Responsibility | Persistent state |
 |---|---|---|
-| Business Service | Submitting Facts in Local Transactions with Outbox | Business Operations Context |
-| Database | Atomicly save business facts and records to be released | Authoritative facts, Outbox |
-| Relay or CDC | Find unpublished records and send | Scan Checkpoint or Log Position |
-| Broker | Buffering, retaining and delivering events | Messages, partitions and consumption progress |
-| Consumer | Produce idempotent business effects | Derive state, deduplication or source version |
-| Reconciler | Compare facts and derived results | Audit progress and remediation tasks |
+| Business service and database | Atomically commit the fact and publication intent | Business record and outbox row |
+| Relay | Find pending records and publish to the broker | Delivery status or change-log checkpoint |
+| Broker | Buffer, retain and deliver events | Messages and delivery state |
+| Consumer | Apply each logical effect once despite retries | Result, processed IDs or source versions |
+| Reconciler | Compare expected and actual outcomes | Audit and repair progress |
 
-Must maintain:
+### What each success means
 
-1. When business facts are submitted, the corresponding Outbox must exist in the same local transaction;
-2. Relay can publish repeatedly, but it cannot permanently skip submitted records due to crash;
-3. When Consumer executes it repeatedly, the business effect remains unchanged;
-4. Derived results can be verified or reconstructed from authoritative fact and change records.
+1. **Commit:** validate the request, write the business change and outbox row, then commit. The API can confirm the change, not broker delivery or downstream visibility.
+2. **Publish:** read committed events, send them to the broker and wait for the required acknowledgment. Only then mark them sent or advance a recoverable checkpoint. A crash after acknowledgment but before recording progress causes a repeat send.
+3. **Consume:** apply the effect idempotently and commit the result before acknowledging the message or advancing the partition offset. Each subscription or group progresses independently.
 
-## 3. Happy Path and Success Semantics
+For example, commit post `p42` and outbox event `e7: PostCreated(p42)` together. The relay might publish `e7` twice. The feed consumer inserts each entry under a unique `(user_id, post_id)` key and treats an existing matching entry as success. A duplicate delivery still leaves one entry per reader.
 
-### Phase A: Accepting business writes
-
-1. Service verification request;
-2. Write business facts and Outbox in the same Database transaction;
-3. Database submission;
-4. The API returns "Accepted".
-
-At this point it can be guaranteed that: the business facts exist and the intent to be released can be restored. There are no guarantees: the Broker has received it, the Consumer has processed it, and the user has seen all derived results.
-
-### Phase B: Release
-
-1. Relay polls Outbox, or CDC reads changes from the database log;
-2. Relay sends the event to Broker;
-3. Broker confirmation;
-4. The Relay mark has been released, or the checkpoint can be restored by advancing it.
-
-It crashes when the Broker has confirmed but the Relay has not yet recorded progress, and will be sent again after recovery. Therefore, publishing links are usually designed according to "at least once".
-
-### Stage C: Consumption
-
-1. Consumer receives the event;
-2. Use event_id, business unique constraints or source versions to produce idempotent effects;
-3. After the business storage is submitted, confirm the message or advance Offset;
-4. Update the end-to-end Operation status if necessary.
-
-Successful consumer confirmation means that this consumer is completed, but it does not mean that all consumers are completed. Each Consumer Group has independent progress and SLO.
-
-### Example: publishing a post to a feed
-
-Commit post `p42` and outbox event `e7: PostCreated(p42)` together. The API can now confirm the post, not its appearance in every feed. If the relay crashes after the broker accepts `e7` but before marking it sent, it publishes `e7` again on restart. The feed consumer inserts each entry under a unique `(user_id, post_id)` key, treats an existing entry as success, and acknowledges only after commit. Two deliveries still leave one entry per reader.
-
-## 4. Outbox Minimum Data Contract
-
-An Outbox record usually requires:
+## Event identity and relay design
 
 | Field | Purpose |
 |---|---|
-| event_id | Stable event identity, used for tracking and deduplication |
-| aggregate_type / aggregate_id | Which business object the fact belongs to |
-| event_type | A business fact that has occurred, such as PostCreated |
-| source_version | Handling reordering and rebuilding |
-| occurred_at | Business fact occurrence time |
-| payload or reference | fields required by the consumer, or positioning information back to the authoritative source |
-| schema_version | Compatible with new and old consumers |
-| tenant_id | Isolation, routing, auditing and Rate Limiting |
+| `event_id` | Stable identity across retries, isolation and replay |
+| `aggregate_type`, `aggregate_id` | Identify the affected business object |
+| `event_type` | Describe the committed fact, such as `PostCreated` |
+| `source_version` | Detect stale updates or gaps |
+| `occurred_at` | Record business time, not delivery time |
+| `payload` or reference | Provide required fields or a stable versioned lookup |
+| `schema_version` | Select a compatible reader |
+| `tenant_id` | Enforce isolation and route work |
 
-event_id remains unchanged across Retry, DLQ and Replay. Regenerating the ID bypasses Deduplication protection.
+An ambiguous `EntityUpdated` event may force consumers to inspect internal producer tables. A reference to the current row also cannot reconstruct the exact earlier version unless history is available.
 
-The Outbox does not have to hold the entire database row, but the events must be sufficient to express a stable business fact. Sending only an ambiguous "EntityUpdated" forces the consumer to look back into the producer's internal tables and re-form runtime coupling.
+### Polling versus change data capture
 
-## 5. Relay: Polling or CDC
+- **Polling:** start with indexed pending rows, bounded batches and recoverable claims. Account for polling delay, concurrent relays and cleanup.
+- **Change data capture (CDC):** read committed outbox changes from the transaction log. Track positions, schema compatibility, access and log retention. Resume from durable progress, not the latest observed position.
 
-| Approach | Fit for Starting Point | Main Responsibilities |
+Both approaches can duplicate publication. Preserve ordering where required by the aggregate. Remove outbox rows only after confirmed publication and the required audit and repair window. Compare the delivery contracts of [queues and pub/sub](../../04-Infrastructure-Components/06-task-queues-and-pub-sub/README.md) and [event streams](../../04-Infrastructure-Components/07-event-streaming-platforms/README.md).
+
+## Idempotent consumer effects
+
+Prefer a business uniqueness constraint when one exists. Otherwise insert a processed-event record and apply the business change in **one target transaction**, applying the change only on the first insertion. A separate deduplication write can suppress unfinished work after a crash.
+
+For external actions, use a stable operation key and an outcome lookup. A local transaction cannot atomically send a payment or email. If replay is possible from a [dead-letter queue (DLQ)](../../04-Infrastructure-Components/06-task-queues-and-pub-sub/README.md#acknowledgment-and-redelivery), retain deduplication state through that window too. See [message idempotency and ordering](../../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md).
+
+## Failure windows and recovery
+
+| Interruption | Observable state | Recovery |
 |---|---|---|
-| Polling Outbox tables | Small, want simplicity | Batch, index, concurrent picks, cleanup, and poll delays |
-| CDC reads transaction logs | Large release volume, existing change capture platform | Log Position, Schema compatibility, permissions and failure recovery |
+| Transaction rolls back | Neither change nor event exists | Retry with the same request key |
+| Commit succeeds but response is lost | Caller cannot tell whether the write succeeded | Look up the result by idempotency key |
+| Relay stops before publication | Pending rows age | Resume scanning or replay from the checkpoint |
+| Broker accepts before relay records progress | Duplicate publication possible | Republish under the original event ID |
+| Consumer crashes before local commit | No committed local result | Broker redelivers or consumer resumes from its offset |
+| Consumer commits before acknowledgment | Result exists on redelivery | Recognize the existing result and acknowledge |
+| Permanent format error | Repeated failures | Isolate, repair and replay at a bounded rate |
+| Consumer silently drops valid records | Lag may look normal | Reconcile with authoritative facts |
 
-Neither can make Consumer idempotent. CDC reduces polling overhead, but is not "automatic end-to-end Exactly-once".
+Assign an owner to alerts, repair and replay. A DLQ isolates failures; moving a record there is not business completion.
 
-Outbox tables cannot grow indefinitely. Cleanup must be completed later than demonstrable release, leaving a sufficient audit window. If deleted too early, there will be no basis for restoration when the release status is unknown.
+## Reconciliation and capacity
 
-## 6. How does Consumer avoid duplication of business effects?
+Compare expected IDs, counts and versions at a common processing boundary by tenant, time window or partition. Sample values and access decisions. Produce a discrepancy report before repairing with stable business IDs. Test replay for one tenant and check the impact on live traffic.
 
-Prioritize the use of stable constraints of the business itself:
+Estimate peak writes, events per write and bytes per event. Monitor pending count, oldest pending age, cleanup throughput, retries, duplicate rate, consumer lag and p95/p99 time from commit to visible results. Budget separate capacity for replay and backfill.
 
-- FeedItem uses user_id + post_id to be unique;
-- Status updates only accept higher source_version;
-- The payment call provides stable operation_id to the outside;
-- When there is no natural unique key, write processed_event and business results in the same target database transaction.
+## Applications and simpler alternatives
 
-Confirming the message before the result is submitted by the Consumer will result in missed processing; confirming the message after the result is submitted may be processed repeatedly. Reliable links usually accept the latter, and then use idempotent to obtain a service effect.
+Use this pattern for feed distribution, catalog indexing, order notifications and analytical event ingestion. A single local transaction suffices if it can update the fact and view together. A periodic scan may meet a relaxed freshness target. Low-value sampling may tolerate loss.
 
-Deduplication Retention must override possible Replay Window. The detailed strategy will not be repeated here, see [Message Idempotence, Deduplication and Out-of-Order](../../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md).
+If all results must exist before the response, reconsider the transaction boundary. If services must compensate earlier actions, use a [Saga](../06-saga-and-business-workflow/README.md). An outbox does not create a distributed transaction.
 
-## 7. Failure and Recovery
+## Interview checklist
 
-| Fault location | What state will be left | Recovery action |
-|---|---|---|
-| Crash before transaction commit | Neither fact nor Outbox exists | Caller retries with idempotent request |
-| Crash after transaction commit but before response | Facts and Outbox already exist, response unknown | Same idempotent key query already has results |
-| Relay crashes before publishing | Outbox still pending | Resume scan or continue from Checkpoint |
-| Broker has received, Relay has not recorded progress | Possible duplicate events | Re-release, Consumer is idempotent |
-| Consumer crashes before submission | No business results | Broker re-invests |
-| Consumer crashes after submission but before confirmation | The result already exists, the message will be re-delivered | Idempotent return of existing results |
-| Permanent format or business error | Repeated failures of the same event | Isolate to DLQ, use the original identity to limit the rate after repair Replay |
-| Code error causing Silent Missing Writes | Broker indicators may be normal | Business reconciliation and repair from authoritative facts |
-
-Automatic Retry only handles temporary failures. After Retry is exhausted, there must be Owner, Alarm, DLQ, Repair and Replay processes, and DLQ cannot be regarded as the end point of success.
-
-## 8. Reconciliation is part of the link
-
-Only monitoring the Outbox backlog and Consumer Lag will not detect error filtering, incorrect version judgment, or the program mistaking failure for success. Expected results should be derived from authoritative facts and the derived results should be compared:
-
-- Compare counts with High Watermark by time, Tenant or Business Partition;
-- Sample and compare source versions, content and permission status;
-- After discovering the discrepancy, first generate a read-only report and then fix it at a limited speed;
-- Fixed using stable business ID to avoid repeated side effects.
-
-"Theoretically it can be replayed" does not mean it has been verified. Practice the Replay of the specified Time Window or the specified Tenant at least once, and observe the impact on online traffic.
-
-## 9. When not to use Outbox links
-
-- Fact and derived query tables can be placed in the same local transaction, no Broker is required;
-- Events can be lost and are only used for low-value sampling or telemetry;
-- Small-scale systems can directly derive results from the database on a regular basis, and the latency can also meet the requirements;
-- The business requires that all steps be completed before the API returns. At this time, you should first determine whether synchronous transaction boundaries are more appropriate.
-
-If there is compensable business state across multiple services, not just "publish facts", the problem has entered [Saga with Business Workflows](../06-saga-and-business-workflow/); Don't use Outbox to pretend to get cross-service atomic transactions.
-
-## 10. Capacity and Observation
-
-Plan at least:
-
-- Business write peak, number of events generated by each write, and event size;
-- The number of Outbox backlog items, the age of the oldest record and the cleaning speed;
-- Relay publishes throughput, failure rate and repetition rate;
-- Lag and oldest event age of each Consumer Group;
-- Number of DLQs, oldest age and Replay Rate;
-- P95/P99 delay in fact submission to visibility of each derived result;
-- Business reconciliation discrepancies, not just infrastructure error rates.
-
-Release, Replay, and Backfill all compete with online operations for Database, Broker, and downstream capacity. Recovery Throughput requires a separate budget and rate limit switch.
-
-## 11. Reuse method
-
-- News Feed: Reliably updates Author Timeline and FeedItem after Post submission;
-- Search: Reliably update the Search Index after the Item is submitted;
-- Notification: a notification task is generated after the order or social fact is submitted;
-- Analysis: Business facts enter a Replay-enabled Event Stream and build analysis data.
-
-The case only needs to declare events, authoritative transactions, Consumer effects, visibility SLO and reconciliation methods, and there is no need to re-tell the Outbox principle.
-
-## Checklist
-
-- [ ] The business fact is in the same local transaction as Outbox;
-- [ ] API success, Broker release, and Consumer completion are different boundaries;
-- [ ] Relay can recover from persistent checkpoints and allow repeated publishing;
-- [ ] event_id, business ID, source_version and tenant_id are stable;
-- [ ] The effect of each Consumer can be idempotent;
-- [ ] DLQ has Owner, Alarm, Repair and Rate Limiting Replay processes;
-- [ ] Have business reconciliations based on authoritative facts;
-- [ ] Recovery and Backfill will not hit online paths unboundedly.
+- [ ] Which fact and event commit together?
+- [ ] What does the API promise before the [asynchronous work](../../02-core-concepts/05-synchronous-asynchronous-and-event-driven-architecture/README.md) completes?
+- [ ] What happens when the relay or consumer crashes just before recording progress?
+- [ ] Do [retry and deduplication rules](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md) cover delayed DLQ replay?
+- [ ] Which check detects incorrect output even when lag is zero?

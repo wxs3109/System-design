@@ -1,50 +1,33 @@
 # Connection and data access domain
 
-This field answers: **How ​​can a certain operation access external data sources or platform data without exposing long-term keys? **
+**How can a run access a data source without exposing long-lived secrets?**
 
-Connection is a logical resource configured by the user; Credential is a short-term authorization generated during execution. The two cannot be mixed.
+A Connection describes a configured source. A credential grant authorizes a specific Operation for a limited time. The domain manages endpoints, connectivity checks, secret references, rotation, data policies and grant auditing. It does not transfer datasets, save Pipeline definitions or administer Workspace roles.
 
-## 1. Business boundaries
-
-Responsible:
-
-- Connection Metadata and data source types;
-- Secret Reference, Secret rotation and revocation;
-- Test connection and network reachability check;
-- Issue short-term, least privilege credentials based on Operation context;
-- Data access policies and sensitive credential auditing.
-
-Not responsible for:
-
-- Move data from data source to target table;
-- Save Pipeline Definition;
-- Save files and tables in the data lake;
-- Perform Workspace Role management for general users.
-
-## 2. Authoritative object
+## Authoritative records
 
 ```text
 Connection(tenant_id, connection_id, source_type, endpoint, auth_method)
-CredentialReference(connection_id, secret_reference, version, state)
-DataAccessPolicy(resource_id, principal_or_workload, allowed_actions)
-CredentialGrant(operation_id, scope, expires_at, state)
+CredentialReference(tenant_id, connection_id, secret_reference, version, state)
+DataAccessPolicy(tenant_id, resource_id, principal_or_workload, allowed_actions)
+CredentialGrant(tenant_id, operation_id, attempt_id, scope, expires_at, state)
 ```
 
-The Connection Metadata Store is the authoritative source of endpoints and authentication methods; the Secret Store is the authoritative source of long-term keys. Logs, events, and Definitions cannot contain real Secrets.
+Connection metadata records endpoints and authentication methods. Keep long-lived keys in the secret store, never in logs, events or definitions.
 
-## 3. Internal capabilities
+## Internal capabilities
 
-| Ability | Responsibility |
+| Component | Responsibility |
 |---|---|
 | Connection Service | Connection CRUD and connection testing |
 | Secret Broker | Save, rotate, and reference long-term Secrets |
-| Credential Broker | Exchange for short-term execution credentials |
-| Data Authorization | Check the data access scope of Operation |
+| Credential Broker | Issue scoped, short-lived execution credentials |
+| Data Authorization | Check the data scope of each Operation |
 | Access Audit | Record who accessed what for which Operation |
 
 In the first version, these capabilities can be deployed together, but the Secret Store must maintain independent security boundaries.
 
-## 4. Main interface
+## API examples
 
 ```http
 POST /workspaces/{workspaceId}/connections
@@ -54,7 +37,7 @@ POST /execution-credentials:issue
 POST /execution-credentials:revoke
 ```
 
-The Worker carries the Operation Token when requesting credentials:
+The worker presents its execution credential alongside this request:
 
 ```json
 {
@@ -66,38 +49,36 @@ The Worker carries the Operation Token when requesting credentials:
 }
 ```
 
-After the Credential Broker verifies the Operation, Tenant, Item permissions and Workload identity, it only issues short-term credentials within this range.
+The broker verifies the active Attempt, tenant, Item permissions and Workload identity. It grants at most the intersection of the requested scope and current policy.
 
-## 5. Published and consumed events
+## Published and consumed events
 
-release:
+**Publishes:**
 
-- `ConnectionCreated`、`ConnectionDeleted`
-- `CredentialRotated`、`CredentialRevoked`
+- `ConnectionCreated`, `ConnectionDeleted`
+- `CredentialRotated`, `CredentialRevoked`
 - `ConnectionHealthChanged`
 
-Consumption:
+**Consumes:**
 
-- `ItemDeleted`, clean up unreferenced Connections;
-- `PermissionChanged`, revoke the affected Grant;
-- `OperationFinished`, terminate or recycle execution credentials.
+- `ItemDeleted` triggers a check for unused references. Do not delete a shared Connection just because one Item disappears.
+- `PermissionChanged` revokes affected grants.
+- `OperationFinished` ends grant renewal. Existing grants require expiry or enforcement at the data source.
 
-## 6. Cooperation with other domains
+## How domains collaborate
 
-```text
-Asset field: Item Definition saves connection_id but does not save Secret
-Access domain: Determine whether the caller and Operation have Data.Read / Data.Write
-Operation domain: Provides unforgeable Operation execution context
-Workload domain: Worker uses short-term credentials to connect directly to the data source
-Data plane: Issue limited-scope access tokens for internal files and tables
-```
+| Domain | Responsibility |
+|---|---|
+| Asset | Store the Connection ID, never the secret, in an Item definition. |
+| Access | Check effective read and write permissions. |
+| Scheduling | Supply a verifiable Operation and Attempt context. |
+| Workload | Use the resulting grant to connect directly to the data source. |
+| Data plane | Enforce token scope and expiry on internal file and table requests. |
 
-Connection Service does not forward terabytes of data. It is located in the control path, and the real data takes the direct path between the Worker and the data source.
+The Connection service stays on the control path. Large transfers go directly between the worker and the source.
 
-## 7. When will the service be dismantled again?
+## When to split this service
 
-- Independent Credential Broker when the credential issuance QPS and security level are much higher than Connection CRUD.
-- When different network environments require Private Link, proxy or gateway, remove the Connectivity Runtime.
-- When the data policy contains row-level rules, tear out the Data Authorization Service.
-
-The primary goal of this domain is not convenience, but to keep long-term Secrets from ever entering common business services and task definitions.
+- Extract the credential broker when grant issuance needs higher throughput or stricter isolation than Connection management.
+- Deploy a connectivity runtime separately for private networks, proxies or gateways.
+- Separate data authorization when row-level rules require independent evaluation and policy updates.

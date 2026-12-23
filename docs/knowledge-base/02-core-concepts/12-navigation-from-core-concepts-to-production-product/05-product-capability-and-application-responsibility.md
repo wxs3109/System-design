@@ -1,39 +1,37 @@
-# Product Capability and Application Responsibility
+# Product Capabilities and Application Responsibilities
 
-Many hosting products already have built-in replication, automatic failover, sharding, backup, and monitoring. Using them can reduce implementation and daily operation and maintenance, but cannot omit topology selection, business semantics and recovery design.
+Managed services can reduce operational work. Verify each capability for the selected configuration and topology. The application still owns business semantics and recovery.
 
-| Capabilities | What the product generally delivers | The application remains responsible |
+| Capability | What a product may provide | What the application must decide |
 |---|---|---|
-| Database transactions | Atomic commit, isolation level, constraints | Business invariants, transaction boundaries, timeout retry |
-| Replication | Replica, primary election, failover | Read-write consistency, stale window, unknown result |
+| Database transactions | Atomic commit, isolation and constraints | Invariants, transaction boundaries and safe retry after timeout |
+| Replication | Copies, leader election and failover | Read guarantees, tolerable lag and unknown outcomes |
 | Auto-sharding | Routing, migration, node expansion | Sharding keys, hotspots, cross-shard queries and transactions |
-| Message Queue | Persistence, Redelivery, DLQ | Dual Write, Idempotency, Poison Message, Backlog and Reconciliation |
-| Kafka/Event Streaming | Partition Log, Offset, Replay | Partition Key, Schema, Business Sequence, Repeating Side Effects |
-| Workflow engine | Timer, state persistence, activity retry | State machine, compensation, activity idempotence, manual processing |
-| Redis Cache | TTL, Eviction, Cluster | Key, Invalidation, Cache Stampede, Origin Protection and Staleness Tolerance |
-| Search engine | Inverted index, correlation, aggregation | Data synchronization, versions, permissions, deletion and reconstruction |
-| Object Storage | Large Object Persistence, Lifecycle | Metadata Transactions, Orphan Objects, Access and Recovery |
-| CDN | Global Edge Cache、Origin Fetch | Cache Key、TTL、Private Content、Active Invalidation |
-| Hosted monitoring | Basic indicators and log exports | SLI/SLO, business alarms, Trace and response processes |
+| Message queue | Durable storage, redelivery and dead-letter queues | Atomic publication intent, idempotency, poison messages, backlog and reconciliation |
+| Event stream | Partition log, offsets and replay | Partition key, schema, business ordering and idempotent effects |
+| Workflow engine | Timers, durable progress and activity retries | State transitions, compensation, idempotent activities and manual review |
+| Distributed cache | Expiry and eviction | Key design, invalidation, stampede prevention, origin protection and tolerated staleness |
+| Search engine | Inverted index, relevance and aggregation | Versioning, permissions, deletion and rebuilding |
+| Object storage | Durable objects and lifecycle policies | Metadata consistency, orphan cleanup, access and recovery |
+| CDN | Edge caching and origin fetches | Cache keys, expiry, private content and invalidation |
+| Hosted monitoring | Metrics and log export | SLIs, SLOs, alerts, tracing and incident response |
 
-## Multi-region and disaster recovery still need to be decided
+## Multi-region writes and disaster recovery
 
 Synchronous replication reduces the risk of confirmed write loss, but increases latency and may reject writes when there are insufficient replicas; asynchronous replication has lower latency, but risks replication lag and loss of recent writes during failover.
 
-Active-Active must also answer: Can the same object be modified concurrently in two regions, how to resolve conflicts, and whether funds, inventory, and permissions are allowed to be merged. Writes that cannot be safely merged should generally retain a single authoritative order.
+In active/active deployments, can two regions modify the same object? If so, define a conflict rule. For balances, inventory or access decisions that cannot safely merge, establish one authoritative order or divide ownership into disjoint allocations.
 
-A copy is not a backup. Accidental deletions and logical corruption may be replicated to all online replicas, and RPO, RTO, backup retention, immutability, recovery sequence and business reconciliation need to be independently defined.
+Replicas can copy accidental deletions and logical corruption. Set recovery targets, retain independent backups and test restoration and reconciliation.
 
-## Three types of responsibilities that cannot be completely outsourced
+## Responsibilities the application retains
 
-- **Business Semantics**: The product does not know that a ticket can only be sold once and the refund cannot exceed the original payment. These invariants must be expressed by data models, conditional updates, and state machines.
-- **Cross Product Boundaries**: Database, Broker, Search, Cache and Object Storage generally cannot participate in the same simple atomic transaction, requiring Outbox, CDC, Idempotence, Replay and Reconciliation.
-- **Acceptance and Recovery**: The console shows that the copy is healthy, which does not mean that the user data is correct. Still need to verify that orders and ledgers, objects and metadata, indexes and fact sources match.
+- **Business semantics:** express invariants such as one sale per seat and total refunds no greater than the original payment through data models, conditional updates and state transitions.
+- **Cross-system effects:** a database transaction rarely covers a separate broker, search index, cache and object store. Commit event intent locally, then plan for idempotent consumption, replay and reconciliation.
+- **Recovery verification:** healthy replicas do not prove correct results. Compare orders with ledgers, stored objects with metadata and derived indexes with authoritative records.
 
 ## Product Contract Template
 
-Every time a product is introduced, at least six items should be recorded: product name, problem solved, relied-upon guarantees, non-provided guarantees, application responsibilities, and fault recovery methods.
+For each product, record its name, the problem it solves, the guarantees you rely on, what it does not guarantee, what the application must implement and how you will recover from failure.
 
-For example, managed Kafka addresses event persistence, consumer decoupling, and replay; the design relies on ordering within partitions. It does not guarantee global ordering or business side effects across partitions exactly once, so the application still requires Outbox, event idempotence, Schema compatibility, backlog alerts, replay, and reconciliation.
-
-[How to correctly understand product warranty](01-correctly-understand-the-product-has-been-made.md) · [Return to navigation entry](README.md)
+For example, choose a managed event stream for durable publication and replay. Rely on ordering only within the configured partition boundary. Do not assume global ordering or exactly-once external effects. Use an outbox, idempotent consumers, compatibility checks, backlog alerts and a tested replay and reconciliation procedure.

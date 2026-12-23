@@ -2,7 +2,7 @@
 
 A workflow platform durably stores execution state that spans multiple steps, waits, retries, and process restarts. It suits long-running work such as order fulfillment, data imports, approvals, and media processing, but does not automatically create a cross-service transaction among multiple business systems.
 
-## When It Is Needed
+## Choosing between a task queue, scheduler and workflow
 
 Start with the simplest solution:
 
@@ -11,21 +11,21 @@ Start with the simplest solution:
 | Completes quickly within one request | Synchronous service call |
 | One background action that can be retried independently | Queue + worker |
 | Multiple steps, conditional branches, waits, or compensation | Workflow engine |
-| Many independent tasks triggered at fixed times | Scheduler; its complete design belongs in the general infrastructure system case studies in chapter 06 |
+| Many independent tasks triggered at fixed times | [Job Scheduler](../../06-case-design/01-common-basic-system/06-job-scheduler/README.md) |
 
 A clear signal to introduce a workflow platform appears when step state has spread across database fields, scheduled scanners, and multiple queues, and it is difficult to answer “which step is executing now?”
 
 ## Position in the System
 
-```text
-Client -> API -> Workflow Platform -> Activity Worker -> Business Service / Database
-                    |
-                    +-> durable state, timer, retry, signal
+```mermaid
+flowchart TD
+  C[Client] --> A[API] --> WP[Workflow Platform] --> AW[Activity Worker] --> B[Business service]
+  WP --> D["State and timers"]
 ```
 
 The platform stores process progress and schedules the next step; workers execute business activities. Business facts should remain owned by business services or authoritative databases. Workflow history should not become the authoritative data for orders, payments, or inventory.
 
-## External Abstractions
+## Workflow state, activities and timers
 
 - **Workflow instance / execution:** one process instance with a stable business ID.
 - **Step / state:** current process state or state-machine node.
@@ -39,17 +39,17 @@ Products use different names and programming models, but a design must always an
 
 ## Success Semantics
 
-A long-running task API often returns 202 Accepted and an operation_id. This means the task was reliably accepted, not that the business operation completed. The caller later obtains the final result through a status API, webhook, or event.
+In this design, the API returns `202 Accepted` and an `operation_id` only after the workflow platform has durably recorded the execution. The status code alone does not guarantee persistence or completion. The caller later obtains the final result through a status API, webhook, or event.
 
 Expose distinct states:
 
-- Accepted: the platform recorded the execution.
+- Accepted: the platform durably recorded the execution.
 - Running/Waiting: processing continues or awaits an external condition.
 - Succeeded: every required step in the business definition completed.
 - Failed: automatic retries ended and business or human handling is required.
 - Cancelled: future scheduling stopped; external side effects that already occurred may not have been undone.
 
-The platform stores “what to do next,” but cannot automatically combine an activity and an arbitrary external database update into one atomic commit. If an activity times out or its worker crashes, the platform may schedule it again, so external side effects still need to be idempotent or reconcilable. See [Idempotency, Retries, and Deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/) for the principles.
+The platform stores “what to do next,” but cannot automatically combine an activity and an arbitrary external database update into one atomic commit. If an activity times out or its worker crashes, the platform may schedule it again, so external side effects still need to be idempotent or reconcilable. See [Idempotency, Retries, and Deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md) for the principles.
 
 ## Layers of Timeouts and Retries
 
@@ -60,7 +60,7 @@ At minimum, distinguish:
 | Overall workflow limit | Maximum duration of the entire business process |
 | Step/activity limit | How long one business action should run |
 | Queue/schedule-to-start limit | How long a task remains meaningful while queued |
-| Heartbeat limit | How long a long activity may show no progress before being considered disconnected |
+| Heartbeat limit | Maximum gap between liveness reports; track actual progress separately |
 | Retry backoff / maximum attempts | Automatic-recovery cadence and stopping condition |
 
 A timeout means that no definite result arrived in time; it does not mean that an external action did not occur. Classify errors for retries: throttling and temporary network failures may use backoff; invalid parameters and permission denials should usually fail immediately; persistent business conflicts may require human judgment. Do not independently retry the same action at every gateway, workflow, and SDK layer.
@@ -91,7 +91,7 @@ Avoid:
 
 Exact constraints depend on the product's programming model and should be validated in selection and upgrade exercises.
 
-## Key Configuration and Capacity
+## Capacity planning and configuration
 
 Selection and capacity planning should consider at least:
 
@@ -138,7 +138,7 @@ Compare programming model, degree of management, execution and history-retention
 - It does not replace an authoritative business database, reconciliation, or auditing.
 - It does not automatically solve cross-version compatibility or tenant fairness.
 
-For Saga business semantics, see [Local Transactions, 2PC, and Saga](../../02-core-concepts/09-concurrency-control-and-distributed-transactions/03-local-affairs-2pc-and-saga.md). Workflow-and-service composition belongs in [General Design Patterns](../../05-general-design-patterns/06-saga-and-business-workflow/); the ordinary Queue-and-worker long-task flow is “Long-Running Task Submission and Execution” in the same chapter.
+For Saga business semantics, see [Local Transactions, 2PC, and Saga](../../02-core-concepts/09-concurrency-control-and-distributed-transactions/03-local-affairs-2pc-and-saga.md). Compare [Sagas and business workflows](../../05-general-design-patterns/06-saga-and-business-workflow/README.md) with [long-running task submission and execution](../../05-general-design-patterns/04-long-running-task-submission-and-execution/README.md).
 
 ## Interview Checklist
 

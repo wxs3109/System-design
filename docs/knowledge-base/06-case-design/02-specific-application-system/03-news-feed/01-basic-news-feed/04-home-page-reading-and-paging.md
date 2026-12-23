@@ -1,13 +1,13 @@
-# Home page reading and paging
+# Reading and paginating the home feed
 
-## Read ideas
+## Query strategy
 
 The first version does not pre-generate feeds, nor does it store user timelines separately. Every time the first page is read:
 
 1. Query Follow based on the current user’s `follower_id`.
 2. Connect Follow and Post according to `followee_id = author_id`.
 3. Only keep posts published after following and not deleted.
-4. Press `(created_at, post_id)` to return in reverse order.
+4. Sort by `(created_at, post_id)` in descending order.
 
 The data model and write path of this design are simple. The limitation is that the more people a user follows, the more authors and posts the homepage JOIN needs to check.
 
@@ -31,7 +31,7 @@ LIMIT 21;
 
 The interface returns the first 20 items. If the query gets item 21, it means there is the next page; the next page cursor uses the `created_at` and `post_id` of item 20.
 
-Condition `p.created_at >= f.created_at` ensures that when Bob follows Alice newly, he will not see the posts before following him. If Bob unfollows Alice and then re-follows her, the old posts will not reappear.
+The predicate `p.created_at >= f.created_at` excludes posts published before Bob followed Alice. Unfollowing and following again moves that boundary forward.
 
 ## Use cursor to query the next page
 
@@ -71,4 +71,4 @@ Cursor should be an opaque string to the client. The server can encode in it:
 
 Cursor should be signed or verified to prevent the client from arbitrarily tampering with internal fields.
 
-[Return to the first version directory](README.md)
+[Back to the version guide](README.md)

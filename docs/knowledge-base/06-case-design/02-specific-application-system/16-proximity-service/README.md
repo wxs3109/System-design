@@ -73,12 +73,12 @@ These numbers drive the main line; they are not a product SLA.
 | Cell | A region of the map identified by a key (geohash string, quadtree node, S2 cell id) at a given precision |
 | Geo index | Derived mapping `cell → [business_id]` (optionally with lat/lng for distance filtering) |
 | Search window | The set of cells that covers the search circle: the center cell and its neighbors at a chosen precision |
-| Location update | For the variation: `(object_id, lat, lng, ts)` that replaces the previous position |
+| Location update | For the variation: `(object_id, lat, lng, ts)` replaces the previous position only if `ts` is newer |
 
 ## Target architecture map
 
 ```mermaid
-flowchart LR
+flowchart TD
     U[Mobile client] --> LB[Load Balancer]
     LB --> LBS[Location-based Service, stateless]
     LBS --> Cache[(Cell cache)]
@@ -91,18 +91,16 @@ flowchart LR
     GeoP --> GeoR
 ```
 
-Pressure chain to re-derive the map:
+What justifies each part of the design?
 
-```text
-SQL scan over lat/lng → two 1-D indexes cannot answer a 2-D query
-→ Map 2-D to cells (geohash / quadtree / S2)
-→ Boundary misses → search neighbor cells, filter by true distance
-→ Uneven density → choose precision by radius or adaptive cells
-→ 20k QPS read → stateless service + read replicas + cell cache
-→ Edits must show up → separate source of truth from derived index, CDC
-→ Moving objects at 1M updates/s → in-memory cell index with TTL, sharded by cell
-→ Stop
-```
+| Pressure | Mechanism |
+|---|---|
+| A range scan reads too many rows | Index locations by cell |
+| Boundary misses | search neighbor cells, filter by true distance |
+| Uneven density | choose precision by radius or adaptive cells |
+| 20k QPS read | stateless service + read replicas + cell cache |
+| Edits must show up | separate source of truth from derived index, CDC |
+| Moving objects at 1M updates/s | in-memory cell index with TTL, sharded by cell |
 
 ## Core invariants
 
@@ -127,7 +125,7 @@ SQL scan over lat/lng → two 1-D indexes cannot answer a 2-D query
 Without the documents, you can:
 
 - Estimate peak QPS and index size and conclude the index fits in memory.
-- Explain why a geohash prefix query needs the 8 neighbors and how precision follows radius.
+- Explain when eight adjacent cells suffice and when a wider or coarser cover is needed.
 - Compare geohash, quadtree and S2 with one advantage and one cost each.
 - Draw the read path and the edit path with the derived index.
 - Explain how a closed business disappears and how long it can linger.
@@ -141,14 +139,6 @@ Without the documents, you can:
 - [Cache read path](../../../05-general-design-patterns/01-cache-read-path/README.md)
 - [Hotspot and cross-shard operation](../../../02-core-concepts/08-partition-sharding-and-hotspot/04-hotspot-and-cross-shard-operation.md)
 
-## Directory
+## Further practice
 
-```text
-README.md
-01-proximity-service-the-main-line-of-progressive-design.md
-02-proximity-service-review-and-practice.md
-optional/
-  optional-spatial-index-comparison.md
-PARKING-LOT.md
-REVIEW.md
-```
+[spatial index comparison](optional/optional-spatial-index-comparison.md). See also the [case review](REVIEW.md) and [deferred design questions](PARKING-LOT.md).

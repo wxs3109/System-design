@@ -12,13 +12,17 @@ A system design interview is not about guessing the "standard architecture" in t
 
 By the end, the interviewer should clearly see that you understand the problem being solved, why the system is designed this way, and how the design behaves under load and failure.
 
-## 2. A Reliable Through Line
+## 2. A Repeatable Interview Plan
 
-The same through line applies to different prompts such as YouTube, News Feed, Google Maps, or object storage:
+The same plan applies to different prompts such as YouTube, News Feed, Google Maps, or object storage:
 
-```text
-Requirements clarification → Scale estimation → APIs / Data model → High-level architecture → Critical-path deep dive → Reliability and scaling → Summary
-```
+1. Clarify requirements and exclusions.
+2. Estimate the load that could change the design.
+3. Define APIs and model the data they access.
+4. Sketch a working read and write path.
+5. Explore the hardest constraint in depth.
+6. Test the design against failures and growth.
+7. Summarize the decision and its costs.
 
 This is not a waterfall process to follow mechanically. The interviewer may ask to explore a component at any time; answer the question first, then explain where it fits in the overall flow.
 
@@ -51,26 +55,22 @@ Draw the system boundary proactively when restating the prompt, but do not unila
 Prioritize questions whose answers would change the architecture:
 
 - What are the core user actions? Which features are out of scope?
-- What are the read/write ratio, user scale, and geographic distribution?
+- How many users are there, where are they, and what is the read/write ratio?
 - What are the latency, availability, and consistency requirements?
 - May data be briefly stale or ever be lost?
 - Are multi-tenancy, authorization, compliance, or disaster recovery required?
 
 Do not turn the opening into a ten-minute requirements interview. Confirming two to four core capabilities and two to three quality goals is usually sufficient. When the interviewer provides no numbers, state reasonable assumptions explicitly and continue.
 
-### 4.3 Write Down the Deliverable for This Phase
+### 4.3 Record the agreed scope
 
 Keep this information visible in one corner of the whiteboard:
 
-```text
-In scope: Upload, playback, metadata lookup
-Out of scope: Recommendations, advertising, comments
-Scale: 10M daily active users (DAU), 100:1 read/write ratio, multi-region
-Service level objective (SLO): 99.9% of valid playback requests succeed each month
-Consistency: Metadata reads may briefly return old values after an update
-```
-
-### 4.4 Transition
+- **In scope:** upload, playback, metadata lookup.
+- **Out of scope:** recommendations, advertising, comments.
+- **Scale:** 10 million daily active users (DAU), 100 reads per write, multiple regions.
+- **Service level objective (SLO):** 99.9% of valid playback requests succeed each month.
+- **Consistency:** metadata reads may briefly return old values after an update.
 
 > The scope is now reasonably clear. Next, I will use a few order-of-magnitude estimates to determine whether read traffic, storage, or bandwidth is the primary bottleneck.
 
@@ -86,11 +86,9 @@ Estimation is not an isolated arithmetic performance. Calculate only figures tha
 
 Every estimate should lead to an architectural conclusion:
 
-> Peak playback requests are several hundred times more frequent than uploads, and video egress bandwidth far exceeds metadata traffic. A [content delivery network (CDN)](../04-Infrastructure-Components/05-cdn-and-edge-delivery/README.md) can serve cached video near viewers, reducing traffic to the origin, while post-upload transcoding is well suited to asynchronous processing.
+> Assuming reads are mostly playback requests and writes are uploads, we expect roughly 100 playback requests per upload, and video egress bandwidth far exceeds metadata traffic. A [content delivery network (CDN)](../04-Infrastructure-Components/05-cdn-and-edge-delivery/README.md) can serve cached video near viewers, reducing traffic to the origin, while post-upload transcoding is well suited to asynchronous processing.
 
 The numbers need not be exact, but the units, orders of magnitude, and derivation must be internally consistent. If a figure does not change the solution, record the assumption and skip the calculation.
-
-### Transition
 
 > At this scale, the system is clearly read-heavy, and media bandwidth is the primary cost. Next, I will define the user-visible interfaces and data-access patterns before drawing the overall architecture.
 
@@ -102,12 +100,12 @@ The APIs should cover the core capabilities confirmed earlier and expose their c
 
 ```text
 POST /videos                 Create an upload task
-PUT  /uploads/{id}/parts     Upload a part
+PUT  /uploads/{id}/parts/{n} Upload part n
 POST /uploads/{id}/complete  Complete the upload (must be idempotent)
 GET  /videos/{id}            Retrieve metadata and the playback URL
 ```
 
-An [idempotent API](../02-core-concepts/06-idempotency-retry-and-deduplication/02-idempotent-api-and-external-side-effect.md) gives a retry the same business effect as one successful call. If the response is lost, retrying `complete` for the same upload must not publish a second video.
+The part URL represents an authorized storage endpoint. An [idempotent API](../02-core-concepts/06-idempotency-retry-and-deduplication/02-idempotent-api-and-external-side-effect.md) gives a retry the same business effect as one successful call. If the response is lost, retrying `complete` for the same upload must not publish a second video.
 
 While discussing the interfaces, annotate the following as needed:
 
@@ -127,9 +125,7 @@ Upload(upload_id, video_id, parts, checksum, status)
 Rendition(video_id, codec, resolution, object_key, status)
 ```
 
-Then describe the primary access patterns, such as point lookups by `video_id`, pagination by `owner_id + created_at`, and scans by task status. Database selection should serve the access patterns, consistency requirements, and scale rather than begin with a familiar product name.
-
-### Transition
+Then describe the primary access patterns, such as point lookups by `video_id`, pagination by `owner_id` ordered by `(created_at, video_id)`, and scans by task status. Database selection should serve the access patterns, consistency requirements, and scale rather than begin with a familiar product name.
 
 > The interfaces and access patterns are now established. I will draw one complete write path and one complete read path so the solution works end to end, then dive into the most critical areas.
 
@@ -137,13 +133,25 @@ Then describe the primary access patterns, such as point lookups by `video_id`, 
 
 ### 7.1 Start with the Shortest Critical Path
 
-First draw the primary path from client to result:
+For video, separate control requests from media bytes. Solid arrows show calls. Dashed arrows show work that can continue after upload acceptance.
 
-```text
-Client → DNS / CDN → Load Balancer → Stateless Service → Cache / Database
-                                      ↓
-                                Queue → Workers → Object Storage
+```mermaid
+flowchart TD
+  C[Client] -->|1 Start upload| S[Video API]
+  C -->|2 Upload parts| O[Object storage]
+  C -->|3 Complete| S
+  S -->|4 Commit job| DB[Metadata and outbox]
+  DB -.->|5 Relay job| Q[Queue]
+  Q -.->|6 Transcode| W[Worker]
+  W -->|7 Read and write media| O
+  W -->|8 Mark ready| DB
+  C -->|9 Get playback URL| S
+  S -->|10 Check status| DB
+  C -->|11 Play| D[CDN]
+  D -->|12 Cache miss| O
 ```
+
+Before step 4, verify the uploaded object. Then commit the processing state and pending job together. A relay publishes committed jobs. Playback requires a ready rendition, not merely an accepted upload.
 
 Keep the first version to roughly five to eight major boxes. Complete the data flow first, then add components for scale and fault tolerance. Drawing dozens of microservices too early buries the core decisions under names.
 
@@ -166,8 +174,6 @@ For each path, state its success condition. For example, must "write to the data
 - Does the client transfer unnecessary large objects?
 - Does the appropriate component absorb the greatest pressure identified by the estimates?
 
-### Transition
-
 > The high-level design now covers the core read and write paths. The two areas most worth exploring are reliable asynchronous processing after upload and large-scale playback distribution. I suggest discussing task reliability first, then expanding on the CDN if time permits.
 
 This statement offers a judgment while inviting the interviewer to choose the deep-dive direction.
@@ -183,9 +189,12 @@ A deep dive does not mean drawing another layer inside every box. Prioritize:
 
 For each deep-dive topic, use this sequence:
 
-```text
-Goals and constraints → Candidate approaches → Choice and rationale → Data flow / State machine → Failure scenarios → Costs
-```
+1. State the goal and constraints.
+2. Compare viable approaches.
+3. Choose one and explain why.
+4. Trace the data flow or state transitions.
+5. Walk through a failure and recovery.
+6. Identify the costs of the choice.
 
 For example, a deep dive into message processing should discuss more than "use a message queue." It should also cover:
 
@@ -226,9 +235,9 @@ Once the architecture is mostly complete, review it quickly from four directions
 ### 9.4 Observability and Security
 
 - Which [service level indicators (SLIs)](../07-security-and-observability/05-sli-slo-and-sla/01-choosing-slis-availability-latency-correctness-and-freshness.md) measure progress against the targets? For playback, compare the measured success rate with the 99.9% SLO.
-- How logs, metrics, and traces correlate one request.
-- Where authentication, authorization, encryption, and rate limiting occur.
-- Whether privacy, abuse prevention, or audit requirements apply.
+- How do logs, metrics, and traces help diagnose a slow request?
+- Where do authentication, authorization, encryption, and rate limiting occur?
+- Which privacy, abuse prevention, or audit requirements apply?
 
 ## 10. Phase Seven: Close in Two Minutes
 
@@ -241,7 +250,7 @@ The summary should be more than "That is all." Organize it into four statements:
 
 Example:
 
-> This design supports large-scale video upload and playback. Media is uploaded directly to object storage, transcoded asynchronously by queues and workers, and distributed for playback through a CDN. The metadata service remains stateless and uses a cache. We trade immediate consistency for availability in the processing pipeline, but upload completion and task-status updates must be idempotent. With more time, I would validate cross-region disaster recovery and the CDN-origin traffic caused by popular content.
+> This design supports large-scale video upload and playback. Media is uploaded directly to object storage, transcoded asynchronously by workers consuming queued jobs, and distributed for playback through a CDN. The stateless API reads metadata from the primary database. We accept a delay between upload and publication, but upload completion and task-status updates must be idempotent. With more time, I would validate cross-region disaster recovery and the CDN-origin traffic caused by popular content.
 
 Finally, check the requirements list quickly and identify items intentionally left out of scope rather than merely forgotten.
 
@@ -260,21 +269,16 @@ When the interviewer interrupts:
 
 If the interviewer provides no feedback for a while, do not repeatedly ask, "Is this okay?" State a judgment and continue:
 
-> Without further constraints, I will assume eventual consistency on the order of seconds is acceptable and continue the design on that basis.
+> Without further constraints, I will assume reads may lag writes by a few seconds under normal conditions and continue the design on that basis.
 
 ## 12. Organizing a Whiteboard or Online Diagram
 
 Use fixed regions to reduce repeated erasing and redrawing:
 
-```text
-┌────────────────────────────┬────────────────────────────────────┐
-│ Requirements / Assumptions │ High-level architecture and        │
-│ / SLOs                     │ numbered data flows                │
-├────────────────────────────┼────────────────────────────────────┤
-│ Estimates / APIs / Model   │ Deep dives, failure scenarios,     │
-│                            │ parking lot                        │
-└────────────────────────────┴────────────────────────────────────┘
-```
+| Left side | Right side |
+| --- | --- |
+| Requirements, assumptions, SLOs | Architecture and numbered flows |
+| Estimates, APIs, data model | Deep dives, failures, open questions |
 
 Follow a few simple diagramming conventions:
 

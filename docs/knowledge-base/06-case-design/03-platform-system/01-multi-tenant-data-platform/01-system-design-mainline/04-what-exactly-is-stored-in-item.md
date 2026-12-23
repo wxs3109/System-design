@@ -1,106 +1,75 @@
-# What exactly is stored in Item?
+# What does an Item store?
 
-"Item is a platform object" is still too abstract. This chapter breaks down an Item and answers where the definition, business data, credentials and running records are placed.
+## An Item is a logical object
 
-## 1. Item is a logical object
+Open the Orders Pipeline. The interface shows one asset, but its parts have different owners:
 
-Taking `Orders Pipeline` as an example, the user sees an Item on the interface, but the backend actually contains multiple types of information:
+- **Identity:** `tenant_id`, `workspace_id`, `item_id` and `item_type`.
+- **Metadata:** name, owner, status, labels and current version.
+- **Definition:** steps, parameters, dependencies and scheduling configuration.
+- **References:** input and output tables, Connection and downstream job IDs.
+- **Permissions:** who may read, edit, run or share the Item.
+- **Operations:** the outcome, errors and resource usage of each run.
 
-```text
-Orders Pipeline
-├── Identity：item_id、tenant_id、workspace_id、item_type
-├── Metadata: Name, Owner, Status, Label, Current Version
-├── Definition: step diagram, parameters, dependencies, scheduling configuration
-├── References: input table, output table, Connection, downstream job
-├── Permissions: Who can read, edit, run and share
-└── Operations: Status, errors and resource consumption of each run
-```
+## Definitions versus business data
 
-If it is a Data Store Item, it also has a data namespace; if it is a Report Item, it mainly saves the layout and a reference to the Semantic Model. Different Item types have different contents but share the same shell.
-
-## 2. Definition and data of five types of Items
-
-| Item | Saved Definition | Real Big Data | What happens when you run it |
+| Item | Saved definition | Business data | Execution |
 |---|---|---|---|
-| Data Store | Schema, partitions, and data locations | Files, tables, indexes | Read, write, or query data |
-| Pipeline | Nodes, dependencies, parameters and triggering rules | Do not save business data directly | Worker executes steps according to the diagram |
-| Code Job | Code, dependencies and run configuration | Input and output in Data Store | Start isolated computing tasks |
-| Semantic Model | Table relationships, metrics, and data permissions | Optional caching or importing data | Refresh or Query |
-| Report | Page, Chart, and Model references | Typically do not save raw data | Generate a set of interactive queries |
+| Data Store | Schema, partitions and locations | Files, tables and indexes | Read, write or query data |
+| Pipeline | Steps, parameters and triggers | Stored separately | Ingest and orchestrate |
+| Code Job | Code, dependencies and configuration | Inputs and outputs in a Data Store | Run isolated code |
+| Semantic Model | Relationships, measures and policies | Optional imported or cached data | Refresh or query |
+| Report | Layout, charts and model references | Usually no raw data | Issue interactive queries |
 
-Item is not equal to data. Pipeline Item describes "how to move", Data Store Item means "where to put it", and Operation is "really moved this time".
+The Pipeline defines how to move orders. The Data Store identifies where they belong. An Operation records one run.
 
-## 3. Where to place Connection and Secret
+## Connections and secrets
 
-Data source connection information is an auxiliary resource of the platform:
-
-```text
-Connection
-├── connection_id
-├── tenant_id
-├── source_type
-├── endpoint
-├── auth_method
-└── secret_reference
-```
-
-Passwords and keys are not written into the Pipeline Definition, nor are they directly stored in the normal Metadata DB. Metadata only saves `secret_reference`, the actual key goes into the Secret Store.
-
-The runtime link is:
+A Connection records `tenant_id`, `connection_id`, `source_type`, `endpoint`, `auth_method` and `secret_reference`. The Pipeline stores a Connection ID, never a password. Long-lived secret material belongs in a separate secret store.
 
 ```mermaid
 sequenceDiagram
-    participant W as Workload Worker
-    participant C as Connection Service
-    participant S as Secret Store
-    participant D as Data Source
-
-    W->>C: operation token + connection_id
-C->>C: Verify Tenant, Item and data permissions
-C->>S: Read or exchange short-term credentials
-    S-->>C: scoped credential
-C-->>W: Short-term access credentials
-W->>D: Read data directly
+    participant W as Worker
+    participant C as Credential broker
+    participant S as Secret store
+    participant D as Data source
+    W->>C: Operation context and Connection ID
+    C->>C: Check tenant, scope and permissions
+    C->>S: Resolve secret reference if needed
+    S-->>C: Protected material for exchange
+    C-->>W: Short-lived scoped credential
+    W->>D: Read permitted data directly
 ```
 
-Workers are only given short-lived, minimally privileged credentials. Credentials should become invalid after the operation ends or the permission is revoked.
+Stop issuing credentials when a run ends or access is revoked. Bound existing grants with short lifetimes or online checks. A revocation event alone does not invalidate a credential that a source verifies offline.
 
-## 4. Why must they be stored separately?
+## Storage boundaries
 
 | Content | Recommended Storage | Access Features |
 |---|---|---|
 | Item identity and metadata | Metadata DB | Small transactions, list by Workspace and query by ID |
-| Item definition | Versioned Definition Store | Read and write by version, need to roll back |
-| Files and tables | Shared Data Storage | Huge capacity, high throughput read and write |
+| Item definition | Versioned Definition Store | Read by version and roll back |
+| Files and tables | Shared Data Storage | High-throughput reads and writes |
 | Secret | Secret Store | Extremely sensitive, strict audit, short-term authorization |
 | Operation status | Operation Store | Status changes frequently, query by time |
-| Logs and Metrics | Telemetry Store | Write multi, aggregation by time and tags |
+| Logs and Metrics | Telemetry Store | Append frequently and aggregate by time and tags |
 | Usage | Usage Ledger | Traceable for quota and bill reconciliation |
 
-Putting these contents into a `items` table will cause conflicts: metadata requires transactions, big data requires throughput, logs require high-frequency appending, and Secrets require completely different security boundaries.
+## Immutable definition versions
 
-## 5. Definition uses immutable version
+Suppose `pipeline-42` points to version 9. The scheduler stores `definition_version=9` when it creates an Operation. Saving version 10 changes the pointer for future runs, not the input to this run or its retries. Retain version 9 while any run references it.
 
-```text
-item_id = pipeline-42
-current_version = 9
+## References and lineage
 
-version 8 -> definition blob A
-version 9 -> definition blob B
+Use stable IDs instead of names. Each edge describes how an Item uses another resource.
+
+```mermaid
+flowchart TB
+  P[Pipeline] -->|writes| R[Raw Orders Table]
+  N[Notebook] -->|reads| R
+  N -->|writes| D[Daily Sales Table]
+  S[Semantic Model] -->|reads| D
+  RP[Report] -->|uses| S
 ```
 
-Record the `definition_version=9` used when the Operation is created. Even if the user subsequently saves version 10, the running Operation is still executed according to version 9, preventing the rules from changing midway through the task.
-
-## 6. How to reference between Items
-
-References must use stable IDs, not names:
-
-```text
-Pipeline --writes--> Raw Orders Table
-Notebook --reads--> Raw Orders Table
-Notebook --writes--> Daily Sales Table
-Semantic Model --reads--> Daily Sales Table
-Report --uses--> Semantic Model
-```
-
-These edges form Lineage. Before deleting or moving an Item, the platform can alert downstream effects accordingly. But Lineage is usually built asynchronously from events and should not be a single point of synchronization for saving Items.
+Lineage can warn about downstream dependencies before a move or deletion. Because it is built asynchronously, use authoritative references for any mandatory constraint. A slow lineage index must not block saving an Item.

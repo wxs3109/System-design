@@ -7,7 +7,7 @@ Teams often collect "everything" and still cannot answer basic questions during 
 | Question | Best signal |
 |---|---|
 | Is the user-facing journey healthy right now? | Metrics (SLI) |
-| Since when, and which region/version/tenant? | Metrics with dimensions |
+| Since when, and which region, version or tenant tier? | Metrics with bounded dimensions |
 | Which service or dependency in the path is slow? | Traces |
 | What exactly happened for request X / user Y? | Logs (and the trace) |
 | Which code is burning CPU? | Continuous profiles |
@@ -15,17 +15,22 @@ Teams often collect "everything" and still cannot answer basic questions during 
 
 ## 2. Metrics
 
-A metric is a numeric time series identified by name + labels:
+A metric identifies a numeric time series by name and labels. For example, a checkout latency histogram has a bucket named `http_server_request_duration_seconds_bucket`:
 
-```text
-http_server_request_duration_seconds_bucket{service="checkout",route="/v1/orders",method="POST",status_class="5xx",region="eu-west",le="0.5"}
-```
+| Label | Example value |
+|---|---|
+| `service` | `checkout` |
+| `route` | `/v1/orders` |
+| `method` | `POST` |
+| `status_class` | `5xx` |
+| `region` | `eu-west` |
+| `le` | `0.5` (at most half a second) |
 
 Types (OpenTelemetry / Prometheus):
 
 - **Counter**: monotonically increasing (requests, errors, bytes). Query as rate.
 - **Gauge**: current value (queue depth, memory, connections).
-- **Histogram**: distribution of values in buckets; percentiles computed at query time and **aggregatable across instances**. Prefer histograms over pre-computed percentiles (you cannot average p99s). Exponential/native histograms give high resolution at low cost.
+- **Histogram**: distribution of values in buckets; **combine compatible bucket counts across instances**, then estimate percentiles at query time. Prefer histograms over pre-computed percentiles (you cannot average p99s). Exponential/native histograms give high resolution at low cost.
 
 ### Cardinality
 
@@ -43,24 +48,13 @@ Each unique label combination is a separate series. `user_id` or `request_id` as
 | **USE** (Brendan Gregg) | Resources: CPU, disk, NIC, pools, queues | **U**tilization, **S**aturation, **E**rrors |
 | Four golden signals (Google SRE book) | User-facing systems | Latency, traffic, errors, saturation |
 
-```mermaid
-flowchart LR
-  subgraph Service[RED per service and route]
-    R[Rate] --- E[Errors] --- D[Duration histogram]
-  end
-  subgraph Resources[USE per resource]
-    U[Utilization] --- S[Saturation<br/>queue length, wait time] --- ER[Errors]
-  end
-  Service -- "slow because?" --> Resources
-```
-
-RED tells you **that** users are hurt; USE tells you **which resource** is the bottleneck. Saturation is the most predictive: a thread pool with growing queue wait time will hurt latency before utilization hits 100%.
+RED can reveal user impact. USE helps locate the constrained resource. For example, a thread pool with growing queue wait time will hurt latency before utilization hits 100%.
 
 Measure errors carefully: count failures as the **client** experiences them (timeouts, 5xx, and business failures returned as 200 with error body), and separate client errors (4xx) that are not your fault — but watch sudden 4xx spikes, which often mean a broken client release or an auth regression.
 
 ## 4. Business metrics
 
-Technical metrics can be green while the business is broken: orders placed per minute drops to zero because a payment provider returns success with an empty body, or a feature flag hides the checkout button.
+Technical metrics can be green while the business is broken: the rate of orders placed drops to zero because a payment provider returns success with an empty body, or a feature flag hides the checkout button.
 
 - Track **business KPIs as operational metrics**: orders/min, signups, payments succeeded, messages delivered, searches with zero results, playback starts.
 - Compare to the same time last week (seasonality) rather than static thresholds.
@@ -92,5 +86,3 @@ Async systems need **age-based** metrics: a queue with low depth but a message s
 - Metrics scraped from instances that are dying disappear exactly when needed; push critical failure counters from the caller side too (client-side metrics show what server-side cannot, e.g. connection refused).
 - Dashboards with 80 panels and no question they answer.
 - Unbounded label introduced in one deploy takes down the metrics backend for everyone → cardinality limits in the pipeline.
-
-[Return to the entrance of this chapter](README.md) · [Next section: Structured Logs, Correlation and Sampling](02-structured-logs-correlation-and-sampling.md)

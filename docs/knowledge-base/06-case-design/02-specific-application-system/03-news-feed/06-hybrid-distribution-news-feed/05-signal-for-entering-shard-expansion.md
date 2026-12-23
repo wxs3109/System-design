@@ -1,8 +1,8 @@
-# Signal for entering shard expansion
+# When to shard a hybrid feed
 
-06 solves the Write Amplification of a single Celebrity Account, which does not mean that the entire system can already host one billion users.
+Hybrid distribution limits the cost of a single high-fan-out post. It does not increase the capacity of any one database.
 
-Signal to enter 07:
+## Signals for sharding
 
 - The capacity utilization of a Post, Follow, FeedItem or Timeline single cluster is close to the preset safety threshold;
 - The write throughput of a single primary partition reaches the upper limit;
@@ -10,8 +10,12 @@ Signal to enter 07:
 - Data retention and replication costs require independent expansion by partition;
 - The fault domain of a single cluster is too large and the blast radius needs to be reduced.
 
-The next version will only solve data and traffic fragmentation, and will not invent new feed algorithms at the same time.
+## Worked decision: cluster saturation or a hot key?
 
-[Enter 07 sharding extended version](../07-sharding-extension-news-feed/README.md)
+Suppose the primary sustains 60,000 writes/s at the latency target. Peak traffic reaches 54,000 writes/s, above a 70% operating limit of 42,000. If writes are spread across many users, moving half the virtual buckets to a second primary would bring each to roughly 27,000 writes/s. Check replication, migration and failover headroom before switching.
 
-[Return to the sixth edition directory](README.md)
+If a single follower list accounts for 45,000 writes/s, moving the entire list only relocates the bottleneck. Split that list into buckets first. In both cases, keep the distribution algorithm unchanged.
+
+[Next: News Feed: sharding](../07-sharding-extension-news-feed/README.md)
+
+[Back to the version guide](README.md)

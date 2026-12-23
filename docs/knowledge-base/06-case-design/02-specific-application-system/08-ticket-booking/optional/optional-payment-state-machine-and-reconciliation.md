@@ -1,19 +1,19 @@
 # Optional: Payment State Machine and Reconciliation
 
-Deepens section 7 of the [Progressive Design Mainline](../01-ticket-booking-progressive-design-mainline.md).
+Review [uncertain payment outcomes](../01-ticket-booking-progressive-design-mainline.md#7-pressure-payment-is-remote-slow-and-sometimes-unknown) before this exercise.
 
 ## 1. Authorize, confirm, capture
 
 1. `CreateOrder` (local transaction): order `PendingPayment`, linked to a valid hold.
 2. Extend the hold by a short grace period and mark `PaymentInFlight`.
 3. Call the provider's **authorize** with idempotency key = `order_id:attempt_n` (recorded on the order before the call; a new attempt number only after a definitive decline).
-4. On success: conditional update hold → `SOLD` for those seats.
-5. If step 4 succeeds: **capture** (idempotent, same key family); order `Confirmed`.
-6. If step 4 fails (seats lost): **void** the authorization; order `Expired` with a clear message.
+4. On authorization, conditionally convert the entire valid hold to `SOLD` for this order. If it has expired, require a fresh atomic acquisition of the same seats.
+5. If the seats are secured, capture with a distinct stable capture key. Confirm only after capture succeeds. If it times out, keep the assignment and query the same attempt. Release it on definitive failure.
+6. If the seats cannot be secured: **void** the authorization; order `Expired` with a clear message.
 
-Voiding an authorization is cleaner than refunding a capture: no money moved, no refund fees.
+Voiding an authorization is cleaner than refunding a capture: the payment was not captured.
 
-Some providers or payment methods only support immediate capture; then step 6 becomes a refund and the `RefundPending` state is used.
+With immediate capture, losing the seats requires a refund instead. Use `RefundPending` until the provider confirms the refund.
 
 ## 2. Unknown outcomes
 
@@ -34,4 +34,4 @@ Webhooks must be authenticated (provider signature) before they change state.
 
 ## 4. Refunds and cancellations
 
-A refund is its own state machine: `RefundRequested → RefundInFlight → Refunded | RefundFailed`, keyed by refund ID. When a ticket is cancelled, seats return to inventory only after the ticket is invalidated, so a refunded ticket cannot also be scanned at the gate.
+Key each refund by a stable refund ID. Move from `RefundRequested` to `RefundInFlight`, then to `Refunded` or `RefundFailed` only on a definitive result. Query unknown outcomes. On cancellation, invalidate the ticket before returning its seat to inventory.

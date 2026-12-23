@@ -1,21 +1,10 @@
 # Object Storage: review and practice
 
-This article does not introduce new knowledge, but only tests whether the design can be re-derived without the document. Read [Progressive Design Mainline](01-object-storage-progressive-design-mainline.md) first, then close the document and complete it within 50–70 minutes.
+Read the [design walkthrough](01-object-storage-progressive-design-mainline.md), then close it and answer from memory.
 
-Use the same framework for each answer:
+**Answer checklist:** name the pressure, explain why the design fails, propose the smallest change, state its guarantee and identify its cost or limit.
 
-```text
-stress or malfunction
-→ Why the current solution failed
-→ Minimal new mechanism
-→ Guarantee obtained
-→ Cost and Boundary
-→ a verification signal
-```
-
-Does not require full S3 API, precise erasure coding parameters, disk file format, consensus implementation, cross-region replication, or fixed node count.
-
-## 1. Fixed learning contract
+## 1. Define the contract
 
 Limited to 5 minutes:
 
@@ -28,7 +17,7 @@ Limited to 5 minutes:
 
 Passing criteria: Manifest is the authoritative state of object submission and visibility; object storage does not provide POSIX in-place writing, arbitrary business queries, or cross-Object transactions.
 
-## 2. Rebuild single node and Commit Point
+## 2. Identify the single-node commit point
 
 Limited time: 10 minutes:
 
@@ -42,39 +31,24 @@ Limited time: 10 minutes:
 
 Passing criteria: readers only see the old Version or the complete new Version; the Orphan can be cleaned up, but the Manifest cannot point to a Chunk Set that does not meet the persistence conditions.
 
-## 3. Let pressure push out the structure
+## 3. Derive the design under pressure
 
-Don’t draw the final drawing first. Fill in the following:
+Copy these prompts into your notes. For each one, explain what breaks, the smallest mechanism that fixes it, the guarantee it provides and its cost. Finish the whole exercise before comparing answers.
 
-| Stress or failure | Why current solutions fail | Minimal mechanisms | New guarantees | Costs/bounds |
-|---|---|---|---|---|
-| PUT crashes on non-atomic step | | | | |
-| Object Count / Metadata QPS exceeds single machine | | | | |
-| Data Capacity / Bandwidth exceeds single machine | | | | |
-| Disk / Node / AZ failure | | | | |
-| The cost of three EB-level copies is too high | | | | |
-| Cold Object appears latent Bit Rot | | | | |
-|TB-level upload disconnected midway | | | | |
-| DELETE and GET / Repair concurrently | | | | |
+- [ ] A PUT crashes midway.
+- [ ] Metadata traffic exceeds one machine.
+- [ ] Byte capacity exceeds one machine.
+- [ ] A disk, node or zone fails.
+- [ ] Replicating cold objects costs too much.
+- [ ] A cold fragment silently degrades.
+- [ ] An upload disconnects midway.
+- [ ] DELETE races with GET or repair.
 
-When completed, you should naturally get:
-
-```text
-Key → Bytes
-→ Immutable Chunk + Atomic Manifest
-→ Metadata / Data Independent Sharding
-→ Failure-domain-aware Replication
-→ Erasure Coding + Versioned Layout
-→ Checksum + Scrub + Repair Budget
-→ Multipart + Atomic Complete
-→ Tombstone + Safe GC
-```
-
-Passing criteria: Each mechanism has a clear source of stress; "S3 generally supports" or "distributed storage has" cannot be used as a reason.
+[Compare your answers with the design review](REVIEW.md#pressure-and-response).
 
 ## 4. Capacity, Request and Bandwidth Estimation
 
-Assume using this case: $10^9$ Objects are added every day, 1 MB on average, 1 KB of metadata per Object, retention time is 5 years, read-write ratio is 10:1, and peak value is 3 times on average. A day is roughly calculated as $10^5$ seconds.
+Assume: $10^9$ Objects are added every day, 1 MB on average, 1 KB of metadata per Object, retention time is 5 years, read/write ratio is 10:1, and peak throughput is three times the average. A day is roughly calculated as $10^5$ seconds.
 
 1. Calculate average/peak PUT/s and peak GET/s.
 2. Calculate five-year logical Data and Metadata.
@@ -102,7 +76,7 @@ Passing criteria: A single Key version/Tombstone is in a Metadata consistency do
 
 1. Why can’t Checksum replace redundancy? Why can't redundancy replace Checksum?
 2. Three replicas are all in the same rack. What can and cannot resist?
-3. Under what conditions can PUT release the manifest? Why might PUT be rejected when the dependency is unavailable?
+3. Under what conditions can PUT publish the manifest? Why might PUT be rejected when the dependency is unavailable?
 4. Compare the capacity, normal read, degraded read, write and repair of three replicas and $(k+m)$ EC.
 5. Why doesn’t $m=4$ automatically equal “four AZs to lose”? How should $(8+4)$ be placed to resist complete failure of any one of the three AZs?
 6. Why can old and new Fragments coexist in Layout Migration, but Manifest can only point to a complete Generation?
@@ -115,13 +89,13 @@ Passing criteria: When selecting a redundancy scheme, the Failure Domain, acknow
 1. What do Object, Chunk and Fragment Checksum protect respectively?
 2. Why can’t cold objects be protected by only verifying during GET?
 3. What do Scrub Coverage Age and Repair Age prove respectively?
-4. Why should Repair create and verify new Fragments, CAS switch manifests, and then delay the recycling of old Fragments?
+4. Why should repair verify new fragments, use CAS to switch the manifest and defer reclaiming the old fragments?
 5. What is Degraded Object? By what risk should the Repair Queue be sorted?
 6. If the fault domain loses $D_{repair}=10$ PB and hopes to repair it within 7 days, use $BW_{repair,min}\ge D_{repair}/T_{target}$ to estimate the minimum output throughput.
-7. Why must front-end capacity stress testing be conducted in conjunction with Repair/Rebalance?
+7. Why test peak foreground traffic while repair or rebalancing is in progress?
 8. What evidence is missing for “Three copies equals 11 nines”?
 
-Passing criteria: Minimum repair output of about 16.5 GB/s, actual read amplification, encoding, retry and front-end margin will be higher; durability comes from failure rate, correlation, discovery window, repair window and drill, not replica number slogans.
+Passing criteria: Explain why 16.5 GB/s is only the minimum repair output. Account for read amplification, encoding, retries and headroom for foreground traffic. Justify durability with failure rates, correlated failures, detection and repair times, and recovery drills rather than replica count alone.
 
 ## 8. Multipart, DELETE and GC
 
@@ -129,15 +103,15 @@ Passing criteria: Minimum repair output of about 16.5 GB/s, actual read amplific
 2. What result should be obtained by retrying the same Session + Part Number + Checksum? What about when the same Part Number carries different contents?
 3. After the Complete response is lost, why can’t a new Upload be initiated directly? What should happen when the Part List conflicts with the same Session?
 4. Which Chunks can be skipped by Range GET? What integrity information still needs to be verified?
-5. What physical data may still exist after DELETE releases Tombstone?
+5. What physical data may still exist after DELETE publishes a tombstone?
 6. When long GET, Layout Repair and GC are concurrent, how to prevent Fragment from being deleted in advance?
 7. Why are logical invisibility, end of recovery window, and erasure of all physical copies different completion points?
 
 Passing criteria: Multipart only changes the transmission and retry granularity, but does not change the Object atomic visible unit; DELETE first changes the Metadata, and then reclaims the physical data through reference safety and delayed GC.
 
-## 9. Boundary judgment and completion judgment
+## 9. Scope and self-assessment
 
-Determine whether the following changes should be entered into Optional, Parking Lot, or a separate case, and indicate which contract is changed:
+Determine whether the following changes should be entered into Optional, [Parking Lot](PARKING-LOT.md), or a separate case, and indicate which contract is changed:
 
 1. It is necessary to randomly rewrite the middle 4 KB of the file and support Rename / Directory Lock.
 2. The three Regions must confirm the same Current Version simultaneously.
@@ -148,7 +122,9 @@ Determine whether the following changes should be entered into Optional, Parking
 7. 1 KB Object needs to be packaged into EC Stripe to reduce metadata and media overhead.
 8. It is necessary to accurately calculate the annual loss probability of a certain layout.
 
-Finally, give ten minutes of dictation:
+### Ten-minute oral walkthrough
+
+Explain the design from memory:
 
 1. 2 minutes: Contracts, Immutable Versions and Commit Points.
 2. 2 minutes: Metadata/Data sharding and capacity estimation.
@@ -156,12 +132,12 @@ Finally, give ten minutes of dictation:
 4. 2 minutes: Checksum, Scrub, Repair and Persistent Evidence.
 5. 2 minutes: Multipart, DELETE/GC, three trade-offs and stop points.
 
-After everything is satisfied, this case ends:
+Check that you can:
 
-- Ability to eject components from pressure instead of backing S3 functionality.
-- Ability to pass through PUT's crash window and interpret unknown results.
-- Can do Object Count, Byte, Metadata, Request, Bandwidth and Redundancy estimation.
-- Can explain how confirmed data can be recovered under Failure Domain loss and Bit Rot.
-- Ability to leave cross-Region, POSIX, WORM, Signed URL and full product management out of scope.
+- Justify each mechanism without relying on a product feature list.
+- Trace a PUT across each crash window and explain an unknown outcome.
+- Estimate object count, data and metadata size, request rate, bandwidth and redundancy overhead.
+- Explain how confirmed data can be recovered under Failure Domain loss and Bit Rot.
+- Leave cross-Region, POSIX, WORM, Signed URL and full product management out of scope.
 
-Stop after final dictation; no more Object Storage product details are added without new real contracts, failure models, or measurement bottlenecks.
+If you can explain the design from memory, revisit it only when requirements or measured bottlenecks change.

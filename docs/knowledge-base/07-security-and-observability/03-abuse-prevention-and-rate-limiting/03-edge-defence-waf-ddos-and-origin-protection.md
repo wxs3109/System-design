@@ -2,7 +2,7 @@
 
 ## 1. What problem this solves
 
-A distributed denial-of-service attack can exceed any single data centre's capacity. The only scalable defence is to absorb and filter traffic at a globally distributed edge (anycast CDN / DDoS scrubbing network) and make sure the origin is **not reachable any other way**.
+A distributed denial-of-service attack can exceed any single data centre's capacity. A common defence is to absorb and filter traffic at a globally distributed edge (anycast CDN / DDoS scrubbing network) and make sure the origin is **not reachable any other way**.
 
 ## 2. Attack classes
 
@@ -16,19 +16,22 @@ A distributed denial-of-service attack can exceed any single data centre's capac
 ## 3. Architecture
 
 ```mermaid
-flowchart LR
-  A[Attack + real traffic] --> AC[Anycast edge PoPs<br/>DDoS absorption]
-  AC --> WAF[WAF + bot management<br/>rate rules]
+flowchart TB
+  A["Attack + real traffic"] --> AC["Anycast edge PoPs<br/>DDoS absorption"]
+  AC --> WAF["WAF + bot management<br/>rate rules"]
   WAF --> CACHE[CDN cache]
-  CACHE -- authenticated origin pull --> LB[Origin load balancer<br/>accepts only edge]
+  F -->|authenticated cache miss| LB["Origin load balancer<br/>accepts only edge"]
   LB --> APP[Application]
-  X[Direct-to-origin attacker] -. blocked .-> LB
+  X[Direct requests] --> F[Origin access policy]
+  F -->|deny| B[Blocked]
+  CACHE -->|miss| F
+  CACHE -->|hit| H[Return cached response]
 ```
 
 Key decisions:
 
 - **Origin cloaking**: origin accepts traffic only from the edge — allowlisted edge IP ranges plus authenticated origin pulls (mTLS client cert from the CDN or a signed header). Otherwise attackers who discover the origin IP (old DNS records, email headers, certificate transparency) bypass everything.
-- **Cache as defence**: cacheable responses are served from PoPs at near-zero origin cost. Normalize cache keys (ignore unknown query params) so attackers cannot bust the cache. See [CDN and edge delivery](../../04-Infrastructure-Components/05-cdn-and-edge-delivery/README.md).
+- **Cache as defence**: cacheable responses are served from PoPs at near-zero origin cost. Normalize cache keys only for parameters proven not to affect the response or its authorization. See [CDN and edge delivery](../../04-Infrastructure-Components/05-cdn-and-edge-delivery/README.md#cache-keys-are-central-to-correctness).
 - **Static stability under attack**: pre-provisioned capacity plus autoscaling with a cost cap; autoscaling into an L7 flood just moves the problem to your bill.
 - **DNS** must be on a resilient, anycast provider too; DNS is a common target. See [DNS and global traffic entry](../../04-Infrastructure-Components/01-dns-and-global-traffic-entry/README.md).
 
@@ -74,5 +77,3 @@ Ticket releases and flash sales look like DDoS from real users. A **virtual wait
 - WAF rule false positive blocks checkout → always ship rules in count mode first, with per-rule block metrics.
 - Edge provider outage → single-vendor dependency; consider multi-CDN for top-tier services, with DNS failover tested.
 - Challenge pages break API clients and mobile apps → API traffic needs Token-based rules, not browser challenges.
-
-[Previous section: Bots, Credential Stuffing, Spam and Fraud](02-bots-credential-stuffing-spam-and-fraud.md) · [Return to the entrance of this chapter](README.md) · [Next section: Enforcement, Appeals, Case Study and Checklist](04-enforcement-appeals-case-study-and-checklist.md)

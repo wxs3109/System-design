@@ -1,44 +1,40 @@
 # System design case template
 
-**Using the six-part practice form:** Sections 1–4 go directly into **Requirements**, **Estimation**, **Interfaces and data model**, and **High-level architecture**. Combine 5 and 6 in **Deep dive**: take one failure through the design, explain recovery and name the signal that confirms it worked. Put 7 in **Trade-offs and extensions**. Use 8 after the timed answer for self-review, not as another answer field.
+Use the first six prompts for a timed answer. Keep the review separate.
 
-## 1. Requirements clarification
+## Requirements
 
-- What are the users and core scenarios?
-- What are the functional and non-functional requirements?
-- What content is explicitly excluded?
+- Who uses the system and what are the main scenarios?
+- Which features and quality targets matter most?
+- What is explicitly excluded?
 
-## 2. Capacity estimation
+## Estimation
 
-- DAU, request volume, read-write ratio and peak QPS
-- Data growth, retention period, bandwidth and cache
+- Estimate active users, operations per day, read/write ratio and peak QPS.
+- Use the [capacity template](back-of-envelope-template.md) to check storage, retention, bandwidth and cache size.
 
-## 3. Interface and data model
+## Interfaces and data model
 
-- Core API
-- Core entities, access patterns and indexes
+- Define core API inputs, outputs, success conditions and retry semantics.
+- Identify authoritative entities, access patterns and indexes.
 
-## 4. High-level architecture
+## High-level architecture
 
-- Main components and responsibilities
-- Write path and read path
+- Name each component's responsibility.
+- Trace a complete write and read, marking asynchronous work.
 
-## 5. In-depth design
+## Deep dive
 
-- The most critical or riskiest subsystems
-- Choice of Replication, Sharding, Cache, CDN, and Queue
+- Select the most consequential constraint. Compare alternatives and explain the chosen mechanism.
+- Walk through a failure, including timeouts, retries, idempotency, degradation and recovery.
+- Identify the metric, trace or alert that detects impact and the signal that confirms recovery.
 
-## 6. Reliability and operation and maintenance
+## Trade-offs and extensions
 
-- Failures, retries, idempotence, degradation and recovery
-- Metrics, Logs, Distributed Tracing, SLO and Alert
+- What does the design sacrifice? When would the alternative be better?
+- What would fail first at ten times the traffic?
 
-## 7. Tradeoffs and Evolution
+## Self-review
 
-- Current bottlenecks and alternatives
-- The first change after increasing traffic tenfold
-
-## 8. Interview questioning and review
-
-- What parts might the interviewer delve into?
-- Which assumptions, calculations or decisions need improvement?
+- Which follow-up would most challenge the design?
+- Record one assumption, calculation or decision to improve in the [review log](review-log.md).

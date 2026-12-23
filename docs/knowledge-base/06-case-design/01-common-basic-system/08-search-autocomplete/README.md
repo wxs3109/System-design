@@ -1,12 +1,8 @@
 # Design Search Autocomplete
 
-This case trains how to build a typeahead service that returns the top suggestions for a prefix in tens of milliseconds at a million queries per second, starting from "`LIKE 'prefix%'` on a query-log table" and letting precomputed top-$K$ per prefix, immutable versioned index snapshots, caching, trend pipelines and a removal fast path emerge from pressure. It is a basic system: a search page, an e-commerce box, a contact picker and an address field can all call it with their own corpus. The end-user search product that calls it is the separate [Search and Autocomplete](../../02-specific-application-system/11-search-and-autocomplete/README.md) case.
+Serve prefix suggestions at a million requests per second while publishing trends within five minutes and removing blocked entries within 60 seconds. The [end-user search product](../../02-specific-application-system/11-search-and-autocomplete/README.md) is a separate case.
 
-Default path:
-
-1. This article.
-2. [Progressive Design Mainline](01-search-autocomplete-the-main-line-of-progressive-design.md).
-3. [Review and Practice](02-search-autocomplete-review-and-practice.md).
+Start with the assumptions here. Follow the [design walkthrough](01-search-autocomplete-the-main-line-of-progressive-design.md), then try the [closed-book exercises](02-search-autocomplete-review-and-practice.md).
 
 Optional: [Trie, top-K and index layout](optional/optional-trie-topk-and-index-layout.md), [Trends, removal and personalization](optional/optional-trends-removal-and-personalization.md). Parked: [Parking Lot](PARKING-LOT.md).
 
@@ -26,7 +22,7 @@ Optional: [Trie, top-K and index layout](optional/optional-trie-topk-and-index-l
 | Dimension | Agreement in this case |
 |---|---|
 | Primary archetype | Read-heavy precomputed derived view served from memory, rebuilt by an offline/stream pipeline |
-| Core invariants | A response is computed from exactly one published index version (plus the current blocklist); the same version and context give the same candidates; a removed suggestion disappears from every serving path within 60 s; serving never depends on the build pipeline being healthy |
+| Core invariants | A response is computed from one pinned base index, trend overlay and blocklist version; the same versions and context give the same candidates; a removed suggestion disappears from every serving path within 60 s; serving never depends on the build pipeline being healthy |
 | Quality-attribute priority | Safety of suggestions (removals) → latency → availability → freshness → relevance tuning |
 | Traffic / data shape | Extremely read-heavy (1 M QPS), tiny responses, highly skewed (short prefixes are hot); writes are a batch/stream pipeline from query logs |
 | Failure strategy | Serve the last validated version; degrade to cached or shorter-prefix results; empty suggestions are an acceptable failure, slow ones are not |
@@ -61,7 +57,7 @@ Out of scope:
 | Freshness | Trends in ≤ 5 min; full rebuild daily |
 | Removals | ≤ 60 s across all servers and caches |
 | Availability | 99.99% monthly; on index failure, serve the previous validated version |
-| Privacy | Logs de-identified, minimum frequency threshold for a suggestion, limited retention (for example raw logs 30 days) |
+| Privacy | Logs de-identified, minimum distinct-user threshold per suggestion, limited retention (for example raw logs 30 days) |
 
 ## 4. Core model
 
@@ -77,47 +73,29 @@ Out of scope:
 ## 5. Target architecture map
 
 ```mermaid
-flowchart LR
-    U[Client with debounce + cache] --> CDN[Edge cache]
-    CDN --> GW[Suggest API]
-    GW --> S[Suggest servers: in-memory index]
-    S --> V[(Version pointer)]
-    Logs[Query logs] --> Agg[Batch aggregation]
-    Logs --> Stream[Streaming trend counters]
-    Agg --> Build[Index builder]
-    Build --> Blob[(Snapshot store)]
+flowchart TB
+    U["Client with debounce + cache"] --> CDN["Edge cache"]
+    CDN --> GW["Suggest API"]
+    GW --> S["Suggest servers: in-memory index"]
+    S --> V[("Version pointer")]
+    Logs["Query logs"] --> Agg["Batch aggregation"]
+    Logs --> Stream["Streaming trend counters"]
+    Agg --> Build["Index builder"]
+    Build --> Blob[("Snapshot store")]
     Blob --> S
-    Stream --> Ov[Trend overlay]
+    Stream --> Ov["Trend overlay"]
     Ov --> S
-    Ops[Removal tool] --> BL[Blocklist overlay]
+    Ops["Removal tool"] --> BL["Blocklist overlay"]
     BL --> S
-    BL --> CDN
-```
-
-Pressure chain:
-
-```text
-SQL LIKE prefix on query table
-→ latency and scans at 1 M QPS
-→ precomputed prefix → top-K in memory (trie)
-→ index too big and must change daily
-→ offline build, immutable versioned snapshots, sharding by locale/prefix
-→ hot short prefixes and keystroke volume
-→ client debounce, browser and edge caching, replicas
-→ trends need minutes, not a day
-→ streaming overlay merged at query time
-→ harmful suggestion must vanish in 60 s
-→ blocklist overlay checked on every path, cache purge
-→ bad build
-→ validation gate and version rollback
+    Ops -->|purge| CDN
 ```
 
 ## 6. Core invariants
 
-1. Every response is produced from one index version and the current overlays; responses carry the version for debugging.
-2. The blocklist is applied after every other source, including caches (by short TTL plus purge); no path skips it.
+1. Pin one version each of the base index, trend overlay and blocklist for the entire response. Return their combined version for debugging.
+2. Filter merged candidates before caching. Cached results must expire within the remaining removal budget; a purge can shorten that delay.
 3. A new version is published only after validation; the previous version stays loadable for rollback.
-4. A suggestion appears only if its de-identified aggregate frequency exceeds the threshold.
+4. A suggestion appears only if it meets the minimum distinct-user threshold after filtering.
 5. Serving reads never block on the build or streaming pipelines.
 
 ## 7. Core topics
@@ -146,15 +124,4 @@ SQL LIKE prefix on query table
 - [Hot spots](../../../02-core-concepts/08-partition-sharding-and-hotspot/04-hotspot-and-cross-shard-operation.md), [tail latency](../../../02-core-concepts/02-latency-throughput-and-tail-latency/README.md)
 - End-user product: [Search and Autocomplete](../../02-specific-application-system/11-search-and-autocomplete/README.md)
 
-## 10. Directory
-
-```text
-README.md
-01-search-autocomplete-the-main-line-of-progressive-design.md
-02-search-autocomplete-review-and-practice.md
-optional/
-  optional-trie-topk-and-index-layout.md
-  optional-trends-removal-and-personalization.md
-PARKING-LOT.md
-REVIEW.md
-```
+For a worked failure analysis, see the [design review](REVIEW.md).

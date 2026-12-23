@@ -1,29 +1,27 @@
 # Observability and recovery
 
-## A specific accident
+## A missing-post incident
 
-Alice publishes a WRITE Post at 10:00. The goal is for 99% of FeedItems to be visible within 10 seconds, but by 10:02, some fans are still not visible.
+Alice publishes a WRITE post at 10:00. The target is 99% of FeedItems visible within 10 seconds. At 10:02 some eligible followers still cannot see the post. Identify the affected shard, readers and follow intervals before replaying anything.
 
-Need answer:
+## Tracing independent consumers
 
-1. At which stage is the problem stuck?
-2. Which posts, attention periods and users are affected?
-3. Which tasks should be replayed after repair?
-4. How to confirm that there are no silent omissions?
+```mermaid
+flowchart TD
+    C["Post and outbox commit"] --> E["Relay publishes PostCreated"]
+    E --> T["Timeline worker: every post"]
+    E --> J["Fan-out coordinator: WRITE only"]
+    T --> A["Timeline persisted and version advanced"]
+    A --> R["TimelineChanged: refresh READ candidates"]
+    J --> B["Durable job and shard batches"]
+    B --> F["Commit FeedItem, feed_version and FeedChanged outbox record"]
+    F --> D["Record batch progress and acknowledge the batch"]
+    F --> W["FeedChanged: refresh WRITE candidates"]
+```
 
-## Observation link
+The timeline worker does not create the job. Check `timeline_version` and `TimelineChanged` independently of batch completion and `feed_version`. Neither signal proves that a reader can see the post: sample actual feed reads as well. Use metrics to detect lag, logs to explain failed attempts and traces to connect asynchronous work.
 
-> Post commit → Outbox → Queue → Timeline Worker → Fan-out Job → FeedItem batch → cache visible
-
-| Signal | Purpose |
-|---|---|
-| Metrics | Discover latency, errors, and capacity anomalies |
-| Logs | Explain why a task failed |
-| Traces | Stringing together cross-service and asynchronous phases |
-
-Metrics are responsible for discovery, logs are responsible for interpretation, and Trace is responsible for correlation.
-
-## The most important user metrics
+## User-visible metrics
 
 ### Home page request
 
@@ -32,19 +30,19 @@ Metrics are responsible for discovery, logs are responsible for interpretation, 
 - Return the proportion of less than 20 items;
 - The number of candidates to be scanned every 20 returned.
 
-### Feed Freshness (data visibility delay)
+### Feed Freshness
 
 Regular author:
 
 > FeedItem visible time - Post rank_time
 
-Celebrity Account：
+Celebrity Account:
 
 > Author Timeline visible time - Post rank_time
 
 Monitor P50, P95, and P99 respectively, and do not mix the WRITE and READ paths into an average value.
 
-## Positioning along the pipeline
+## Locating the delay
 
 ### Outbox
 
@@ -52,11 +50,11 @@ Monitor P50, P95, and P99 respectively, and do not mix the WRITE and READ paths 
 - Release success and failure rates;
 - Number of event categories such as PostCreated, PostDeleted, FollowChanged, etc.
 
-Post has been submitted but the event is PENDING for a long time, indicating that Relay is lagging behind.
+Post has been committed but the event is PENDING for a long time, indicating that Relay is lagging behind.
 
 ### Queue
 
-- consumer lag；
+- consumer lag;
 - The age of the oldest message;
 - Quantity produced and consumed per second;
 - Number of retry queues and DLQs.
@@ -107,60 +105,31 @@ Just writing "database error" cannot determine the scope of impact. Stable IDs a
 | `failed_batches` | 7 |
 | `status` | PARTIAL |
 
-Each batch saves the target shard, fan user_id and follow_id range, status, number of attempts and recent errors.
+Each batch saves the target shard, follower user_id and follow_id range, status, number of attempts and recent errors.
 
 If all failed batches point to feed-shard-8, only this shard will be processed and the other 93 successful batches will not be replayed.
 
-## The first step in recovery: stop bleeding first
+## Stabilize the affected shard
 
-Immediate retries amplify failures when the downstream is still overloaded.
+1. Throttle deliveries to the failing shard. Keep unfinished batches durable and unacknowledged.
+2. Back off retries with jitter. Reserve capacity for live traffic.
+3. Restore capacity or fail over to a caught-up replica after fencing the old primary.
+4. Check live error rates and latency before gradually increasing replay throughput. Pause if the shard starts falling behind again.
 
-1. Reduce or pause the consumption rate sent to the failed shard.
-2. Keep the unfinished message without confirming the success or discarding it.
-3. Let retries use backoff and jitter.
-4. Expand the capacity, cut off the main server or repair the downstream.
-5. Confirm the online request error rate and start recovery.
-6. Then gradually increase the backlog consumption rate.
+## Replay known failures
 
-New traffic, historical backlog, and retry traffic must share the capacity budget.
+- **Timeline:** replay the original event using `event_id` and `post_id`. Enforce uniqueness on `(author_id, post_id)` and reject stale versions.
+- **Fan-out:** retry only the seven failed batches in this example. Use the original IDs and enforce uniqueness on `(user_id, post_id)` even if a batch partially succeeded.
+- **Follow indexes:** rebuild both directions from active Follow records, preserving the original `follow_id`.
 
-## Recovery step two: Replay failed task
+## Targeted reconciliation
 
-### Timeline failed
+A successful replay cannot find a follower omitted from the original job. Compare the affected time window and shard against authoritative posts and follow intervals, not just the reverse index.
 
-Replay Timeline Worker using original event_id and post_id. `unique(author_id, post_id)` is guaranteed to be idempotent.
-
-### Fan-out failed
-
-Only Replay failed batches. `unique(user_id, post_id)` ensures that FeedItems will not be generated repeatedly even when a batch was halfway completed last time.
-
-### Relational index failed
-
-Rebuild Following and Followers based on the record of `unfollowed_at IS NULL` in Follow Store, and carry the original follow_id.
-
-## The third step of recovery: Targeted Reconciliation
-
-### How to judge FeedItem
-
-You cannot simply use a Followers Index that may be lagging behind. For FeedItems that should still be visible currently, the correct conditions are:
-
-1. Post’s `distribution_mode = WRITE`;
-2. There is a currently valid relationship in Follow Store, namely `unfollowed_at IS NULL`;
-3. The attention period satisfies `followed_at <= rank_time`;
-4. FeedItem records the corresponding current follow_id;
-5. `(user_id, post_id)` unique.
-
-If the user has unfollowed, there is no need to replenish the FeedItem for the ended cycle; if the user re-follows, the followed_at of the new cycle is later than the old Post, and the old content will not be replenished.
-
-### Reconciliation scope
-
-- Failure time window;
-- Failed target sharding;
-- a specific post_id, job_id or batch_id;
-- DLQ related tasks;
-- Sample users.
-
-Avoid frequent full database scans. The Reconciliation program must also be speed-limited, idempotent, and obey the shard capacity budget.
+1. Select retained, undeleted WRITE posts.
+2. Find current intervals with `unfollowed_at IS NULL` and `followed_at <= rank_time`.
+3. Verify exactly one candidate per `(user_id, post_id)` carrying the matching `follow_id`. Repair missing or incorrect rows with version checks and a rate limit.
+4. Check a sample of affected readers. Do not restore posts from ended intervals or from before a reader followed again.
 
 ## Cache recovery
 
@@ -180,9 +149,9 @@ After a Redis failure, limit Database Fallback concurrency and warm up the Hot K
 | Pipeline | Outbox age, Queue lag, Worker throughput and error rate |
 | Sharding | QPS per shard, P99, capacity, replication latency, hot key |
 | Data Quality | Timeline, Followers, FeedItem Reconciliation Differences |
-| Cache | Hit Ratio、Version Lag、Invalidation Event Age、Database Fallback QPS |
+| Cache | Hit Ratio, Version Lag, Invalidation Event Age, Database Fallback QPS |
 
-## Trace phase
+## Trace spans
 
 | Span | Stage |
 |---|---|
@@ -195,22 +164,11 @@ After a Redis failure, limit Database Fallback concurrency and warm up the Hot K
 
 There is no need to create a span for each FeedItem. Use batch granularity and increase the sampling rate for errors and high-latency tasks.
 
-## Complete accident process
+## Verify recovery and close the incident
 
-1. **Discovery**: WRITE Freshness P99 and shard-8 error rate alarm.
-2. **Positioning**: Failed batches all point to shard-8.
-3. **Stop bleeding**: Reduce shard-8 consumption rate.
-4. **Fix**: Restore shard capacity or complete master node switching.
-5. **Replay**: Rate-limited Replay failed batch.
-6. **Verification**: The age of the oldest task and the error rate decrease.
-7. **Reconciliation**: Use Post mode and Follow history to fill in missing items.
-8. **Review**: Record the root cause, scope of impact and preventive measures.
+1. Confirm all 100 batches completed and the oldest queued task is again within budget.
+2. Check WRITE and READ freshness separately, including the affected shard. Compare real reads with the expected candidates.
+3. Verify that reconciliation found no unexplained gaps, duplicates or stale follow intervals. A drained queue alone is insufficient.
+4. Record the impact window, root cause, mitigation and a regression test for the failed path.
 
-## Finally, remember only four sentences
-
-1. **Observe WRITE and READ Freshness** respectively.
-2. **Stable ID strings together events, jobs, batches and shards**.
-3. **Stop bleeding first, then Rate-limited Replay**.
-4. **Press Post mode and Follow history Reconciliation, you cannot just see the current fan list**.
-
-[Return to the eighth edition directory](README.md)
+[Back to the version guide](README.md)

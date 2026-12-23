@@ -1,12 +1,8 @@
 # Design a Notification System
 
-This case trains how to start from "an API that calls an email provider" and let durable acceptance, priority isolation, preference checks, idempotent fan-out, provider rate limits and failover emerge from real pressure. It is a shared basic system: many product teams (orders, security, marketing, social) call it, and none of them should have to know which provider delivered the message.
+Start with one synchronous provider call. Then separate acceptance from delivery, protect urgent messages from campaign traffic and check consent at dispatch.
 
-The default learning path has three documents:
-
-1. This article: scope, contract, assumptions, architecture map and completion conditions.
-2. [Progressive Design Mainline](01-notification-system-the-main-line-of-progressive-design.md): from a synchronous send call to a multi-channel, priority-isolated delivery pipeline.
-3. [Review and Practice](02-notification-system-review-and-practice.md): a 45-minute interview walkthrough, follow-ups, mistakes and self-checks.
+Start with the assumptions here. Follow the [design walkthrough](01-notification-system-the-main-line-of-progressive-design.md), then try the [closed-book exercises](02-notification-system-review-and-practice.md).
 
 Deep dives are optional: [Delivery state machine and deduplication](optional/optional-delivery-state-machine-and-deduplication.md) and [Provider routing, failover and quotas](optional/optional-provider-routing-failover-and-quotas.md). Multi-region active-active, a campaign product and rich in-app inbox features stay in the [Parking Lot](PARKING-LOT.md).
 
@@ -82,42 +78,26 @@ These numbers drive reasoning, not a product SLA.
 ## 5. Target architecture map
 
 ```mermaid
-flowchart LR
-    Svc[Caller services] --> API[Notification API]
-    API --> DB[(Request store and outbox)]
-    DB -->|Relay| Q[(Durable queue by priority)]
-    Sched[Scheduler] --> Q
-    Q --> Fan[Fan-out workers]
-    Fan --> Pref[Preference and contact lookup]
-    Fan --> TQ[(Task queues per channel x priority)]
-    TQ --> Disp[Channel dispatchers]
-    Disp --> RL[Provider rate limiter and breaker]
-    RL --> P1[Provider A]
-    RL --> P2[Provider B]
-    P1 -.receipt webhook.-> Rcpt[Receipt ingester]
+flowchart TB
+    Svc["Caller services"] --> API["Notification API"]
+    API --> DB[("Request store and outbox")]
+    DB -->|Relay| Q[("Durable queue by priority")]
+    DB -->|scheduled| Sched["Scheduler"]
+    Sched --> Q
+    Q --> Fan["Fan-out workers"]
+    Fan --> Pref["Preference and contact lookup"]
+    Fan --> TQ[("Task queues per channel x priority")]
+    TQ --> Disp["Channel dispatchers"]
+    Disp -->|recheck| Pref
+    Disp --> RL["Provider rate limiter and breaker"]
+    RL --> P1["Provider A"]
+    RL --> P2["Provider B"]
+    P1 -.receipt webhook.-> Rcpt["Receipt ingester"]
     P2 -.receipt webhook.-> Rcpt
-    Disp --> Tasks[(Task claims and outcomes)]
-    Tasks --> Status[(Reporting view)]
+    Disp --> Tasks[("Task claims and outcomes")]
+    Tasks --> Status[("Reporting view")]
     Rcpt --> Status
-    Disp --> DLQ[(DLQ)]
-```
-
-It must be re-derivable along the pressure chain:
-
-```text
-Synchronous send inside the caller
-→ caller latency and provider outages leak into business flows
-→ accept-then-queue with durable request
-→ duplicates from caller retries and worker crashes
-→ idempotency key and per-task dedup
-→ bulk campaigns delay security codes
-→ priority bulkheads and per-class queues
-→ provider throttles and outages
-→ per-provider rate limit, breaker, failover, DLQ
-→ preferences changed after accept
-→ send-time preference check
-→ one request fans out to millions
-→ staged fan-out by segment shard
+    Disp --> DLQ[("DLQ")]
 ```
 
 ## 6. Core invariants
@@ -125,7 +105,7 @@ Synchronous send inside the caller
 1. A request acknowledged with `202` is durably stored before the acknowledgement.
 2. Each (request, user, channel) task has a stable task ID; at most one successful provider hand-off is recorded per task within the dedup window.
 3. Opt-out, block and authorization are evaluated as close to the provider call as possible; a retry re-evaluates them.
-4. `critical` traffic never waits behind `bulk` traffic for queue, worker or provider capacity.
+4. Reserve queue, worker and provider capacity for `critical` traffic so `bulk` cannot consume its entire allocation.
 5. Every task ends in exactly one terminal status, and a task past its expiry is not sent (a 2FA code after 10 minutes is harmful, not late).
 6. The system never retries a provider call faster than that provider's declared limit.
 
@@ -158,15 +138,4 @@ Without the documents, you can:
 - [Task queues and pub/sub](../../../04-Infrastructure-Components/06-task-queues-and-pub-sub/README.md), [reliable event publishing](../../../05-general-design-patterns/03-reliable-event-publishing-path/README.md), [fan-out and aggregation](../../../05-general-design-patterns/05-fan-out-and-aggregation/README.md)
 - Related case: [Rate Limiter](../04-rate-limiter/README.md), [Job Scheduler](../06-job-scheduler/README.md)
 
-## 10. Directory
-
-```text
-README.md
-01-notification-system-the-main-line-of-progressive-design.md
-02-notification-system-review-and-practice.md
-optional/
-  optional-delivery-state-machine-and-deduplication.md
-  optional-provider-routing-failover-and-quotas.md
-PARKING-LOT.md
-REVIEW.md
-```
+For a worked failure analysis, see the [design review](REVIEW.md).

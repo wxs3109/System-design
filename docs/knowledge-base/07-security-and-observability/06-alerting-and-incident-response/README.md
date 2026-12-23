@@ -9,13 +9,13 @@ Answers in this chapter:
 - Dashboards and runbooks for on-call diagnosis; rollback, degradation and recovery verification;
 - Blameless postmortems and tracking improvements to completion.
 
-## Chapter Navigation
+## Topics
 
 1. [Alerting on Symptoms and Alert Fatigue](01-alerting-on-symptoms-and-alert-fatigue.md)
 2. [On-call, Incident Response and Runbooks](02-on-call-incident-response-and-runbooks.md)
 3. [Dashboards, Postmortems, Case Study and Checklist](03-dashboards-postmortems-case-study-and-checklist.md)
 
-## One minute judgment method
+## Quick design questions
 
 1. Would the person paged **know what to do** within five minutes? If not, the alert or the runbook is wrong.
 2. Does the alert fire on **user impact** (SLO burn, journey failure) or on a guess about a cause?
@@ -34,7 +34,7 @@ Answers in this chapter:
 | Centralized SRE on-call | Expertise in operations | Distance from code; "throw over the wall" |
 | Service-owner on-call ("you build it, you run it") | Incentive to build operable systems | On-call burden on product teams |
 
-## A principle
+## Key principle
 
 **Mitigate first, then diagnose, then fix**. The goal of incident response is to restore the user's experience as fast as possible; understanding comes after the bleeding stops — and the postmortem turns that understanding into durable change.
 

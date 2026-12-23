@@ -1,6 +1,6 @@
 # Optional: Expiry, delete and burn after reading
 
-Deepens section 8 of the [main line](../01-pastebin-the-main-line-of-progressive-design.md).
+Review [expiry and deletion](../01-pastebin-the-main-line-of-progressive-design.md#8-pressure-4--expiry-deletion-and-take-down) before this exercise.
 
 ## 1. Logical versus physical deletion
 
@@ -9,11 +9,11 @@ Deepens section 8 of the [main line](../01-pastebin-the-main-line-of-progressive
 | Logical: reads return 404 | Read-time check of `status` / `expires_at` | Immediately at origin; ≤ 5 min through caches | The user-visible contract |
 | Mark `DELETED` | Sweeper or delete API | Seconds to minutes | Lets indexes and caches converge |
 | Delete blob | Sweeper | Minutes | Storage reclaimed |
-| Delete row | Sweeper after a grace period (e.g., 7 days) | Days | Allows undo of accidental owner deletes, if offered |
+| Delete row | Sweeper after a grace period (e.g., 7 days) | Days | Keep a tombstone through the retry window; undo also requires retaining the blob |
 
 ## 2. Capping cache lifetimes by expiry
 
-For a public paste expiring in 2 minutes, `max-age=300` would let the CDN serve it 3 minutes after expiry. Set `max-age = min(300, expires_at − now)`. This is free and makes expiry exact at the edge, apart from clock skew between origin and edge (seconds).
+For a public paste expiring in two minutes, a fresh 300-second TTL allows three minutes of stale reads. Use the smaller of the remaining expiry time and the five-minute deletion budget minus metadata age. Round down, reserve clock-skew margin and never serve expired entries.
 
 ## 3. Sweeper throughput
 
@@ -25,12 +25,17 @@ A take-down sets `TAKEN_DOWN`, deletes the metadata cache entry and purges the C
 
 ## 5. Burn after reading
 
-```text
-claim:  UPDATE paste_meta SET status = DELETED
-        WHERE id = :id AND status = ACTIVE AND burn_after_reading
-        → 1 row: this reader wins, fetch blob, respond, then delete blob
-        → 0 rows: 404
+After authorization, claim the paste atomically on the primary:
+
+```sql
+UPDATE paste_meta
+SET status = 'DELETED'
+WHERE id = :id AND status = 'ACTIVE' AND burn_after_reading
+  AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
+RETURNING content_key;
 ```
+
+One row wins the read. Fetch the blob and send it before cleanup can reclaim it. Zero rows means the paste is unavailable; return 404.
 
 - The claim must hit the metadata primary, not a replica or cache.
 - `Cache-Control: no-store` on the response.

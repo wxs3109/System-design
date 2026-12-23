@@ -1,4 +1,4 @@
-# Demand, Capacity and SLO
+# Media requirements, capacity and service objectives
 
 ## Functional requirements
 
@@ -13,7 +13,7 @@
 
 - Replies, Continuous Threads, Repost, Quote Post, Like, Bookmark and Poll Vote.
 - Display near-real-time reply, repost, quote, like, and view counts.
-- Bookmark can only be read by the user himself.
+- Only the user who created a bookmark can read it.
 
 ## Non-functional goals
 
@@ -25,14 +25,14 @@
 | CDN Image Availability | 99.99% |
 | First frame of video | P95 < 2 seconds when CDN hits |
 | Post | P95 < 300 ms, excluding file upload time |
-| Interaction count Freshness (data visibility delay) | 99% < 10 seconds |
+| Interaction count Freshness | 99% < 10 seconds |
 | Invisible after deletion | API/Feed 99% < 5 seconds; CDN expires by policy |
 
 ## Interview estimation skeleton
 
-Follow the assumption of `10^8` Posts per day in the eighth edition. During the interview, state the following estimates first, and then calculate:
+Start with the [daily post volume](../08-resumable-production-version-news-feed/02-capacity-estimation-and-slo.md#posting-and-writing-to-feeditem) of $10^8$ posts. Estimate the media mix and average object sizes:
 
-| Parameters | Estimated values ​​for easy calculation |
+| Parameters | Estimated values for easy calculation |
 |---|---:|
 | Posts with pictures | 20% |
 | Pictures per post | 2 pictures |
@@ -43,13 +43,13 @@ Follow the assumption of `10^8` Posts per day in the eighth edition. During the 
 Daily picture raw data:
 
 $$
-10^8 	imes 20% 	imes 2 	imes 1.5	ext{ MB} = 60	ext{ TB/day}
+10^8 \times 0.20 \times 2 \times 1.5\text{ MB} = 60\text{ TB/day}
 $$
 
 Daily video data:
 
 $$
-10^8 	imes 2% 	imes 30	ext{ MB} = 60	ext{ TB/day}
+10^8 \times 0.02 \times 30\text{ MB} = 60\text{ TB/day}
 $$
 
 This is before adding image variations, cross-region replicas, and CDN caching. The bottom line is more important than precise numbers: media costs are dominated by object storage, transcoding, and egress bandwidth, and you can't put binaries into the Post database.
@@ -62,4 +62,4 @@ This is before adding image variations, cross-region replicas, and CDN caching. 
 - Hot/cold storage retention period;
 - Upload failure rate, transcoding failure rate and orphan object ratio.
 
-[Return to the ninth edition directory](README.md)
+[Back to the version guide](README.md)

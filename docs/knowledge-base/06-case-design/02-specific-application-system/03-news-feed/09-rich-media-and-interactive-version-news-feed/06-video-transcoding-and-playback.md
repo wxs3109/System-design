@@ -1,36 +1,33 @@
-#Video transcoding and playback
+# Video transcoding and playback
 
-## What does a video have more than a picture?
+## Successful processing path
 
-The video does not end when a compressed file is generated. Requires detection, transcoding, slicing, cover, audio, subtitles, playlist and adaptive bit rate.
+An upload requires more than one compressed file. The player needs a manifest, segments, audio and a set of compatible renditions.
 
-## Processing state machine
-
-```text
-UPLOADED
-  → SCANNING
-  → PROBING
-  → TRANSCODING
-  → PACKAGING
-  → MODERATING
-  → READY
+```mermaid
+flowchart TD
+    A["Uploaded"] --> B["Scan and probe"]
+    B --> C["Transcode"]
+    C --> D["Package"]
+    D --> E["Moderate"]
+    E --> F["Ready"]
 ```
 
-Either step can enter RETRYING or FAILED. State transitions use version numbers or compare-and-set to prevent late workers from overwriting the new state back to the old state.
+Any processing stage can enter `RETRYING` on a transient failure. Resume the failed stage within its retry budget. A permanent error or exhausted budget leads to `FAILED`, not `READY`. Use a version check to prevent a late worker from overwriting a newer result.
 
 ## Transcoding steps
 
 1. Probe Worker reads the container, codec, duration, resolution and frame rate.
 2. Transcode Coordinator selects the rendition ladder based on the source video.
-3. Independent tasks generate different resolutions and code rates.
+3. Independent tasks generate different resolutions and bitrates.
 4. Packager cuts the output into HLS/DASH segments and generates a manifest.
 5. Thumbnail Worker generates cover and preview frames.
 6. Moderation Worker extracts frames and analyzes audio, text, and visual content.
 7. Once all necessary products are complete, mark Media READY.
 
-## Why use adaptive code rate
+## Why use adaptive bitrate streaming
 
-The client first requests the manifest and then selects the appropriate rendition based on the bandwidth. When the network changes, press segment to switch bitrate without restarting the entire video.
+The client first requests the manifest and then selects the appropriate rendition based on the bandwidth. When the network changes, switch bitrates at aligned segment boundaries without restarting the entire video.
 
 The example ladder should be determined based on the input and does not necessarily produce 1080p for a 360p source:
 
@@ -49,29 +46,38 @@ Don’t let one long video block all short videos:
 - Each rendition is retried independently;
 - Coordinator summarizes the status of all subtasks.
 
-## Play link
+## Playback and delivery
 
-```text
-Client → Playback API → signed manifest URL
-Client → CDN → manifest + segments
-CDN miss → Media Origin → Object Storage
+```mermaid
+sequenceDiagram
+    participant C as Player
+    participant P as Playback API
+    participant D as CDN
+    participant O as Media origin
+    C->>P: Request playback
+    P-->>C: Signed manifest URL if authorized
+    C->>D: Request manifest or segment
+    opt Cache miss
+        D->>O: Read from object storage
+        O-->>D: Media bytes
+    end
+    D-->>C: Manifest or segment
 ```
 
-The Playback API verifies Post visibility, region/age restrictions, and user permissions. Public videos can use long TTL; restricted videos use short-term tokens or Edge Authorization.
+Check post visibility, region, age and viewer permissions before granting playback. Protect restricted segments as well as the manifest. Enforce authorization even on cache hits.
 
-## Failure and downgrade
+## Failures and fallback
 
-- High bitrate transcoding fails: Release the low bitrate version first, and then make up for it in the background.
-- Cover failure: use safe default cover or reframe.
-- CDN failure: Multiple CDNs or downgrade to an alternate domain, but keep Origin pressure under control.
+- High bitrate transcoding fails: publish only approved, complete lower-bitrate renditions. Retry optional outputs separately.
+- Cover generation fails: use a safe default cover or extract another frame.
+- CDN failure: switch to an alternate delivery path and cap origin traffic.
 - The video is still PROCESSING: Post display processing placeholder, does not return 404 repeatedly.
 - Original file is damaged: Media flag FAILED, client can re-upload.
 
 ## Cost Control
 
-- Determine whether to generate a high bitrate version based on the actual playback distribution.
-- Unpopular videos will be transferred to cold storage and will be moved back when hot spots become hot again.
-- Generate expensive renditions for long videos that are rarely played.
-- Monitor transcoding CPU/GPU cost per minute of source video and egress cost per active playback.
+- Generate a basic ladder first. For long videos with few plays, defer expensive high-bitrate renditions until demand justifies them, or omit them.
+- Move rarely accessed originals to cold storage if retrieval delay meets the recovery budget.
+- Track transcoding cost per minute of input and egress cost per active playback.
 
-[Return to the ninth edition directory](README.md)
+[Back to the version guide](README.md)

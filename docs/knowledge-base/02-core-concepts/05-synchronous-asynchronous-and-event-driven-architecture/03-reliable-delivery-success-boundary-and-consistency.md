@@ -1,142 +1,119 @@
-# Reliable Delivery: Success Boundary and Consistency
+# Reliable Delivery: Acceptance, Outbox and Idempotent Consumption
 
-The most dangerous misunderstanding in asynchronous systems is: "Broker guarantees not to lose messages, so the business is correct." Message reliability spans at least three boundaries - Producer's transactions, Broker, and Consumer's side effects. The same ambiguity may occur at every boundary: the ** operation was actually successful, but the confirmation was lost. **
+A broker can acknowledge a message without knowing whether a post exists or a timeline was updated. At every boundary, **the operation can succeed while the acknowledgment is lost**.
 
-## First define three types of "success"
+## Three meanings of success
 
-Take publishing a post as an example:
+1. **Accepted:** the post and the intent to publish its event are durable.
+2. **Processed:** a consumer has updated the timeline.
+3. **Visible:** eligible readers can retrieve the post from their feeds.
 
-1. **Accept successfully**: Post facts and events to be published have been persisted;
-2. **Processing Successful**: A Consumer has updated the author's timeline;
-3. **Visible business success**: The target users actually saw this post within the time required by the product.
+Report acceptance in the API response. Measure processing lag and time to visibility separately. A fast response does not prove that anyone can read the post yet.
 
-These three moments cannot be confused. API return values, SLOs and alerts should correspond to them respectively.
+## Why independent writes can lose events
 
-## Why does direct Dual Write lose events?
-
-Suppose the service does two things in sequence:
-
-1. Write business database;
-2. Post a message.
-
-After the database is submitted and before the message is sent, the process hangs, leaving a state with business facts and no events. On the contrary, if you send the message first and then write to the library, the Consumer may see business data that does not exist yet and may even be rolled back eventually. Simply retrying won't save it - after the timeout, the caller has no idea whether the previous step was successful or not.
+Writing the database first leaves a crash window:
 
 ```mermaid
 sequenceDiagram
     participant API
     participant DB
     participant Broker
-    API->>DB: COMMIT Post
-    DB-->>API: committed
-Note over API: The process crashed here
-API--xBroker: PostCreated will never be published
+    API->>DB: Save post
+    DB-->>API: Committed
+    Note over API: Process crashes
+    API--xBroker: PostCreated never sent
 ```
+
+Publishing first reverses the problem: consumers can act on a post whose database transaction later rolls back. Retrying an ambiguous write can also create duplicates.
 
 ## Transactional Outbox
 
-When business facts and Outbox are in the same database that supports transactions, you can write both in a local transaction:
+Commit the post and an outbox row with a stable event ID in **one local transaction**. A relay publishes committed events independently of the response.
 
 ```mermaid
 sequenceDiagram
+    participant Client
     participant API
-    participant DB as Business DB + Outbox
+    participant DB
     participant Relay
     participant Broker
-    participant Worker
-API->>DB: Write Post + Outbox for the same transaction
-    DB-->>API: COMMIT
-API-->>API: Return "Post accepted"
-Relay->>DB: Read unpublished records
-Relay->>Broker: Post PostCreated
-    Broker-->>Relay: ACK
-Relay->>DB: mark released/advance Offset
-Broker->>Worker: Delivery event
-Worker->>Worker: Idempotent update of Derived Data
-    Worker-->>Broker: ACK
+    Client->>API: Create post
+    API->>DB: Save post and outbox row
+    DB-->>API: Committed
+    API-->>Client: Post accepted with ID
+    Relay->>DB: Read pending events
+    DB-->>Relay: PostCreated
+    Relay->>Broker: Publish event
+    Broker-->>Relay: Acknowledge
+    Relay->>DB: Mark published
 ```
 
-Outbox solves the atomic problem of "the business facts have been submitted, but the events to be released do not exist". It **doesn't** handle duplication smoothly: the Relay hangs up when the Broker has accepted the message but the Outbox has not yet marked it as complete, and will send it again after recovery. So whether Consumer should be idempotent or idempotent.
+If the relay crashes after publication but before recording progress, it publishes again. The outbox provides atomicity for the post and publication intent, **not** exactly-once delivery. Consumers still need to be idempotent.
 
-There are three common publishing methods for Outbox:
+- **Polling:** index pending rows, claim bounded batches and clean up published rows.
+- **Change data capture (CDC):** follow the commit log, persist offsets and plan for schema changes and log retention.
+- **Notifications:** use a wake-up signal to reduce polling latency. Keep a durable recovery path for missed signals.
 
-- **Polling table**: The simplest implementation, but needs to manage indexing, batch size, lock contention and cleaning of published records;
-- **CDC Read Transaction Log**: Low latency, no need to poll business tables, but requires log infrastructure and management of Offset and Schema evolution;
-- **Database Native Notifications**: Depending on specific product capabilities, persistence and replay boundaries still have to be verified.
+A broker can buffer work and maintain independent subscriptions. A small system with one work queue may instead claim tasks directly from a database table.
 
-Outbox is not a Broker. It only records "which facts have not been sent out", and usually still requires a Broker to provide buffering, subscription, retention and Consumer Group. In small-scale scenarios, you can also use the database table directly as a task queue - but that is another selection decision that needs to be made consciously.
+## Commit the effect before acknowledging delivery
 
-## The Consumer side also has atomicity issues
-
-Consumer also has its own Dual Write:
-
-1. Update the database;
-2. Confirm the message to the Broker.
-
-If the database has been submitted but the ACK is lost, the Broker will vote again. A safe approach is usually to write business updates and "processed `event_id`" records into the same database transaction:
+A worker may commit and then crash before acknowledging the message. On redelivery, check the insertion result, not just whether the statement succeeded. This SQL example uses named parameters and requires non-null unique keys on `(consumer, event_id)` and `(author_id, post_id)` and a dialect supporting `ON CONFLICT`, `RETURNING` and data-modifying common table expressions.
 
 ```sql
 BEGIN;
-
-INSERT INTO processed_events (consumer, event_id)
-VALUES ('timeline-worker', :event_id)
-ON CONFLICT DO NOTHING;
-
--- Only if the above insertion does add a new row, the following side effects should be applied.
+WITH claimed AS (
+    INSERT INTO processed_events (consumer, event_id)
+    VALUES ('timeline-worker', :event_id)
+    ON CONFLICT (consumer, event_id) DO NOTHING
+    RETURNING event_id
+)
 INSERT INTO author_timeline (author_id, post_id, rank_time)
-VALUES (:author_id, :post_id, :rank_time)
+SELECT :author_id, :post_id, :rank_time FROM claimed
 ON CONFLICT (author_id, post_id) DO NOTHING;
-
 COMMIT;
 ```
 
-ACK after successful submission. If the side effect is to call an external service, which cannot be stuffed into the same transaction as the local deduplication record, then pass a stable idempotent key to the external service, or use a state machine and reconciliation to converge those calls with uncertain results.
+A duplicate returns no row from `claimed`, so the timeline insert has no input. A failed transaction rolls back both writes. Acknowledge only after a confirmed commit. If the commit outcome is unknown, retry with the same event ID. For external effects, use a [stable operation key and reconciliation](../06-idempotency-retry-and-deduplication/02-idempotent-api-and-external-side-effect.md#external-side-effects).
 
-## What exactly does Delivery semantics mean?
+## Delivery guarantees and their limits
 
-| Semantics | Broker/application behavior | Business risks | Applicable methods |
-|---|---|---|---|
-| At-Most-Once | Confirm first, do not re-roll if failed | May be lost, but usually not repeated | Discardable telemetry, low-value samples |
-| At-Least-Once | Re-roll without confirmation | Basically not lost, but repeated | Most common; Consumer must be idempotent |
-| Exactly-Once | Atomic processing within limited system boundaries | Easily misunderstood as end-to-end guarantee | Read and write within the same platform transaction, external side effects still need to be verified separately |
+| Guarantee | Behavior | Consequence |
+|---|---|---|
+| At most once | No redelivery after an attempt | A crash may lose a sample. |
+| At least once | Retry unacknowledged deliveries within the recovery contract | A consumer can receive duplicates. |
+| Exactly once within a transaction boundary | Commit input progress and output together | Effects outside that transaction are not covered. |
 
-"Exactly-Once" must clarify the boundaries. The stream processing framework can atomically submit input offsets and output topics, but things like sending emails, debiting third-party accounts, and writing to another database are not included in that transaction. The more practical goal of end-to-end business is: **At-Least-Once transmission + idempotent business effect**.
+Committing stream offsets with output records cannot also guarantee that a separate email provider sends just one receipt. Aim for **at-least-once delivery and an idempotent business effect**.
 
-## Idempotent strategy
+## Choosing an idempotency mechanism
 
-Idempotence is not about "ignoring duplication when you see it", but allowing repeated execution to produce the same business effect. Common practices:
+- Enforce a business key such as `UNIQUE (author_id, post_id)` to prevent duplicate relationships.
+- Use `UNIQUE (consumer, event_id)` to protect an incremental update from replay.
+- For complete snapshots, accept only newer versions. For deltas, detect and recover missing versions.
+- Guard state transitions. A repeated payment confirmation must not debit the account again.
+- Reuse a stable operation ID when the external provider supports idempotency.
 
-- Unique constraint: `UNIQUE (author_id, post_id)`;
-- Consumption deduplication table: `UNIQUE (consumer, event_id)`;
-- Condition update: only applies to `incoming_version > current_version`;
-- State machine guard: only `PENDING -> PAID` is allowed, repeated `Pay` directly returns the existing result;
-- External idempotent key: Pass a stable `operation_id` to the payment or notification service provider.
-
-Deduplication tables must take retention periods into account. If the broker allows replay after 30 days, but only keeps deduplication records for 7 days, those old events will have another side effect when they come back. If it cannot be retained indefinitely, it is preferable to use mechanisms such as business unique constraints or entity versions that do not rely on time windows.
+If replay is possible after 30 days but deduplication records expire after seven, old events can take effect twice. Prefer durable business constraints when the replay horizon is unbounded.
 
 ## Schema evolution and compatibility
 
-Asynchronous Consumer will not be deployed synchronously with Producer. When the Producer sends a message with new fields, the old Consumer is still running; and during replay, the new Consumer will see old events from several years ago.
+Old consumers can see new messages during rollout. New consumers can see old messages during replay.
 
-Safety principles:
+- Add optional fields with explicit defaults. Ignore unknown optional fields and reject missing required fields clearly.
+- Do not reinterpret units or field meanings. Version incompatible changes explicitly.
+- Check active consumers and retained history before removing fields. Test both directions of compatibility.
 
-- New fields are made optional and given default meanings;
-- Do not directly change the units or semantics of existing fields;
-- Before deleting a field, confirm that all consumers and histories within the retention period no longer rely on it;
-- Destructive changes require new event types or clear version numbers;
-- Consumers should be tolerant of unknown fields and fail explicitly for missing required fields;
-- Conduct Producer–Consumer contract testing before going online.
+Reading the producer's internal tables to fill missing fields adds a runtime dependency and may return today's state rather than the state at publication.
 
-Don't let the Consumer directly read the Producer's internal database table to "complete" the fields - that is equivalent to turning the newly decoupled asynchronous boundary back into runtime coupling.
+## Reconciliation catches silent omissions
 
-## Reconciliation is the last line of defense
+A faulty filter or skipped offset can omit work without generating a retry or dead-letter entry. Compare the derived view with the source of truth at a common watermark:
 
-Retry and DLQ can only handle failures that have been recognized by the system. Code defects, incorrectly written filter conditions, and silent data loss caused by offset jumps, none of them can be found - because no errors are reported at all in these cases. Therefore, the reconstructed Derived Data must be regularly compared with the Source of Truth:
+1. Compare counts, high-water marks or checksums by partition.
+2. Sample records and compare their meaning, not just the totals.
+3. Issue rate-limited, idempotent repairs.
+4. For a full rebuild, load a consistent snapshot and apply subsequent changes from its watermark.
 
-- Compare count by Partition, Version High-Water Mark or Checksum;
-- Sampling reads of facts and derived views and doing semantic diff;
-- Generate repair tasks with speed limit after discrepancies are discovered;
-- Snapshot Watermark for large-scale reconstruction: backfill the Snapshot first, and then add increment from this Watermark.
-
-"Can be replayed" does not mean "has been verified that it can be replayed". Really practice before going online: rebuild a new index from the specified offset and observe its impact on online traffic.
-
-[Previous section: Message Model and selection](./02-how-to-asynchronously-message-model-and-selection.md) · [Return to the entrance of this chapter](README.md) · [Next section: Ordering, Backpressure and operation](./04-runtime-correctness-ordering-backpressure-retry-and-observability.md)
+Rehearse a rebuild into a separate index and measure the impact on live traffic before relying on replay for recovery.

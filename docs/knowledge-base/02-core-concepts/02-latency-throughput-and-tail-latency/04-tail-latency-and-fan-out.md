@@ -1,10 +1,10 @@
-#Tail Latency and Fan-out
+# Tail Latency and Fan-Out
 
-Tail Latency is not a rare exception that can be ignored. When a page requires multiple dependencies, a query requires multiple Shards, or a user performs many operations a day, the probability of encountering at least one slow request increases rapidly.
+A slow call that affects only 1% of requests can delay most pages if each page needs enough independent calls. Start by counting how many branches must finish.
 
-## Why Fan-out amplifies Tail Latency
+## Why fan-out amplifies tail latency
 
-Assuming that the probability of a branch completing within the target time is $p$, requesting parallel access to $n$ independent branches, and having to wait for all to complete, the probability that all branches will be completed on time is:
+Let $p$ be the probability that one branch finishes within its latency target. Suppose all $n$ branches have that same probability, are independent and must finish. The probability that all meet the target is:
 
 $$
 P(\text{all fast})=p^n
@@ -16,80 +16,78 @@ $$
 P(\text{at least one slow})=1-p^n
 $$
 
-If each shard has a 99% probability of completing within 50 ms, when querying 100 shards, the probability of at least one timeout is approximately:
+If each of 100 independent shards has a 99% chance of finishing within 50 ms, the chance that at least one misses the 50 ms target is:
 
 $$
 1-0.99^{100} \approx 63.4\%
 $$
 
-Independence assumes that GC, shared networks, and hotspots in production will make slow requests relevant, and actual results may be worse. The significance of this formula is to illustrate that wide Fan-out is inherently dangerous and is not intended to replace stress testing.
+Missing a latency target is not necessarily a timeout: a 60 ms reply can still beat a 200 ms deadline. Shared networks, pauses and hotspots can **correlate** branch delays. The independence estimate can then be too high or too low. Measure the joint behavior with traces and realistic load tests.
 
 ## Common sources of Tail Latency
 
 | Source | Typical symptoms | Verification methods |
 |---|---|---|
 | Queuing | P99 suddenly rises when QPS is close to capacity | queue wait, concurrency, utilization curve |
-| GC, scheduling and Page Fault | Periodic pauses, large differences between instances | Runtime pause, CPU steal, memory/page missing |
-| Hot spots and skew | Overall resources are normal, but a few keys/shards are very slow | per-shard, key bucket, tenant dimensions |
+| Garbage collection, scheduling and page faults | Periodic pauses and variation across instances | Pause duration, CPU steal time and page faults |
+| Hotspots and skew | A few keys or shards are slow despite spare capacity overall | Compare latency by shard, key range and tenant |
 | Large requests or slow queries | Latency grows with object size/scan volume | payload size, rows scanned, query plan |
-| Cache miss | The miss path forms the second slow peak | Hit/miss are counted separately |
+| Cache miss | A second, slower peak in the latency distribution | Separate hit and miss latencies |
 | Connection establishment and pool wait | Short service time but long total time | DNS/TLS, pool wait, new connection rate |
-| Shared dependency Jitter | Multiple upstreams slow down at the same time | Distributed Trace and Dependency Metrics |
+| Shared dependency delays | Several callers slow down together | Distributed traces and dependency metrics |
 | Background work contention | Deterioration during compaction, backup, backfill | IO/CPU grouping and task time correlation |
 | Retry | A single failure becomes a long delay and increases the load | attempt count, retry reason, total deadline |
 
-## Reduce synchronization Fan-out first
+## Reduce synchronous fan-out first
 
-A more fundamental approach than "hedging each branch" is usually to reduce the number of synchronized branches:
+Before duplicating slow calls, reduce the number of branches that must finish:
 
-- Precompute or maintain inverted index to avoid Scatter-Gather every time;
+- Precompute results or maintain an inverted index to avoid a scatter-gather query on every read;
 - Use shard keys that match the access pattern so that a query falls on one or a small number of shards;
-- Batch reading to reduce network round-trips and connection pool competition;
+- Batch reads to reduce round trips and connection pool contention;
 - Cache stable aggregation results;
-- Move unnecessary dependencies out of the synchronization path;
+- Move unnecessary dependencies out of the synchronous path;
 - For search and recommendation, only query candidate shards or hierarchical aggregations instead of broadcasting to all nodes.
 
-The costs are Write Amplification, Derived Data Staleness, Cache Consistency and a more complex data model. The choice is driven by read-write ratio, update frequency, and Freshness SLO.
+Precomputation adds writes and can leave derived data stale. Compare the read/write ratio, update frequency and freshness SLO before choosing it.
 
 ## Deadline and partial results
 
-Not all Fan-outs have to wait for full results:
+Decide which results are required:
 
 - Search can merge returned shards before deadline and mark results as possibly incomplete;
 - Recommendations can be filled with alternate content;
-- When the feed completes 20 items, more candidates can be selected, and a non-key enrichment will be skipped if it times out;
-- Balances, permissions and locks cannot be guessed based on partial results and should fail quickly or remain in an indeterminate state.
+- For a 20-item feed, fetch extra candidates and skip optional enrichment if it times out;
+- Do not infer a balance, permission or lock grant from partial data. Reject an unverifiable decision and report an uncertain write as pending.
 
-Whether to allow partial results is business semantics and cannot be decided by the basic library after timeout. Responses and metrics should be able to differentiate between complete, degraded, and failed, otherwise a "200 OK" will mask quality degradation.
+Make partial results part of the API contract. Mark complete, degraded and failed responses separately in both the API and its metrics so that `200 OK` cannot hide degraded quality.
 
-## Hedged Request: Hedging slow copies carefully
+## Hedged reads for slow replicas
 
-For idempotent reads, if the first replica exceeds the latency threshold and still does not return, the same request can be sent to another healthy replica, accepting the first successful result and canceling the other one. It can alleviate occasional slow nodes, but will increase load.
+If a read exceeds a measured latency threshold, send a second request to another healthy replica. Accept the first result that meets the consistency contract and cancel the other request. Hedging reduces some long waits but adds load.
 
-Applicable conditions:
+Check these conditions first:
 
 - The operation is read-only or the side effects are strictly idempotent;
-- Equivalent copies with independent fault domains;
-- Only trigger on a small number of requests that exceed the higher quantile threshold;
-- The system is not overloaded and has a global Hedge Budget;
-- The loser can cancel or its additional costs are controllable.
+- The replicas can serve equivalent results and do not share the likely bottleneck;
+- Only a small fraction of requests exceed the threshold;
+- The system has spare capacity and a global hedge budget;
+- The redundant call can be canceled or its cost is bounded.
 
-Not applicable: write requests, simultaneous replication of all requests, strongly correlated sharing bottlenecks, and overloaded systems. If hedging is issued twice from the beginning of the request, the load will be approximately doubled, but the tail delay will be worsened.
+Avoid hedging non-idempotent writes or requests to a saturated shared dependency. Duplicating every request immediately can double load and worsen the tail.
 
-## Speculative Execution and Straggler
+## Speculative execution for batch stragglers
 
-In offline MapReduce or sharded batch tasks, an abnormally slow task can block the entire stage. If the task is repeatable and the output is submitted atomically by attempt, you can start a speculative attempt in other workers and only accept one winner.
+One slow batch task can delay an entire stage. If the task is repeatable, start another attempt on a different worker. Write each attempt's output separately and use an atomic conditional commit to choose one winner.
 
-The common requirements for this and online hedging are that repeated executions cannot produce repeated side effects, and late submissions of old attempts are rejected by the attempt ID or fencing token. When data locality is poor or the input itself is anomalous, blindly copying tasks simply duplicates expensive work.
+As with hedged reads, repeated execution must not duplicate effects. Reject late commits from losing attempts. If the input itself is unusually large, duplicating the task may only double its cost.
 
 ## Tail-Tolerant Design Checklist
 
 - Directly measure P99/P99.9 end-to-end without adding stage quantiles.
-- Segmentation by instance, shard, tenant, hit status and object size.
-- Limit synchronization fan-out width, single branch deadline and overall parallelism.
+- Break down results by instance, shard, tenant, cache status and object size.
+- Bound synchronous fan-out, per-branch deadlines and total parallelism.
 - Differentiate between essential data and degradable enrichment.
 - Cancel slow branches after expiration to avoid ghost work continuing to occupy resources.
-- Hedging and retries share additional traffic budget and are turned off when overloaded.
-- Periodically verified under cache miss, single shard slowness and single zone failure conditions.
-
-[Previous section: Delay budget](03-latency-budget-deadline-and-critical-path.md) · [Next section: Queuing and overload](05-queueing-backpressure-and-overload-protection.md) · [Return to the entrance of this chapter](README.md)
+- Give hedges and retries a shared budget and disable them under overload.
+- Retest with cache misses, a slow shard and an unavailable zone.

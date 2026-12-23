@@ -1,6 +1,6 @@
 # Optional: rules and interface semantics
 
-This article only retains the minimum Rule and Decision contracts that affect the call semantics, and does not list the complete API, CRUD, field types or error codes.
+Which fields determine who shares a quota, how a decision is interpreted and whether a retry can consume twice?
 
 ## 1. Descriptor and Composite Key
 
@@ -25,17 +25,11 @@ Key constructs must be unambiguous and limited in length. The original IP, User 
 
 The core only needs to express:
 
-```text
-ruleId
-match conditions
-counter dimensions
-algorithm + rate/window + burst
-cost bounds
-failure mode
-mode: enforce | shadow (optional)
-```
+- Rule ID, matching conditions and counter dimensions.
+- Algorithm, rate or window, burst capacity and cost bounds.
+- Failure policy and enforcement mode (enforce or shadow).
 
-When the Key field is missing, "Do not match", "Use controlled default values" or "Reject" must be selected in advance, and all missing values ​​cannot be merged quietly into the same Counter.
+When the Key field is missing, "Do not match", "Use controlled default values" or "Reject" must be selected in advance, and all missing values cannot be merged quietly into the same Counter.
 
 ## 3. Minimum Decision Contract
 
@@ -57,35 +51,32 @@ The transfer state of the Decision API is separate from the business Decision: a
 - **Policy Version**: Immutable release version of configuration content, used for convergence, interpretation and rollback.
 - **Counter Epoch**: Changes only when the business explicitly requires the quota to be reset.
 
-Ordinary text, condition, or limit updates should not create an entirely new Counter just because a new Policy Version is released. Rollback also releases a new monotonous Version instead of letting the old Version overwrite the new Version.
+Ordinary text, condition, or limit updates should not create an entirely new Counter just because a new Policy Version is released. Rollback also releases a new monotonically increasing version instead of letting the old Version overwrite the new Version.
 
 ## 5. Multi-rule accounting
 
 The request may hit Tenant, Route and User Rule at the same time. The core version uses rule-by-rule independent atomic accounting:
 
-```text
-Tenant: ALLOW and deductions
-Route: ALLOW and deduct
-User:   DENY
-Overall: DENY
-```
+1. The tenant rule allows the request and spends a token.
+2. The route rule also allows it and spends a token.
+3. The user rule denies it. The overall decision is `DENY`.
 
-Therefore, requests that do not enter the Backend may still consume the quota of the first two Rules. Its advantage is that it is simple to implement and does not require cross-Shard transactions; the price is that the semantics are not equal to Accepted-only All-or-nothing.
+The first two debits stand even though the backend sees no request. Independent checks avoid cross-shard transactions, but do not provide all-or-nothing accounting.
 
 If the business cannot accept this, it should refuse to inherit the core implementation and restart the multi-rule transaction design from [Parking Lot](../PARKING-LOT.md).
 
-## 6. Idempotency: Just know it exists
+## 6. Idempotency for retried decisions
 
 RLS may have been deducted but the response timed out, and Gateway retries will deduct it again. High `cost` or auto-retry requests can carry an Idempotency Key, allowing short-term Decision digests to be saved within the same Counter consistency domain.
 
 This increases writes and memory and should not be enabled by default for all normal requests. Deduplication TTL must cover the maximum retry window. The full Redis Slot co-location and Fingerprint contract are not part of the mainline.
 
-## 7. Shadow: Just know it exists
+## 7. Evaluating rules in shadow mode
 
-Shadow Rule calculates "should have Deny" but does not change the Overall Decision. It should use an independent Counter, otherwise the official quota will be consumed.
+A shadow rule reports which requests it would deny without affecting admission. Use a separate counter so the experiment does not spend the live quota.
 
-Shadow is used to evaluate friendly fire and Key base risks, but will increase the cost of Counter and telemetry. The core only needs to know that this release method exists and does not design a complete canary platform.
+Measure false rejections and counter cardinality before enforcing the rule. Budget for the extra state and telemetry.
 
 ## 8. Stopping point
 
-It can stop after explaining the boundaries of normalized Key, minimum Decision, Version and Epoch, multi-rule independent accounting, Idempotency and Shadow. Do not continue writing the full OpenAPI/Proto, Policy CRUD, error codes or console models.
+Explain how a policy update differs from a counter reset. When would you need atomic multi-rule accounting or deduplication of retried decisions?

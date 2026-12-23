@@ -1,180 +1,121 @@
-# Schema evolution and data life cycle
+# Schema evolution and data lifecycle
 
-The data model is not finalized all at once. Fields will be added, semantics will change, historical data will need to be supplemented, and expired data will eventually be deleted. This article focuses on: How new and old code work at the same time during a change, how data is safely migrated and verified, and when data leaves the online system. **
+A safe change must work while old and new code coexist. Define how to migrate existing data, verify the result and retire obsolete representations without breaking recovery.
 
-Only the compatible contracts, migration steps and verification methods of the data layer are defined here. Release orchestration, cross-service transactions, failover, RPO/RTO and disaster recovery strategies are not covered in this article.
+## Field contracts
 
-## 1. Schema is not just a collection of columns
+Record each field's meaning, type, units, time zone, null semantics, default, writers, readers, sensitivity, retention rules and schema version. A default of `active` can incorrectly activate historical records whose status is unknown. A database default supplies a value, not its business meaning.
 
-Each important field needs to be specified at least:
+## Compatibility risks
 
-- Name and business meaning;
-- type, unit and time zone;
-- Whether it is nullable, and what the null value represents;
-- Is the default value "real business value" or "not yet calculated";
-- Who is responsible for writing and which consumers read;
-- Whether it contains sensitive information;
-- Retention and deletion rules;
-- The current Schema or event version.
-
-For example, setting the default value of status to active may incorrectly interpret old records that have not yet been migrated as being activated. The database can fill in a default value, but it cannot determine its true meaning for the business.
-
-## 2. First determine whether the change is compatible
-
-| Changes | Common Risks | Safer Practices |
+| Change | Risk | Safer approach |
 |---|---|---|
-| Add optional fields | The old code is not recognized, and the new record has no value for the time being | Tolerate the missing when reading, and gradually complete it |
-| Add required fields | Old writers will not provide | Optional first, then tighten after completion of adoption and Backfill |
-| Field renaming | Old and new codes use different names | Add new fields first and make them compatible with reading, then remove old fields |
-| Change field type or unit | Historical values ​​cannot be directly compared with new values ​​| Add new fields, explicitly convert and validate |
-| Delete fields | The old consumer is still reading | First prove that there are no readers, then stop writing and delete |
-| Change enumeration meaning | Unknown values ​​may make old code fail | Consumers tolerate unknown values, add rather than reuse old values ​​|
-| Changing uniqueness or relationships | Historical data may violate new constraints | Scan for conflicts first, then fix and enable constraints |
+| Add optional field | Old readers reject unknown fields or new readers encounter missing values | Test both directions and define absence explicitly. |
+| Add required field | Old writers omit it | Start optional, upgrade writers and backfill before enforcing. |
+| Rename field | Consumers use different names | Add the new field, support both, then retire the old one. |
+| Change type or unit | Old values are misinterpreted | Convert explicitly into a new field and reconcile. |
+| Delete field | A consumer still reads it | Verify that readers have migrated before stopping writes. |
+| Change an enumeration | Old code mishandles a new value | Preserve existing meanings and define safe handling of unknown values. |
+| Tighten uniqueness or references | Existing records violate the rule | Find and repair conflicts and prevent new ones before cutover. |
 
-"DDL can be executed successfully" does not mean change compatibility. Databases, caches, search indexes, event consumers, and offline tasks may be on different versions, and the design must allow for a period of time for the old and new to coexist.
+A successful database schema change does not prove application compatibility. Include caches, search indexes, event consumers and offline jobs in the rollout plan.
 
-## 3. A controllable migration path
+## Migration stages
 
-Application-level Schema changes can be understood in six steps:
+### Expand: add compatible structures
 
-### 3.1 Expand: Expand first
+Add optional fields, tables or indexes without deleting the old structures. Verify old readers and writers still work.
 
-Add new fields, tables, or indexes without immediately deleting old structures. The new structure should allow old code to continue to be written.
+### Adopt: support both representations
 
-### 3.2 Adopt: Let the code adopt
+Deploy code that understands both versions. If writers temporarily maintain both, name the authoritative value and define how partial failures are detected and repaired.
 
-The new code begins to understand both the old and new representations. Temporarily write two representations if necessary, but you must specify which one is the current authoritative value and how to expose the problem if the writing fails.
+### Backfill: convert existing records
 
-### 3.3 Backfill: Processing historical data
+Process history in bounded batches. Save checkpoints, allow pausing and make retries idempotent. Keep up with changes made by active writers.
 
-Background tasks convert old records into new representations. Backfill should be pauseable, retryable, have checkpoints, and repeated executions should not produce different results.
+### Verify: reconcile data and invariants
 
-### 3.4 Verify: Verify
+Check coverage, individual fields, uniqueness, references, summaries and business invariants, not just row counts. Isolate records that cannot be converted and resolve discrepancies before switching.
 
-Validation should not only compare the total number of rows. Also check key fields, uniqueness, references, summary values, and business invariants, and separately log abnormal data that cannot be converted.
+### Cut over: switch reads and write authority
 
-### 3.5 Cutover: Switch the read and write paths of Source of Truth
+Switch reads only after the target meets the agreed checks. Track the change of write authority separately. Prevent stale writers from updating the old representation and compare results during the rollback window.
 
-Read cutover is performed only after coverage and correctness meet predetermined standards. Then continue to observe the difference between the old value and the new value to confirm that there are no missing old writers; if write cutover occurs alone, it must also be clearly recorded.
+### Contract: retire old structures
 
-### 3.6 Contract: Final contraction
+After consumers have migrated and rollback no longer depends on the old format, stop compatibility writes. Remove obsolete fields, indexes and code in a later release. Keep the means to interpret retained backups and historical events.
 
-Stop writing the old structure and confirm that there are no consumers before deleting the old fields, old indexes or compatible code. Contract is the last step and should not be placed in the same irreversible change as Expand.
+## Protecting online updates during backfill
 
-This sequence is a data migration contract and does not stipulate which publishing platform must be used.
+A worker reads version 7 and computes a replacement. Before the worker finishes, a live request commits version 8. An unconditional write would overwrite newer data. Apply the conversion only if the expected source version still matches. On conflict, reread and recompute or skip an already migrated row.
 
-## 4. Why Backfill can easily damage online data
+- **Idempotency:** identify work by record, source version and target format.
+- **Checkpoint:** persist a safe resume position and track changes after the initial snapshot.
+- **Rate limit:** reserve capacity for online traffic.
+- **Exceptions:** record failed conversions for repair and retry.
+- **Completion:** verify coverage and invariants, including writes that arrived during the scan.
 
-Backfill reads the old value at a certain point in time. Before its calculation is completed, an online request may have updated the same record. If the task overwrites unconditionally, new writes will be erased with expired calculations.
+See [idempotency, retries and deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md) for replay semantics.
 
-So at least define:
+## Invariants before and after cutover
 
-- **Idempotent Key**: Repeated processing of the same record will not produce repeated side effects;
-- **Version Condition**: Write only if the source version or updated_at has not changed;
-- **Checkpoint**: Record where to scan, so you don’t have to guess from scratch after restarting;
-- **Speed ​​Limit Range**: Migration scanning cannot occupy resources required for online query;
-- **Exception**: Records that cannot be converted enter a list that can be viewed and repaired;
-- **Complete Definition**: Not "the task is completed", but "coverage and invariant check passed".
+- Each item refers to a workspace in the same tenant.
+- Active reservations never exceed inventory.
+- Every ready asset references an existing, verified object version.
+- Old and new monetary amounts agree after unit conversion and the specified rounding rule.
+- Each business key identifies at most one active record.
+- Deleted objects remain inaccessible through search and feeds.
 
-If migration requires Message Replay, Retry and Deduplication, see [Idempotent, Retry and Deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/) for their semantics. This article will not repeat the message reliability mechanism.
+Establish a baseline and repeat checks during and after migration. Sampling can expose errors but cannot prove that all permissions, tenant boundaries or amounts are correct. Use full checks or an equivalent reconciliation for critical guarantees.
 
-## 5. Verify with data invariants instead of switching based on feeling
+## Retention and deletion
 
-Invariants are business facts that the system must always satisfy, such as:
+### Retention versus TTL
 
-- Each Item refers to the Workspace in the same Tenant memory;
-- The quantity of active reservation cannot exceed the inventory;
-- When the object metadata is marked ready, the corresponding Blob must exist and the checksum must be consistent;
-- The difference after conversion between the old and new amount fields is zero;
-- Each business unique key corresponds to at most one valid record;
-- Deleted objects can no longer appear in search or feed results.
+Retention defines how long data must be kept. A time to live (TTL) is an expiration mechanism. Specify when the clock starts, when reads must stop, how legal holds work and whether sources, copies and backups expire separately. Verify actual cleanup timing rather than assuming physical removal at the instant of expiry.
 
-Record the baseline before migration, continuously check during migration, and check again after switching. Sampling is suitable for catching general errors, but key constraints such as amounts, permissions, tenant isolation, etc. often require a complete check or a summary reconciliation with provable equivalence.
+### Soft deletion, hard deletion and tombstones
 
-## 6. Data Lifecycle
+- **Soft deletion** marks a record, for example with `deleted_at`. Ordinary reads must enforce the marker. The retained bytes still exist.
+- **Hard deletion** removes the source record. Track references, object versions, indexes and analytical copies separately and preserve required cleanup evidence.
+- **A tombstone** records a deleted ID and version. Consumers must compare versions and reject stale updates so that a late event cannot recreate the object. Retain the marker through the replay and recovery window or provide an equivalent safeguard against older data.
 
-### 6.1 Retention and TTL
+### Storage tiers
 
-Retention is a business or compliance rule: "How long should this data be retained?" TTL is a storage's ability to enforce expiration. The two cannot be confused.
-
-When designing, write clearly:
-
-- The retention period starts from creation, last access or business completion;
-- Will it be invisible immediately after expiration, or will it enter a pending deletion state?
-- Whether deletion is suspended for legal retention;
-- Whether the expiration times of authoritative data, derived data and backups are different;
-- Is the TTL a punctual deletion, or does it only guarantee a final cleanup.
-
-The last point is that you must check the specific product guarantee and cannot assume that it will disappear automatically in seconds.
-
-### 6.2 Soft Delete, Hard Delete and Tombstone
-
-**Soft Delete** usually adds `deleted_at` or status to the record so that online queries no longer return it. It's suitable for undo, audit, and asynchronous cleanup, but the data still exists and doesn't automatically equate to privacy deletion.
-
-**Hard Delete** Removes records from Source of Truth. Reference, Object Content, Search Index and Analytical Copy should be processed before execution, and necessary completion evidence should be retained.
-
-**Tombstone** is the minimum markup for "this ID has been deleted". It can prevent late late old events from re-creating the object, and can also notify the derived system to clean up. How long Tombstone retains depends on how long late data may exist, rather than permanently retaining all original records.
-
-### 6.3 Hot, Warm, Cold and Archive
-
-These words describe access frequency, latency targets, and cost options and are not fixed product names.
-
-| Hierarchy | Typical access | Design focus |
+| Tier | Typical access | Design focus |
 |---|---|---|
 | Hot | Online requests for frequent reads | Low latency and sufficient capacity |
 | Warm | Occasional queries or recent history | Cost vs. query speed balance |
 | Cold | Rarely accessed | Recovery time and read charges |
-| Archiving | Compliant retention, almost no online reading | Lowest cost, clear retrieval process |
+| Archive | Compliance retention; almost no online reads | Lowest cost, clear retrieval process |
 
-Before moving, confirm whether the business accepts longer read times, whether the index still exists, and who will notify the caller after the object is restored. How to layer the database internally is beyond the scope of this article.
+Before moving data, agree on retrieval latency, index availability and how callers learn that a restore has finished.
 
-## 7. Online copies, backups and derived data are not the same thing
+## Replicas, backups, derived data and archives
 
-| Data form | Main uses | Can it replace authoritative data |
+| Data form | Main purpose | Recovery limits |
 |---|---|---|
-| Online replicas | Increase read capabilities or continue service during failures | Typically not considered independent backups |
-| Backup | Restore data at a certain historical point in time | Cannot directly undertake online query |
-| Derived data | Optimize access paths for searches, feeds, reports, etc. | Should be able to be reconstructed from authoritative data |
-| Archiving | Long-term, low-frequency preservation of historical data | Whether the authority depends on the business contract |
+| Online replica | Serve reads or take over after a failure | Accidental changes may replicate immediately. |
+| Backup | Restore an earlier point in time | Requires a tested restore procedure and compatible readers. |
+| Derived data | Accelerate searches, feeds or reports | Rebuild from retained facts and versions, not the reverse. |
+| Archive | Preserve infrequently accessed history | Retrieval may be slow. Authority depends on the data contract. |
 
-Replication errors can quickly propagate to online copies, so "having a copy" does not mean that accidental deletions can be recovered. Conversely, having only a backup without a validated recovery process does not prove that the data is recoverable.
+A replica is not an independent backup. A backup is not proof that recovery works. Specify backup expiration, restrictions on changing retained media and how to reapply deletions after restoring an old copy. See [failover and recovery objectives](../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/03-replication-failover-and-disaster-recovery.md).
 
-There may still be data in the backup that has been deleted from the online system. Compliance design should address when backups naturally expire, how deletions are re-performed after restoring old backups, and what legal requirements allow or prohibit immediate modification of backup media.
+## Restoring an older schema
 
-For RPO, RTO, failover and recovery drills, see [Fault Tolerance, Downgrade and Disaster Recovery](../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/).
+1. Restore into an isolated environment and identify schema and event versions.
+2. Run the retained migration path to a supported format.
+3. Reapply deletions and permission revocations before reopening reads.
+4. Check business invariants and reconcile missing changes.
+5. Rebuild search indexes, caches and materialized views from verified data.
 
-## 8. Also understand the new Schema when restoring from an old backup
+## Migration and recovery checklist
 
-The recovered data version may lag behind the current application. The recovery plan needs to retain:
-
-- Migration program from old Schema to current Schema;
-- Version interpretation rules for events and objects;
-- Replay list of completed deletions or permission revocation;
-- Data invariant checks that must be performed again after recovery;
-- Rebuild methods for Search Index, Cache and Materialized View.
-
-Otherwise, even if the backup file is intact, your current code may not be able to safely read it.
-
-## 9. Common mistakes
-
-- Add new fields and delete old fields in one release;
-- Treat the default value as the true value of historical data;
-- Backfill unconditionally covers online updates;
-- Only look at the task success status and do not check business invariants;
-- Soft Delete and then declare that the data has been completely deleted;
-- Set TTL on master database but forget about blob, search and analysis replicas;
-- Treat the online copy as a backup, or never verify whether the backup can be restored;
-- Deleting the old Schema also loses the ability to interpret old backups and old events.
-
-## 10. Output of this article
-
-An executable data evolution design should leave:
-
-1. Description of field semantics and compatibility of old and new Schemas;
-2. The order of Expand, Adopt, Backfill, Verify, Cutover, and Contract;
-3. Backfill’s idempotence, version conditions, Watermark and exception handling rules;
-4. Data invariants that must be established before and after switching;
-5. Respective retention and deletion rules for authoritative data, derived data, blobs and backups;
-6. Verification checklist for hot/warm/cold placement, tenant deletion and restoration of old backups.
-
-This is enough to explain how an application can safely change data. The lower-level storage implementation and the higher-level release and disaster recovery orchestration should be left in their respective chapters.
+- [ ] Test old and new readers and writers against both formats.
+- [ ] Separate additive rollout from irreversible cleanup.
+- [ ] Make backfill retries safe and verify version checks, checkpoints and exception handling.
+- [ ] Reconcile coverage and invariants before and after cutover.
+- [ ] Define retention and deletion for sources, derived records, blobs and backups.
+- [ ] Test archive retrieval, tenant deletion and restoration from an older backup.

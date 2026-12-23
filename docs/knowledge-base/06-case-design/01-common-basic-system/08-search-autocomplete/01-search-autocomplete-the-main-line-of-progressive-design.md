@@ -1,4 +1,4 @@
-# Search Autocomplete: the main line of progressive design
+# Search Autocomplete: progressive design
 
 Each step: pressure or failure → why the current solution fails → minimum new mechanism → guarantee → cost and boundary. Numbers come from the [README](README.md#3-non-functional-assumptions).
 
@@ -10,13 +10,16 @@ Clarify:
 2. **Matching.** Prefix of the whole query (`"new yo"` → `"new york weather"`). Mid-word and fuzzy matching are optional.
 3. **Ranking.** By decayed popularity per locale/region; personalization optional.
 4. **Freshness and safety.** Trends in 5 min; removals in 60 s.
-5. **Latency.** Does the deadline start at the keystroke or when the request leaves the client? For 100 ms from the last keystroke to display, budget 20 ms to coalesce keystrokes, 30 ms for the network round trip, 40 ms for serving and 10 ms to render. Pass the [remaining deadline](../../../02-core-concepts/02-latency-throughput-and-tail-latency/03-latency-budget-deadline-and-critical-path.md) downstream. After 32 ms of server work, an optional lookup gets at most 8 ms, not another 40. On timeout return filtered base suggestions or an empty list.
+
+### Latency budget
+
+Does the deadline start at the keystroke or when the request leaves the client? For 100 ms from the last keystroke to display, budget 20 ms to coalesce keystrokes, 30 ms for the network round trip, 40 ms for serving and 10 ms to render. Pass the [remaining deadline](../../../02-core-concepts/02-latency-throughput-and-tail-latency/03-latency-budget-deadline-and-critical-path.md) downstream. After 32 ms of server work, an optional lookup gets at most 8 ms, not another 40. On timeout return filtered base suggestions or an empty list.
 
 API:
 
 ```text
 GET /v1/suggest?q=new%20yo&locale=en-US&region=US&limit=8
-→ 200 { version: "en-US/2026-12-13T02:00Z+t1734", suggestions: ["new york weather", ...] }
+→ 200 { version: "en-US/2026-12-13T02:00Z+t1734+b42", suggestions: ["new york weather", ...] }
 ```
 
 - Prefix is normalized (Unicode NFKC, lowercase, collapse whitespace) by the same function used at build time.
@@ -29,7 +32,7 @@ GET /v1/suggest?q=new%20yo&locale=en-US&region=US&limit=8
 |---|---|---|
 | Keystroke traffic | 200 M DAU × ~10 searches × ~6 requests per search after debounce ≈ 12 B/day ≈ 140 k/s average | With peaks and growth, design for the stated 1 M/s peak |
 | Cache hit potential | Short prefixes (1–3 chars) are a tiny set (for Latin scripts ~20 k 3-char prefixes) but a large share of requests | Edge and in-process caching absorb a big fraction |
-| Index size | Per large locale 100 M queries × 25 B ≈ 2.5 GB of strings; prefix nodes ≈ several times that; top-10 pointers per node | Around 10–30 GB per large locale compressed in memory: fits on one large server per locale shard, so replicate rather than split by prefix first |
+| Index size | Per large locale 100 M queries × 25 B ≈ 2.5 GB of strings; prefix nodes ≈ several times that; up to 20 candidate IDs per node before filtering | Measure compressed node and list sizes. Replicate a locale only if both old and new snapshots fit during rollout. |
 | Server throughput | In-memory lookup is microseconds; network and serialization dominate; say 30–50 k QPS per server | 1 M QPS ÷ 40 k ≈ 25 servers minimum; with caches absorbing ~50% and N+2 per region headroom, a few dozen to ~100 servers across regions |
 | Log volume | 2 B search queries/day × ~100 B = 200 GB/day raw | Batch aggregation daily is cheap; streaming counters only for top changes |
 | Build time | Aggregation and trie build over 1 B candidates in a distributed batch job: tens of minutes to a couple of hours | Daily full builds; trends cannot wait for them → streaming overlay |
@@ -37,7 +40,7 @@ GET /v1/suggest?q=new%20yo&locale=en-US&region=US&limit=8
 
 Count requests, not completed searches. For example, 10 M users × 10 searches × 20 requests before coalescing gives 2 B requests/day, or about 23 k/s on average and 46 k/s at twice the average. Debouncing reduces the last factor.
 
-Conclusions: **the index fits in memory per locale**, so serving is replicated in-memory lookups; **request volume, not data size, drives server count**; **freshness requirements are shorter than build time**, so a second, streaming path is needed.
+Conclusions: **the design assumes a measured per-locale index fits in memory**, so serving is replicated in-memory lookups; **request volume, not data size, drives server count**; **freshness requirements are shorter than build time**, so a second, streaming path is needed.
 
 ## 3. Minimal design: query the log table
 
@@ -57,13 +60,12 @@ A trie is a tree in which each edge adds a character to the prefix. Store the to
 
 Build bottom-up: merge the best $K$ from each child plus the node’s own word, rank by the same frequency score and tie-breaker, and keep $K$. A discarded child candidate already has $K$ better candidates in that child alone. No keystroke updates the tree.
 
-```mermaid
-flowchart TD
-    R((root)) --> N[n: top = new york weather, netflix, news, ...]
-    N --> NE[ne: top = new york weather, netflix, news, ...]
-    NE --> NEW[new: top = new york weather, news, new balance, ...]
-    NEW --> NEWY[new y: top = new york weather, new york times, ...]
-```
+| Prefix | Example top matches |
+|---|---|
+| `n` | new york weather, netflix, news |
+| `ne` | new york weather, netflix, news |
+| `new` | new york weather, news, new balance |
+| `new y` | new york weather, new york times |
 
 Alternatives:
 
@@ -81,29 +83,20 @@ Latency is bounded by prefix length. Cost: updates are expensive (changing one c
 
 ### Mechanism
 
-```mermaid
-flowchart LR
-    L[Query log stream] --> Raw[(Raw logs, 30-day retention)]
-    Raw --> Agg[Daily batch: normalize, count, decay, threshold, filter]
-    Agg --> Cand[(Candidate table per locale)]
-    Cand --> B[Index builder]
-    B --> Val[Validation gate]
-    Val --> Snap[(Snapshot store: versioned files)]
-    Snap --> Ptr[Version pointer per locale]
-    Ptr --> Srv[Servers load, warm, switch atomically]
-```
+1. **Build:** retain the filtered log for 30 days. Aggregate by locale and region, select candidates and build an immutable index.
+2. **Publish:** validate the snapshot before advancing its version pointer. Warm each replica before switching it to the new version.
 
-- **Aggregation:** count by (normalized query, locale, region) with exponential time decay (for example half-life of 7 days) so last year's events fade. Drop candidates below a minimum count of distinct users (privacy threshold) and apply quality filters.
+- **Aggregation:** count by (normalized query, locale, region) with exponential time decay (for example half-life of 7 days) so older events carry less weight. Drop candidates below a minimum count of distinct users (privacy threshold) and apply quality filters.
 - **If logs outgrow the batch window**, sample a fixed fraction of events for popularity estimates. This saves aggregation work but makes close rankings noisier and misses rare terms. Do not use extrapolated sample counts to pass a privacy threshold.
 - **Build:** produce an immutable snapshot per locale; write to object storage with a version ID.
 - **Validation:** size within bounds of the previous version, golden prefixes still return expected head queries, no blocklisted entries, sample latency test. Fail → keep the old version and alert.
 - **Publish:** flip a version pointer (in a configuration service). Servers download, load in the background, warm, then switch atomically; the previous version stays on disk for rollback.
 
-This is a [derived read model](../../../05-general-design-patterns/02-read-scaling-and-derived-read-model/README.md); the logs are the source of truth and the index can always be rebuilt.
+This is a [derived read model](../../../05-general-design-patterns/02-read-scaling-and-derived-read-model/README.md); a rebuild needs the retained logs plus any earlier aggregate checkpoint used for decay.
 
 ### Invariant
 
-One response = one version. Servers in a fleet may differ by one version for minutes during rollout; that is acceptable because results stay internally consistent and include the version for debugging.
+Pin one base snapshot, one trend overlay and one blocklist version for each response. Servers in a fleet may differ by one version for minutes during rollout; that is acceptable because results stay internally consistent and include a combined version for debugging (`t1734` identifies the trend overlay and `b42` the blocklist in the example).
 
 ## 6. Pressure: hot prefixes and keystroke volume
 
@@ -113,7 +106,7 @@ Every user typing starts with one or two characters, so `"a"`, `"th"`, `"we"` ar
 
 ### Mechanisms, from the edge inward
 
-1. **Client:** debounce by waiting for a short pause (20 ms in the budget above), cancel superseded requests and ignore late responses. Reuse fresh session results on backspace. Filter a shorter prefix’s list locally only if it was complete; its top five can omit the best match for a longer prefix.
+1. **Client:** debounce by waiting for a short pause (20 ms in the [latency budget](01-search-autocomplete-the-main-line-of-progressive-design.md#latency-budget)), cancel superseded requests and ignore late responses. Reuse fresh session results on backspace. Filter a shorter prefix’s list locally only if it was complete; its top five can omit the best match for a longer prefix.
 2. **Edge/CDN cache:** responses are user-independent and keyed by `(prefix, locale, region, limit, version-bucket)` with a shared-cache TTL of ~40 s. Hot short prefixes are almost always edge hits.
 3. **Replication, not prefix sharding:** since one locale's index fits in memory, each server holds the whole locale; any replica serves any prefix and load balancers spread traffic evenly. Shard by **locale** (and by prefix range only for a locale too large for one machine). If a split becomes necessary, choose unequal ranges from historical request counts, not one shard per letter. Replicate precomputed answers for prefixes spanning multiple ranges to avoid a fan-out on every first character.
 4. **In-process cache** of top prefixes avoids even the trie walk.
@@ -163,7 +156,7 @@ Invariant: no path serves a blocklisted suggestion after publish + 60 s. Verific
 |---|---|---|
 | Bad build (empty or poisoned) | None if caught | Validation gate; rollback by moving the pointer back |
 | Bad build that passed validation | Odd suggestions | One-step rollback; servers keep previous version on disk |
-| Server or zone down | None | Stateless replicas behind a load balancer; capacity N+2 |
+| Server or zone down | None | Route to healthy replicas; size surviving zones for peak traffic |
 | Overlay pipeline down | Trends stale | Serve base + last overlay; overlay expires after e.g. 1 h so stale trends do not stick |
 | Blocklist channel down | Suggestions may disappear | Require a freshness heartbeat for the applied version. If unconfirmed for 20 s, alert and return empty results until refreshed; old edge entries expire within another 40 s. |
 | Overload | Slower responses | Shed load and return empty quickly; a missing suggestion is acceptable, a 300 ms one is not useful |
@@ -175,31 +168,36 @@ The serving tier has no runtime dependency on the build path, which is what give
 
 ```mermaid
 flowchart TB
-    C[Client: debounce, cancel, session cache] --> E[Edge cache, TTL 40 s]
-    E --> LB[Load balancer]
-    LB --> S1[Suggest server replica]
-    LB --> S2[Suggest server replica]
-    subgraph Server
-        Base[Base index version v]
-        Over[Trend overlay]
-        Blk[Blocklist]
-        Merge[Merge, rank, filter, cut]
+    C["Client: debounce, cancel, session cache"] --> E["Edge cache, TTL 40 s"]
+    E -->|miss| LB["Load balancer"]
+    LB --> Serve["Chosen replica"]
+    subgraph Server["Inside each replica"]
+        Base["Base index version v"]
+        Over["Trend overlay"]
+        Blk["Blocklist"]
+        Base --> Merge["Merge and rank"]
+        Over --> Merge
+        Merge --> Filter["Filter and take top K"]
+        Blk --> Filter
     end
-    S1 --- Server
-    Q[Search frontends] --> Log[Query log stream]
-    Log --> Bot[Bot and abuse filter]
-    Bot --> Raw[(Raw logs)]
-    Bot --> TS[Trend stream job]
-    Raw --> Batch[Daily aggregation and build]
-    Batch --> Gate[Validation]
-    Gate --> Store[(Snapshot store)]
+    Serve --> Base
+    Serve --> Over
+    Filter -->|response| E
+    E -->|suggestions| C
+    Q["Search frontends"] --> Log["Query log stream"]
+    Log --> Bot["Bot and abuse filter"]
+    Bot --> Raw[("Raw logs")]
+    Bot --> TS["Trend stream job"]
+    Raw --> Batch["Daily aggregation and build"]
+    Batch --> Gate["Validation"]
+    Gate --> Store[("Snapshot store")]
     Store --> Base
     TS --> Over
-    TnS[Removal tool] --> Blk
-    TnS --> Purge[CDN purge]
+    TnS["Removal tool"] --> Blk
+    TnS -->|purge| E
 ```
 
-Stop here. Personalization, fuzzy matching, multi-language tokenization and LLM suggestions do not change the serving invariants; see [Parking Lot](PARKING-LOT.md).
+Keep the architecture focused on the agreed scope. Personalization, fuzzy matching, multi-language tokenization and LLM suggestions do not change the serving invariants; see [Parking Lot](PARKING-LOT.md).
 
 ## 11. Trade-offs
 

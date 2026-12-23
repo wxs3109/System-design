@@ -1,70 +1,57 @@
-# Operation and Job scheduling domain
+# Operation and job scheduling domain
 
-This field answers: **What does the user want to run, when should it run, where is it currently running, and whether to retry after failure? **
+**What should run, when is it ready and when is a retry safe?**
 
-It manages the logic run life cycle. It asks the Capacity domain for budget availability and hands off the approved operations to the Workload Runtime, but does not execute the Pipeline, SQL, or Report Query itself.
+The scheduler handles manual, scheduled and event triggers. It owns run snapshots, idempotency, dependencies, deadlines, queue placement, cancellation, retries and result references. It issues Attempt leases and tracks heartbeats. It delegates permission checks, compute budgets, physical placement and table commits to their owners.
 
-## 1. Business boundaries
-
-Responsible:
-
-- Manual, timed and event triggering;
-- Create an Operation snapshot containing the determined Definition Version;
-- Idempotent submission, state machine, deadline, cancellation and retry strategies;
-- Dependency checking, priority and timing of entering the queue;
-- Attempt, Worker Lease, Heartbeat and fencing token;
-- Operation history and operation result references.
-
-Not responsible for:
-
-- Determine whether the user has final authority;
-- Define Capacity’s total CU amount and fair distribution rules;
-- Convert logical jobs to specific CPU, memory or GPU;
-- Implement type-specific execution logic;
-- Save large-scale data output by Job.
-
-## 2. Authoritative object
+## Authoritative records
 
 ```text
-Trigger(trigger_id, item_id, type, specification, state)
-Operation(operation_id, tenant_id, item_id, trigger_type, idempotency_key, definition_version, capacity_id, state)
-Dependency(operation_id, predecessor_id, condition)
-Attempt(operation_id, attempt_id, worker_id, state, lease_until)
-RetryPolicy(operation_type, max_attempts, backoff, retryable_errors)
+Trigger(tenant_id, trigger_id, item_id, type, specification, state)
+Operation(
+  tenant_id, operation_id, item_id, trigger_type, idempotency_key,
+  definition_version, capacity_id, state
+)
+Dependency(tenant_id, operation_id, predecessor_id, condition)
+Attempt(
+  tenant_id, operation_id, attempt_id, worker_id, state,
+  lease_until, fencing_token
+)
+RetryPolicy(tenant_id, operation_type, max_attempts, backoff, retryable_errors)
 ```
 
-Operation represents a logical intention of the user; Attempt represents an actual attempt by the platform to execute. An Operation can generate multiple Attempts due to Worker crashes.
+One Operation represents the user's request. Each execution, including a retry after a crash, has its own Attempt ID.
 
-## 3. Internal capabilities
+## Internal capabilities
 
-| Competencies | Answered questions |
+| Component | Decision |
 |---|---|
-| Trigger Service | What event should create an Operation? |
-| Operation Service | What is the snapshot and status of this logical operation? |
-| Dependency Scheduler | Are the preconditions met and when can the queue be queued? |
-| Queue Router | Which Workload, Priority and Cell Queue should be entered? |
-| Attempt Manager | Which Worker holds the Lease and is Retry required? |
-| Cancellation Controller | How to pass cancellation signal to Runtime and data layer? |
+| Trigger service | Which event or scheduled instant creates a run? |
+| Operation service | Which definition and budget are pinned? What is the current outcome? |
+| Dependency scheduler | Have all required predecessor Operations completed successfully? |
+| Queue router | Which cell, Workload and priority class should receive admitted work? |
+| Attempt manager | Who holds the current lease? Is another Attempt safe? |
+| Cancellation controller | How does a cancellation reach the runtime and fence new writes? |
 
-The first version can be merged into `Operation and Scheduler Service`. At high scale, split it up according to write mode and availability goals.
+## Scheduling and admission
 
-## 4. Scheduling links
+Persist the run and resolve dependencies before requesting admission. The scheduler owns readiness, the Capacity manager owns the budget and the runtime selects physical resources.
 
 ```mermaid
-flowchart LR
-    T[Trigger] --> O[Create Operation Snapshot]
-    O --> D[Check Dependencies]
-    D --> C[Request Capacity Admission]
-    C -->|ADMIT| Q[Durable Workload Queue]
-    C -->|DELAY| W[Wait and Retry Admission]
-    C -->|REJECT| R[Rejected / Throttled]
-    Q --> A[Create Attempt and Lease]
-    A --> X[Workload Runtime]
+flowchart TB
+    C{Admission} -->|ADMIT| Q[Durable queue]
+    C -->|DELAY| W[Wait with backoff]
+    C -->|THROTTLE| T[Apply lower limit]
+    C -->|REJECT| R[Fail with reason]
+    W -->|before deadline| C
+    T -->|reassess| C
+    Q --> A[Lease Attempt]
+    A --> X[Runtime]
 ```
 
-Scheduler determines "whether the task is ready"; Capacity Manager determines "whether there is a budget now"; Workload Scheduler or Runtime determines "which machine resources are specifically needed".
+Honor the deadline on every loop. A delayed request waits unchanged. A throttled request must respect the new rate or concurrency limit before resubmission. Only a current reservation permits dispatch.
 
-## 5. Main interface
+## API examples
 
 ```http
 POST /items/{itemId}/operations
@@ -76,42 +63,40 @@ POST /attempts/{attemptId}:heartbeat
 POST /attempts/{attemptId}:complete
 ```
 
-Follow the [submission key contract](../01-system-design-mainline/08-from-item-to-operation-define-how-to-become-a-run.md). Within a tenant and trigger type, use `item_id + trigger_id + scheduled_time` for a scheduled run and `item_id + trigger_id + event_id` for an event. Store the key with the Operation so a scheduler restart or redelivery finds the original run.
+Follow the [submission key contract](../01-system-design-mainline/08-from-item-to-operation-define-how-to-become-a-run.md#triggers-and-submission-keys). Within a tenant and trigger type, use `item_id + trigger_id + scheduled_time` for a scheduled run and `item_id + trigger_id + event_id` for an event. Store the key with the Operation so a scheduler restart or redelivery finds the original run.
 
-## 6. Published and consumed events
+## Published and consumed events
 
-release:
+**Publishes:**
 
-- `OperationSubmitted`、`OperationReady`
+- `OperationSubmitted`, `OperationReady`
 - `OperationCancelRequested`
-- `AttemptStarted`、`AttemptFinished`
-- `OperationFinished` with terminal state `SUCCEEDED`, `FAILED`, `CANCELLED` or `EXPIRED`. Capacity releases the reservation and Connection retires the grant. An `AttemptFinished` may still be followed by a retry.
+- `AttemptStarted`, `AttemptFinished`
+- `OperationFinished` with terminal state `SUCCEEDED`, `FAILED`, `CANCELLED` or `EXPIRED`. The Capacity manager releases the reservation and the credential broker retires the grant. An `AttemptFinished` may still be followed by a retry.
 
-Consumption:
+**Consumes:**
 
-- `ItemDefinitionChanged`, `ItemDeleting`
+- `ItemDefinitionChanged`, `ItemDeleting`, `ItemRestored`
 - `TableSnapshotCommitted` from the data plane for snapshot-based triggers
-- `CapacityAdmissionDecided` from Capacity
+- `CapacityAdmissionDecided` with `ADMIT`, `DELAY`, `THROTTLE` or `REJECT`
 - `WorkloadExecutionReported` from the Workload Runtime
 
-The final state of the operation must come from the authoritative state machine and cannot be directly overridden simply by "receiving a Worker success message". Completing the request requires verification of the Attempt and fencing token.
+The scheduler validates the Attempt and fencing token before recording an outcome. A worker's success message alone is not proof of a committed result.
 
-## 7. Cooperation with other domains
+## How domains collaborate
 
-```text
-Access domain: Run is checked when submitting, and sensitive execution is checked again for removal when dequeuing.
-Asset domain: solidified Item and Definition Version
-Capacity domain: Request Admission, receive ADMIT / DELAY / REJECT
-Workload field: execute Attempt, return progress, results and error category
-Connection field: Operation Token is used in exchange for short-term credentials
-Data plane: Operation can be marked as SUCCEEDED only after the output is submitted successfully.
-```
+| Domain | Responsibility |
+|---|---|
+| Access | Authorize submission and recheck current permissions at dispatch. |
+| Asset | Supply the Item and immutable definition version. |
+| Capacity | Return `ADMIT`, `DELAY`, `THROTTLE` or `REJECT` for ready work. |
+| Workload | Execute the Attempt and report progress, output and error category. |
+| Connection | Exchange execution context for scoped, short-lived credentials. |
+| Data plane | Confirm a table commit before the scheduler marks that write `SUCCEEDED`. |
 
-## 8. When will the service be dismantled again?
+## When to split this service
 
-- When Cron and event triggering are very large, tear out the Trigger Service.
-- When the status query QPS is much higher than the scheduled write, remove the Operation Query View.
-- When the number of workers is huge and Heartbeat writes are too high, remove the Attempt/Lease Manager.
-- When DAG dependencies are complex, remove the Workflow Orchestrator; ordinary single jobs do not need to go through the complex DAG engine.
-
-The core principles of this domain are: Operations are created only once, Attempts can be safely retried, and output can only be submitted by the currently valid Attempt.
+- Extract trigger processing when schedule scans or event bursts overwhelm dispatch.
+- Separate a read model when status queries greatly outnumber state transitions.
+- Deploy lease management independently when worker heartbeats dominate writes.
+- Extract workflow orchestration for complex dependency graphs. Keep single jobs on the simpler path.

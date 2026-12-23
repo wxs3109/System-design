@@ -1,6 +1,4 @@
-# Pastebin: The main line of progressive design
-
-> Pressure or failure → Why the current solution fails → Minimum new mechanism → Guarantee obtained → Cost and boundary
+# Pastebin: progressive design
 
 Numbers come from the [README](README.md#3-non-functional-assumptions): peak 1,000 creates/s, 10,000 origin reads/s, max 1 MB, mean 20 KB, ~60 TB/year of content, deletion visible within 5 min, private reads fail-closed.
 
@@ -25,11 +23,11 @@ DELETE /pastes/{id}    → 204
 | Quantity | Calculation | What it decides |
 |---|---|---|
 | Content growth | 100/s avg × 86,400 × 365 × 20 KB ≈ 60 TB/year | Content cannot live in the transactional database's rows |
-| Metadata growth | 3 B/year × 300 B ≈ 1 TB/year | Metadata fits a sharded key-value or relational store comfortably |
+| Metadata growth | 3 billion pastes/year × 300 bytes per paste ≈ 1 TB/year | Metadata fits a sharded key-value or relational store comfortably |
 | Read bandwidth | 10 k/s × 20 KB = 200 MB/s ≈ 1.6 Gbit/s at origin | Large but ordinary; a 1 MB viral paste at 5 k/s alone is 5 GB/s → needs a CDN |
 | Write bandwidth | 1 k/s × 20 KB = 20 MB/s; worst case 1 k/s × 1 MB = 1 GB/s | The API tier must stream bodies, not buffer them in memory; size limit enforced early |
 | Expiry churn | ~70 % of 8.6 M/day expire → ~6 M deletions/day ≈ 70/s | The sweeper is a steady background load, not a nightly batch |
-| ID space | 62^8 ≈ 2.2 × 10^14 vs 3 B/year | Unlisted pastes are guessed with probability ~1.4 × 10^-5 per random guess after a year; with rate limits that is acceptable |
+| ID space | $62^8 \approx 2.2 \times 10^{14}$ vs 3 billion pastes/year | Unlisted pastes are guessed with probability $1.4 \times 10^{-5}$ per random guess after a year; rate-limit lookups and require authentication for sensitive content |
 
 ## 3. Data model
 
@@ -47,7 +45,7 @@ paste_meta (
 acl (paste_id, principal) -- only for PRIVATE shared with named users
 ```
 
-Object storage key: `content/<id>/<random>` — the random suffix keeps keys unguessable even if the bucket listing leaks, and makes a re-upload after a failed create a different object.
+Object storage key: `content/<id>/<random>`. Each new upload attempt gets a fresh suffix. Retries of the same attempt reuse its `content_key`. Keep the bucket private; knowing a key must not grant access.
 
 ## 4. Minimal design
 
@@ -70,20 +68,21 @@ sequenceDiagram
     participant O as Object Storage
     participant M as Metadata Store
     C->>A: POST /pastes
-    A->>M: insert id, status=PENDING
-    A->>O: PUT content/<id>/<rand>
+    A->>M: insert id, content_key, status=PENDING
+    A->>O: PUT bytes at content_key
     O-->>A: ok
-    A->>M: update status=ACTIVE (conditional on PENDING)
+    A->>M: activate only if still PENDING with the same content_key
+    M-->>A: activation committed
     A-->>C: 201 id
 ```
 
-- Crash before the blob PUT: a `PENDING` row with no blob; never visible; a cleaner removes `PENDING` rows older than 1 h.
-- Crash after PUT, before `ACTIVE`: orphan blob + `PENDING` row; same cleaner deletes both.
+- Crash before the blob PUT: the `PENDING` row has no blob and is never visible. After one hour the cleaner can mark it `DELETED` if it is still `PENDING` with the same `content_key`.
+- Crash after PUT, before `ACTIVE`: the same conditional update claims the orphan for cleanup. Delete the blob only if the cleaner wins. If activation wins, leave the blob alone.
 - Readers only show `ACTIVE`.
 
 The simpler order — PUT blob, then insert `ACTIVE` metadata — is also correct and costs one write less; its leftover is an orphan blob with no row, found only by listing the bucket. The `PENDING` row makes orphans discoverable by a metadata query. Details: [Write ordering and orphan cleanup](optional/optional-write-ordering-and-orphan-cleanup.md).
 
-Idempotency: the `(owner_or_ip, Idempotency-Key) → id` record is written with the `PENDING` row; a retry returns the same id and resumes or reports the earlier attempt.
+Idempotency: the `(caller_id, Idempotency-Key) → id` record is written with the `PENDING` row; a retry returns the same id and resumes or reports the earlier attempt.
 
 ### Large uploads
 
@@ -95,19 +94,22 @@ For up to 1 MB the API streams the body to object storage. Beyond that, a separa
 
 - **Metadata cache** (Cache-Aside, TTL 5 min; Negative Cache 60 s). Metadata is tiny; the hot set fits easily.
 - **Content cache** for small hot blobs (≤ 64 KB) in the same distributed cache; larger blobs stream from object storage. Since blobs are immutable, the content cache never needs invalidation — only authorization and deletion decide whether to *serve* it, and those come from metadata.
-- **CDN** for `PUBLIC` pastes only: `Cache-Control: public, max-age=300`. This bound is the 5-minute deletion budget — but only if the origin subtracts the age of the metadata it checked (a 4-minute-old cache entry allows at most `max-age=60`), otherwise metadata-cache staleness and edge staleness add up. A viral 1 MB paste then costs the origin one fetch per edge per 5 min.
-- `UNLISTED`: `Cache-Control: private` — the browser may cache; shared caches may not, because a link leaked to a cache operator should not outlive deletion. (A CDN with signed, short-lived URLs is possible; see the Parking Lot.)
+- **CDN** for `PUBLIC` pastes only: cap `max-age` in seconds at `min(300 − metadata age, expires_at − now)`. Omit the expiry term for a paste that never expires. Four-minute-old metadata leaves at most 60 seconds, not another five minutes. If the budget is exhausted, revalidate before serving and reject expired pastes. Coalesce simultaneous cache misses at each edge to limit origin load.
+- `UNLISTED`: `Cache-Control: private, no-store` — do not cache the response. Recheck visibility on the next request. (A CDN with signed, short-lived URLs is possible; see the [Parking Lot](PARKING-LOT.md#4-unlisted-content-on-the-cdn).)
 - `PRIVATE`: `Cache-Control: no-store`.
 
 ```mermaid
 flowchart TD
     R[GET /pastes/id] --> M{metadata from cache or store}
     M -->|missing / not ACTIVE / expired| N[404]
-    M -->|PRIVATE| Z{authorized?}
+    M -->|Ordinary private| Z{"Authorized?"}
     Z -->|check failed or error| E[503 or 404, never content]
     Z -->|no| N
     Z -->|yes| C[fetch content]
-    M -->|PUBLIC / UNLISTED| C
+    M -->|Ordinary public or unlisted| C
+    M -->|One-time| B{"Authorized and claim won?"}
+    B -->|Yes| C
+    B -->|No| N
     C --> O[200 with Cache-Control by visibility]
 ```
 
@@ -119,8 +121,8 @@ Invariant: private content is fail-closed.
 
 - `PRIVATE` reads require an authenticated principal and an ACL check. If the identity provider or ACL store is unreachable, return `503` — never fall back to "public".
 - The metadata cache may hold visibility for private pastes, but cached content for private pastes is only served after the check, in the same request.
-- `UNLISTED` security is the unguessability of the 8-character random ID. Rate-limit 404s per client and IP, and use Negative Cache so scanning does not reach the store.
-- Object storage is never publicly readable. If the read service hands out direct object URLs for large pastes, they are pre-signed with a short expiry (≤ 5 min) after the visibility check.
+- Anyone with an `UNLISTED` link can read it. Random IDs and rate limits reduce discovery but do not replace authorization. Use `PRIVATE` for sensitive pastes.
+- Keep object storage private. Issue direct URLs only where the contract allows reuse until expiry. Cap their lifetime by the remaining deletion and expiry budget. Proxy private and one-time reads that require a fresh check.
 
 ## 8. Pressure 4 — expiry, deletion and take-down
 
@@ -131,15 +133,15 @@ Invariant: within 5 min, no read path returns the content.
 | Read service | Checks `status` and `expires_at` on every read — expiry is correct immediately, regardless of cleanup |
 | Metadata cache | TTL 5 min, plus delete on owner delete / take-down |
 | Content cache | Only served after a metadata check, so stale bytes are harmless |
-| CDN | `max-age = min(300 − age of the metadata entry used, expires_at − now)` for public, so a stale metadata cache entry and an edge copy cannot stack to ~10 min; purge on delete / take-down for speed |
-| Browser | Public: up to 5 min; unlisted: private cache up to 5 min; private: none |
-| Pre-signed URLs | Expire ≤ 5 min |
+| CDN | `max-age = min(300 − metadata age, expires_at − now)` for public, so a stale metadata cache entry and an edge copy cannot stack to ~10 min; purge on delete / take-down for speed |
+| Browser | Public: remaining freshness budget only; unlisted and private: no storage |
+| Pre-signed URLs | Expire within `min(300 − metadata age, expires_at − now)` seconds. Do not issue a URL if no time remains. |
 
 Physical deletion is a separate, slower process: a sweeper scans `expires_at < now` (index on `expires_at`, ~70 deletions/s), marks rows `DELETED`, deletes blobs, then removes rows after a grace period. Object-storage lifecycle rules can act as a safety net, but cannot read our metadata, so they are not the main mechanism. See [Expiry, delete and burn after reading](optional/optional-expiry-delete-and-burn-after-reading.md).
 
 ### Burn after reading
 
-At most one reader. Use a conditional update as the claim: `UPDATE paste_meta SET status=DELETED WHERE id=? AND status=ACTIVE` — only the reader whose update succeeds gets the content. Cost: the claim happens before the content is delivered, so a network failure after the claim loses the paste. That is the honest trade-off: "at most once", not "exactly once". Burn pastes are never cached anywhere.
+After authorization, use an [atomic burn claim](optional/optional-expiry-delete-and-burn-after-reading.md#5-burn-after-reading) that checks status, expiry and the burn flag. Only the winner reads the blob. If delivery fails after the claim, the paste is lost. This is at-most-once delivery, not guaranteed delivery. Never cache a burn paste.
 
 ## 9. Pressure 5 — abuse
 
@@ -164,7 +166,7 @@ With `encrypted=true`, the client encrypts before upload and puts the key in the
 | Metadata store primary down | Creates fail; reads continue from cache and replicas; private reads that cannot authorize fail-closed | Failover; RPO < 1 min from replication |
 | Auth service down | Public and unlisted reads continue; private reads return 503 | Bulkhead the auth dependency so it cannot slow public reads |
 | Sweeper stopped | Expired pastes still return 404 (read-time check); storage grows | Alert on sweeper lag |
-| CDN purge fails | Public deleted content may be served until max-age (≤ 5 min) | Bound holds by TTL alone |
+| CDN purge fails | Public deleted content may be served until max-age (≤ 5 min) | The remaining freshness budget enforces the bound without a purge |
 
 Background: [Bulkhead, circuit breaker and graceful degradation](../../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/02-bulkhead-circuit-breaker-and-graceful-degradation.md).
 

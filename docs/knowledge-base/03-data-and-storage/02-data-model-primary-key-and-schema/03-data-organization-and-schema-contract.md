@@ -1,26 +1,17 @@
-# Data organization and Schema contract
+# Data organization and schema contracts
 
-After determining the object and key, you also need to decide which facts will only be stored in one copy, which fields will be copied for reading, and how to express status, time and version.
+Once you know the objects and keys, decide who owns each fact, what can be copied for reads and how to interpret state, time and version fields.
 
-## Normalization: Reduce multiple writable facts
+## Normalization and write ownership
 
-The application value of standardization is to allow a fact to have only one authoritative modification position:
+Normalization limits redundant facts and the inconsistencies that arise when several records can change independently. For example, keep account status on the user record and reference the author from each post:
 
 ```text
 User(user_id, account_state, ...)
 Post(post_id, author_id, ...)
 ```
 
-Do not save an author account status that can be modified independently in each post, otherwise when the account is banned, a large number of posts will need to be modified, and only part of the changes may be successful.
-
-Normalization is usually suitable for:
-
-- Facts are updated frequently;
-- Multiple objects share the same fact;
-- Correctness is more important than reducing one read;
-- The set has no reasonable embedding upper bound.
-
-It does not guarantee that queries will be fast; reads across many tables may require joins or multiple fetches.
+Changing account status now takes one authoritative update, not a rewrite of every post that could fail partway through. This works well for shared, frequently updated facts and unbounded collections. Reads may need joins or multiple fetches.
 
 ## Denormalization: Duplicate fields for explicit read paths
 
@@ -32,71 +23,33 @@ FeedItem(
 )
 ```
 
-The home page can do less remote reading, but the price is:
+Copying a small display field can save a remote read on every page. It increases write work and creates a copy that can go stale. Define how edits, deletions and permission changes propagate and how to rebuild the view.
 
-- Increase in writing or derivation work;
-- The copy may be stale;
-- Deletions and permission changes need to be propagated;
-- Reconstruction sources must be preserved.
+Prefer this trade-off for frequent, predictable reads with a clear freshness budget. Do not rely on stale balances or permissions when current values are required. See [derived read models](../../05-general-design-patterns/02-read-scaling-and-derived-read-model/README.md).
 
-Signals suitable for denormalization:
+## Embedding versus references
 
-- There are far more reads than writes;
-- The reading path is fixed and high-frequency;
-- The copy field is smaller;
-- Businesses allow clear freshness windows;
-- Can be reconstructed from authoritative facts.
+- **Embed** small, bounded values that belong to one parent and change with it, such as notification preferences or the shipping address captured on an order.
+- **Reference** records with their own lifecycle, permissions, sorting or pagination, such as a user's posts or a video's playback events. Use references for shared objects and unbounded collections.
 
-Signs of unsuitability: What is copied is the fact that balances, permissions, etc. must be correct immediately, or the system does not have a repair and removal path. The asynchronous maintenance link belongs to `05-General Design Patterns`.
+Even if the application usually reads two records together, consider update frequency, size and contention.
 
-## Embedding or Reference
+## State fields and transitions
 
-### Suitable for Embedding
-
-- Child data only belongs to one parent object;
-- There is a clear upper limit on the total size;
-- Usually read together with the parent object;
-- Requires atomic modification together;
-- Little independent filtering, sorting and authorization.
-
-For example, users can notify preferences in small quantities and have a fixed number of address snapshots in orders.
-
-### Suitable for Reference
-
-- Subdata has an independent life cycle;
-- The collection may grow infinitely;
-- shared by multiple parent objects;
-- Requires independent paging, query or authorization;
-- The update frequency is different from the parent object.
-
-For example, User and Post, Workspace and Item, Video and playback events.
-
-Don't just rely on "read once is faster"; also consider object size, update frequency, and concurrency contention.
-
-## Status field expresses state machine
-
-Multiple Boolean fields are prone to invalid combinations:
-
-```text
-is_paid = true
-is_cancelled = true
-is_refunded = false
-```
-
-When there are clear stages, use a single state with necessary timestamps:
+Independent flags such as `is_held` and `is_expired` can contradict each other. Model mutually exclusive stages as one state. Keep separate state machines for independent processes such as payment and reservation.
 
 ```text
 Reservation(
   reservation_id,
-  state,                 // HELD, CONFIRMED, EXPIRED, CANCELLED
+  state,  // HELD, CONFIRMED, EXPIRED, CANCELLED
   held_at, expires_at, confirmed_at, cancelled_at,
   version
 )
 ```
 
-Status fields express current facts, and timestamps support auditing. Complete history can save state change events if it has business value. For state transfer, concurrency and compensation, see [State Machine, Compensation and Reconciliation](../../02-core-concepts/09-concurrency-control-and-distributed-transactions/04-state-machine-compensation-and-reconciliation.md).
+A state field alone does not enforce legal transitions. Check the expected state and version atomically before updating. Record transition events if an audit requires the full history. See [state machines, compensation and reconciliation](../../02-core-concepts/09-concurrency-control-and-distributed-transactions/04-state-machine-compensation-and-reconciliation.md).
 
-## The time field must explain the semantics
+## Timestamp semantics
 
 | Field | Meaning |
 |---|---|
@@ -104,29 +57,26 @@ Status fields express current facts, and timestamps support auditing. Complete h
 | `occurred_at` | The actual time when the business event occurred |
 | `received_at` | The time when the system received the request or event |
 | `updated_at` | Authoritative record last modified time |
-| `expires_at` | Business Lease or resource expiration time |
-| `deleted_at` | Time to enter Soft Delete state |
+| `expires_at` | Lease or resource expiration time |
+| `deleted_at` | Time of logical deletion |
 
 Sorting also requires a unique tie-breaker:
 
-```text
+```sql
 ORDER BY created_at DESC, post_id DESC
 ```
 
-Clock drift and cursor paging see [Time, Sequence and Unique ID](../../02-core-concepts/10-time-ordering-and-unique-id/).
+See [stable ordering and cursor pagination](../../02-core-concepts/10-time-ordering-and-unique-id/04-stable-ordering-and-cursor-pagination.md) for handling ties across pages.
 
-## Schema version allows old and new code to coexist
+## Schema versions during rolling upgrades
 
-Distributed deployment will not allow all readers and writers to be upgraded at the same time:
+1. Add optional fields or safe defaults.
+2. Deploy readers that understand both formats.
+3. Update writers while preserving compatibility with remaining readers.
+4. Backfill existing records and verify coverage and invariants.
+5. Retire old fields and code only after their consumers are gone.
 
-- New fields will first allow missing or safe default values;
-- The reader first understands the old and new formats;
-- Start writing new fields on the writing end;
-- Backfill history;
-- Stop old fields after verifying coverage;
-- Finally clean up old fields and read paths.
-
-Event and Item Definitions are suitable for explicit saving versions:
+Event schema versions and item definition versions solve different problems:
 
 ```text
 event_type = "PostPublished"
@@ -136,16 +86,16 @@ Item.definition_version = 17
 Operation.definition_version = 16
 ```
 
-Operation saves the version it actually executed to avoid being unable to interpret old results after the Item is updated. For complete migration, see [Schema Evolution and Life Cycle](../09-schema-evolution-and-data-life-cycle/).
+The event version tells a consumer how to decode the payload. An operation records the definition it actually ran, even if the item has since changed. See [schema evolution and data lifecycle](../09-schema-evolution-and-data-life-cycle/README.md).
 
-## Case
+## Schema examples
 
 ### News Feed
 
-- Post is an authoritative Entity and FeedItem is a reconstructable denormalized record;
-- FeedItem can copy small display fields, but cannot replace permissions and delete facts;
-- User does not embed Post list;
-- `created_at + post_id` provides stable paging order.
+- `Post` is authoritative and `FeedItem` is a rebuildable, denormalized record;
+- FeedItem can copy small display fields, but cannot override current permissions or deletion state;
+- The user record does not embed the list of posts;
+- `(created_at, post_id)` gives chronological pages a stable order.
 
 ### Ticket Booking
 
@@ -155,8 +105,8 @@ Reservation(reservation_id, user_id, show_id, state, expires_at)
 Payment(payment_id, reservation_id, provider, provider_payment_id, state)
 ```
 
-- Seat status is expressed in authoritative inventory records;
-- Reservation and Payment have independent life cycles;
+- Inventory records own seat status;
+- Reservations and payments have separate lifecycles;
 - `UNIQUE (provider, provider_payment_id)` identifies one external payment, not the payer, who may make many payments;
 - Reservation uses states instead of conflicting boolean fields.
 
@@ -168,27 +118,15 @@ Operation(tenant_id, item_id, operation_id, definition_version, state, ...)
 Attempt(tenant_id, operation_id, attempt_id, lease_until, fencing_token, ...)
 ```
 
-- Tenant explicitly enters the object;
-- Operation saves the definition version;
-- Attempt saves each execution;
-- Retry without creating a second business operation.
+Each record carries tenant scope. The operation fixes the definition version. A retry creates another attempt for the same operation, not another business request.
 
-## Common mistakes
+## Schema review checklist
 
-- Use arrays to save unbounded collections;
-- Multiple independent modifications to the same authoritative fact;
-- Mistaking snapshots for auto-sync copies;
-- Use multiple Boolean fields to create invalid status combinations;
-- The time field does not describe business semantics;
-- When adding required fields, it is assumed that all readers and writers will be upgraded at the same time.
+- [ ] Identify one authoritative write path for each mutable fact.
+- [ ] Define sources, freshness targets and deletion rules for copied fields.
+- [ ] Bound the size of embedded collections.
+- [ ] Reject invalid state transitions and conflicting updates.
+- [ ] Define timestamp semantics and a stable sort tie-breaker.
+- [ ] Test mixed versions of readers and writers before removing fields.
 
-## Checklist
-
-- [ ] A mutable fact has only a clear authoritative writing location;
-- [ ] Denormalization fields have authoritative source, freshness and deletion rules;
-- [ ] There is an upper limit on the size of the embedded collection;
-- [ ] status excludes invalid combinations;
-- [ ] Time field can support auditing and stable sorting;
-- [ ] Schema update considers the coexistence of old and new readers and writers.
-
-[Return to the table of contents of this section](README.md)
+[Data modeling overview](README.md)

@@ -1,24 +1,24 @@
-# Back-of-the-Envelope template
+# Back-of-the-envelope template
 
-## Enter hypothesis
+## Input assumptions
 
-- User size and activity ratio
-- Number of operations per user per day
-- Read and write ratio and peak factor
-- Single record or object size
-- Data retention period
+- Active users and operations per user per day:
+- Requests per operation, read/write ratio and peak factor:
+- Average and large record or object sizes:
+- Retention period and growth rate:
 
-## Need to calculate
+## Estimates that affect the design
 
-- Average QPS and peak QPS
-- Daily new data and accumulated storage
-- Inbound and outbound bandwidth
-- Cache size and hit rate targets
-- Rough number of services, partitions or disks
+- Average and peak requests per second by path:
+- Daily growth and total retained storage:
+- Ingress, egress and internal bandwidth:
+- Cache working set, hit ratio and miss traffic:
+- Required service instances, partitions and disks:
+- First bottleneck and proposed change:
 
-## Reasonability check
+## Sanity checks
 
-- Are the units unified?
-- Is the average value mistaken for the peak value?
-- Do you differentiate between original data, copies, indexes and metadata?
-- Are key assumptions clearly documented?
+- Are the units consistent, including bits versus bytes?
+- Did I distinguish average rates from sustained peaks and bursts?
+- Did I separate source data, replicas, indexes and metadata?
+- Which [assumptions](../01-Back-of-the-Envelope/README.md#whiteboard-assumptions-versus-measurements) need measurements?

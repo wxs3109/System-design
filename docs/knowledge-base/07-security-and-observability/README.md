@@ -4,18 +4,18 @@ The goal: systems that not only run, but are **protected, measured, diagnosed an
 
 ## A mid-level walkthrough: follow one report request
 
-Use the [daily sales report](../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/10-end-to-end-data-pipeline.md) to practice these decisions. If you arrived from an earlier chapter, read just the relevant row and return to the case.
+Use the [daily sales report](../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/10-end-to-end-data-pipeline.md#opening-the-report) to practice these decisions. If you arrived from an earlier chapter, read just the relevant row and return to the case.
 
 | Earlier design decision | What to explain before moving on |
 |---|---|
 | [API Gateway](../04-Infrastructure-Components/03-api-gateway/README.md) | [Authenticate](01-authentication-and-authorization/01-identities-sessions-and-tokens.md) the caller at entry. [Authorize](01-authentication-and-authorization/04-authorization-models-tenant-isolation-and-audit.md) access to this report in this tenant at the service. Why does a valid token not grant access to every report? |
-| [Data layout](../03-data-and-storage/08-multi-tenant-data-layout/README.md) | [Encrypt](02-encryption-and-key-management/01-encryption-in-transit-and-at-rest.md) the connection and stored data. Which fields must also be [removed or masked](02-encryption-and-key-management/04-data-classification-tokenization-and-masking.md) in diagnostic logs? |
-| [Background task](../05-general-design-patterns/04-long-running-task-submission-and-execution/README.md) | If a refresh stalls, use [metrics and logs](04-logs-metrics-and-tracing/01-signals-what-logs-metrics-and-traces-answer.md) to find the affected queue and [Trace Context](04-logs-metrics-and-tracing/03-distributed-tracing-and-context-propagation.md) to connect the producer and worker. Was the delay in the queue or in execution? |
-| [Availability target](../02-core-concepts/01-availability-reliability-and-scalability/README.md) | A report can open quickly but show yesterday's data. Define a [freshness indicator](05-sli-slo-and-sla/01-choosing-slis-availability-latency-correctness-and-freshness.md), a target and a window. Which missed refreshes warrant [paging the owner](06-alerting-and-incident-response/01-alerting-on-symptoms-and-alert-fatigue.md)? |
+| [Data layout](../03-data-and-storage/08-multi-tenant-data-layout/README.md) | [Encrypt](02-encryption-and-key-management/01-encryption-in-transit-and-at-rest.md) the connection and stored data. Which fields must also be [removed or masked](02-encryption-and-key-management/04-data-classification-tokenization-and-masking.md#5-keeping-sensitive-data-out-of-observability) in diagnostic logs? |
+| [Background task](../05-general-design-patterns/04-long-running-task-submission-and-execution/README.md) | If a refresh stalls, use [metrics and logs](04-logs-metrics-and-tracing/01-signals-what-logs-metrics-and-traces-answer.md) to find the affected queue and [Trace Context](04-logs-metrics-and-tracing/03-distributed-tracing-and-context-propagation.md#3-context-propagation) to connect the producer and worker. Was the delay in the queue or in execution? |
+| [Availability target](../02-core-concepts/01-availability-reliability-and-scalability/README.md) | A report can open quickly but show yesterday's data. Define a [freshness indicator](05-sli-slo-and-sla/01-choosing-slis-availability-latency-correctness-and-freshness.md#freshness-for-asynchronous-systems), a target and a window. Which missed refreshes warrant [paging the owner](06-alerting-and-incident-response/01-alerting-on-symptoms-and-alert-fatigue.md)? |
 
-## Section Navigation
+## Security topics
 
-### 1. [Authentication and Authorization](01-authentication-and-authorization/README.md)
+### [Authentication and Authorization](01-authentication-and-authorization/README.md)
 
 1. [Identities, Sessions and Tokens](01-authentication-and-authorization/01-identities-sessions-and-tokens.md) — principal types, Sessions vs JWT, revocation, API Keys
 2. [OAuth 2.0, OpenID Connect and PKCE](01-authentication-and-authorization/02-oauth2-openid-connect-and-pkce.md) — flows per client, PKCE, Token Exchange, federation
@@ -23,7 +23,7 @@ Use the [daily sales report](../06-case-design/03-platform-system/01-multi-tenan
 4. [Authorization Models, Tenant Isolation and Audit](01-authentication-and-authorization/04-authorization-models-tenant-isolation-and-audit.md) — RBAC/ABAC/ReBAC, PEP/PDP, audit logs
 5. [Case Study and Design Checklist](01-authentication-and-authorization/05-case-study-and-design-checklist.md)
 
-### 2. [Encryption and Key Management](02-encryption-and-key-management/README.md)
+### [Encryption and Key Management](02-encryption-and-key-management/README.md)
 
 1. [Encryption in transit and at rest](02-encryption-and-key-management/01-encryption-in-transit-and-at-rest.md) — TLS 1.3, layers of at-rest encryption, crypto agility
 2. [Envelope Encryption, Key Hierarchy and Rotation](02-encryption-and-key-management/02-envelope-encryption-key-hierarchy-and-rotation.md) — DEK/KEK, KMS, rotation, crypto-shredding, BYOK
@@ -31,27 +31,29 @@ Use the [daily sales report](../06-case-design/03-platform-system/01-multi-tenan
 4. [Data Classification, Tokenization and Masking](02-encryption-and-key-management/04-data-classification-tokenization-and-masking.md) — shadow copies, retention, deletion
 5. [Case Study and Design Checklist](02-encryption-and-key-management/05-case-study-and-design-checklist.md)
 
-### 3. [Abuse Prevention and Rate Limiting](03-abuse-prevention-and-rate-limiting/README.md)
+### [Abuse Prevention and Rate Limiting](03-abuse-prevention-and-rate-limiting/README.md)
 
 1. [Rate Limiting Dimensions, Algorithms and Quotas](03-abuse-prevention-and-rate-limiting/01-rate-limiting-dimensions-algorithms-and-quotas.md)
 2. [Bots, Credential Stuffing, Spam and Fraud](03-abuse-prevention-and-rate-limiting/02-bots-credential-stuffing-spam-and-fraud.md)
 3. [Edge Defence: WAF, DDoS and Origin Protection](03-abuse-prevention-and-rate-limiting/03-edge-defence-waf-ddos-and-origin-protection.md)
 4. [Enforcement, Appeals, Case Study and Checklist](03-abuse-prevention-and-rate-limiting/04-enforcement-appeals-case-study-and-checklist.md) — bans, takedowns and appeal paths
 
-### 4. [Logs, Metrics and Tracing](04-logs-metrics-and-tracing/README.md)
+## Observability and response topics
+
+### [Logs, Metrics and Tracing](04-logs-metrics-and-tracing/README.md)
 
 1. [Signals: What Logs, Metrics and Traces Answer](04-logs-metrics-and-tracing/01-signals-what-logs-metrics-and-traces-answer.md) — RED, USE, business metrics, cardinality
 2. [Structured Logs, Correlation and Sampling](04-logs-metrics-and-tracing/02-structured-logs-correlation-and-sampling.md) — retention, cost and privacy
 3. [Distributed Tracing and Context Propagation](04-logs-metrics-and-tracing/03-distributed-tracing-and-context-propagation.md) — W3C Trace Context, OpenTelemetry, tail sampling
 4. [Telemetry Pipeline, Case Study and Checklist](04-logs-metrics-and-tracing/04-telemetry-pipeline-case-study-and-checklist.md)
 
-### 5. [SLI, SLO and SLA](05-sli-slo-and-sla/README.md)
+### [SLI, SLO and SLA](05-sli-slo-and-sla/README.md)
 
 1. [Choosing SLIs: Availability, Latency, Correctness and Freshness](05-sli-slo-and-sla/01-choosing-slis-availability-latency-correctness-and-freshness.md) — user vs component perspective
 2. [SLO Targets, Error Budgets and Release Decisions](05-sli-slo-and-sla/02-slo-targets-error-budgets-and-release-decisions.md)
 3. [Burn-Rate Alerts, Case Study and Checklist](05-sli-slo-and-sla/03-burn-rate-alerts-case-study-and-checklist.md) — multi-window alarms
 
-### 6. [Alerting and Incident Response](06-alerting-and-incident-response/README.md)
+### [Alerting and Incident Response](06-alerting-and-incident-response/README.md)
 
 1. [Alerting on Symptoms and Alert Fatigue](06-alerting-and-incident-response/01-alerting-on-symptoms-and-alert-fatigue.md)
 2. [On-call, Incident Response and Runbooks](06-alerting-and-incident-response/02-on-call-incident-response-and-runbooks.md) — severity, escalation, rollback, degradation, recovery verification
@@ -59,22 +61,14 @@ Use the [daily sales report](../06-case-design/03-platform-system/01-multi-tenan
 
 ## How the groups connect
 
-```mermaid
-flowchart LR
-  A[1 AuthN / AuthZ] --> B[2 Keys and secrets]
-  A --> C[3 Abuse prevention]
-  A & B & C -- audit, security signals --> D[4 Logs, metrics, traces]
-  D --> E[5 SLI / SLO]
-  E --> F[6 Alerting and incidents]
-  F -- postmortem actions --> A & C & D
-```
+Identity, key management and abuse controls generate audit and operational signals. Logs, metrics and traces help explain those signals. Service objectives determine which user-visible failures warrant a page. After recovery, use the incident findings to improve the controls and the telemetry.
 
 ## Suggested reading paths
 
-- **Interview preparation**: the README of each group, then the case study and checklist articles.
-- **Designing a multi-tenant SaaS**: 1.4 → 2.2 → 2.4 → [Multi-tenant data platform](../06-case-design/03-platform-system/01-multi-tenant-data-platform/README.md).
-- **Running a public API**: 1.1 → 1.2 → 3.1 → [Rate Limiter](../06-case-design/01-common-basic-system/04-rate-limiter/README.md) → 3.3.
-- **Becoming on-call ready**: 4.1 → 5.1 → 5.3 → 6.1 → 6.2.
+- **Interview preparation:** Start with a topic overview, then use its case study and checklist.
+- **Multi-tenant SaaS:** [Authorization Models, Tenant Isolation and Audit](01-authentication-and-authorization/04-authorization-models-tenant-isolation-and-audit.md), [Envelope Encryption, Key Hierarchy and Rotation](02-encryption-and-key-management/02-envelope-encryption-key-hierarchy-and-rotation.md), [Data Classification, Tokenization and Masking](02-encryption-and-key-management/04-data-classification-tokenization-and-masking.md), [Multi-tenant data platform](../06-case-design/03-platform-system/01-multi-tenant-data-platform/README.md).
+- **Public API:** [Identities, Sessions and Tokens](01-authentication-and-authorization/01-identities-sessions-and-tokens.md), [OAuth 2.0, OpenID Connect and PKCE](01-authentication-and-authorization/02-oauth2-openid-connect-and-pkce.md), [Rate Limiting Dimensions, Algorithms and Quotas](03-abuse-prevention-and-rate-limiting/01-rate-limiting-dimensions-algorithms-and-quotas.md), [Edge Defence: WAF, DDoS and Origin Protection](03-abuse-prevention-and-rate-limiting/03-edge-defence-waf-ddos-and-origin-protection.md), [Rate Limiter](../06-case-design/01-common-basic-system/04-rate-limiter/README.md).
+- **On-call preparation:** [Signals: What Logs, Metrics and Traces Answer](04-logs-metrics-and-tracing/01-signals-what-logs-metrics-and-traces-answer.md), [Choosing SLIs: Availability, Latency, Correctness and Freshness](05-sli-slo-and-sla/01-choosing-slis-availability-latency-correctness-and-freshness.md), [Burn-Rate Alerts, Case Study and Checklist](05-sli-slo-and-sla/03-burn-rate-alerts-case-study-and-checklist.md), [Alerting on Symptoms and Alert Fatigue](06-alerting-and-incident-response/01-alerting-on-symptoms-and-alert-fatigue.md), [On-call, Incident Response and Runbooks](06-alerting-and-incident-response/02-on-call-incident-response-and-runbooks.md).
 
 ## Related sections
 

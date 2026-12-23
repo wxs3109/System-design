@@ -35,7 +35,7 @@ The goal is to make the solution simple enough while retaining clear performance
 
 This version does not have real-time long connections. "Thousands of people online at the same time" does not equal thousands of QPS, so the request volume and peak QPS are mainly used to plan capacity.
 
-A set of stateless application instances, plus a relational database, can serve as a starting point for this magnitude. The second edition will first cover data replication and backup; Read Replica and Redis will be left to the third edition.
+Start with stateless API instances and one relational database. Protect writes with [replication and backups](../02-data-reliable-version-news-feed/README.md) before [scaling reads](../03-read-the-extended-version-news-feed/README.md).
 
 ## Scale issues not solved in this version
 
@@ -45,6 +45,6 @@ A set of stateless application instances, plus a relational database, can serve 
 - Pre-generated home page for each user.
 - Recommendation sorting and complex content review.
 
-Subsequent versions handle data reliability, read expansion, asynchronous indexing, pre-generated feeds, Celebrity Account, sharding and production recovery step by step.
+[Later versions](../README.md#how-the-nine-versions-build-on-each-other) cover replication, read scaling, asynchronous indexing, precomputed feeds, hybrid distribution, sharding and recovery.
 
-[Return to the first version directory](README.md)
+[Back to the version guide](README.md)

@@ -1,23 +1,23 @@
-# Design Search and Autocomplete system
+# Designing search and autocomplete
 
 ## Case portrait
 
 | Dimensions | Focus |
 |---|---|
 | Primary Archetype | Distributed Search / Ranking |
-| Core Invariants | Each Search Result must be traceable to a clear Index Version; deletions and permission changes must disappear from all query paths within a specified time |
+| Core invariants | Identify the index version used for each result. Propagate deletions and permission revocations to every query path within the stated deadline. |
 | Quality attribute priority | Relevance → Latency → Availability → Index Freshness |
 | Traffic / Data Shape | Read-heavy, CPU-heavy Query, Query Fan-out, Document Asynchronous Ingestion, and Highly Skewed Popular Query |
 | Failure strategy | When individual Shard times out, results marked as Partial can be returned; index update failure can be replayed; when permissions cannot be confirmed, Fail-closed |
 | Security Boundary | Private Document Authorization, Delete Propagation, Query Log Privacy, Crawl Abuse and Malicious Documents |
-| Key Patterns | Inverted Index、Index Sharding、Scatter-Gather、Ranking、Query Cache、CDC / Event Ingestion |
+| Key Patterns | Inverted Index, Index Sharding, Scatter-Gather, Ranking, Query Cache, CDC / Event Ingestion |
 
 ## Functional boundaries
 
 - Search authorized documents, supporting keyword query, filtering, sorting, paging and Autocomplete.
 - The basic version focuses on on-site search; Web Crawler, advertising, personalized recommendations and complex semantic search will be expanded later.
 
-## Acceptable NFR (Design Assumptions)
+## Service targets and sizing assumptions
 
 - Peak 100,000 Query/s; ordinary keyword query P99 < 300 ms, Autocomplete P99 < 50 ms.
 - Compare index versions on the same queries and human relevance labels. Reject a version if either metric below drops beyond the agreed threshold.
@@ -28,14 +28,14 @@
 
 What is designed here is a complete search application. For reusable Prefix → Top-K components, see also [General Basic System: Search Autocomplete](../../01-common-basic-system/08-search-autocomplete/README.md).
 
-## Core business closed loop
+## End-to-end request flow
 
-1. Source System creates, updates or deletes documents;
-2. Ingestion Pipeline parses, standardizes and generates Index Document;
-3. Indexer writes data to the sharded Inverted Index and publishes a queryable Index Version;
-4. Query Service parses the Query and sends it to the target Shard Fan-out;
-5. Each Shard returns Top-K Candidate, Aggregator Merge and Ranking;
-6. Autocomplete Service returns candidate words from independent Prefix / Suggest Index.
+1. Capture document changes, including deletions and permission updates, from the authoritative source.
+2. Parse each document into searchable fields, access metadata and a source version.
+3. Update the sharded inverted index and publish a queryable version.
+4. Parse each query and fan out to the relevant shards within a deadline.
+5. Filter by permissions, merge shard candidates and rank the results. Mark incomplete results as partial. Do not return private data when authorization is uncertain.
+6. Serve autocomplete from a separate prefix index. Apply the same deletion and permission rules so suggestions cannot reveal hidden documents.
 
 ## Core topics
 
@@ -46,7 +46,7 @@ What is designed here is a complete search application. For reusable Prefix → 
 - Index Freshness, Delete Propagation, Permission Filtering and Source of Truth Reconciliation.
 - Query Cache, Popular Query, Autocomplete Prefix Index, Spelling Correction and Abuse Prevention.
 
-## Minimum data list
+## Essential data and ownership
 
 | Data | Roles | Typical Storage |
 |---|---|---|
@@ -57,7 +57,7 @@ What is designed here is a complete search application. For reusable Prefix → 
 | Index Manifest | Records Shard, Replica and Index Version | Metadata Store |
 | Query Log | Quality Assessment, Capacity and Popular Query Analysis | Event Stream / Analytical Store |
 
-## Key Trade-off
+## Key trade-offs
 
 - Higher Index Freshness increases the cost of ongoing writes, Merge, and Cache Invalidation.
 - Wider Query Fan-out improves Recall and also amplifies Tail Latency and CPU.
@@ -70,7 +70,7 @@ What is designed here is a complete search application. For reusable Prefix → 
 - An Index Shard times out, should it return a Partial Result, the old result, or fail overall?
 - How to verify the old and new indexes and perform Read Cutover safely during Full Reindex?
 
-## Subsequent expansion sequence
+## Design exercises in order
 
 1. API, data model and minimum index for on-site search;
 2. Index Sharding, Query Fan-out, Top-K Merge and Ranking;

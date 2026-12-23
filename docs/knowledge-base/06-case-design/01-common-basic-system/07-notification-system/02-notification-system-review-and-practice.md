@@ -1,6 +1,6 @@
 # Notification System: review and practice
 
-This article adds no new knowledge. Read the [Progressive Design Mainline](01-notification-system-the-main-line-of-progressive-design.md) first, then close it and practice.
+Read the [Progressive design](01-notification-system-the-main-line-of-progressive-design.md) first, then close it and practice.
 
 ## 1. A 45-minute interview walkthrough
 
@@ -26,7 +26,7 @@ Separate queues, worker pools and a reserved provider-capacity share per priorit
 No. A provider timeout is ambiguous. We guarantee one recorded successful hand-off per task via deterministic task IDs and a CAS lease, pass the task ID to providers that support idempotency, and choose per category whether to retry after ambiguity.
 
 **A user unsubscribes during a 20 M campaign. What happens?**
-Preference write publishes an event that invalidates dispatcher caches; TTL 60 s backstop; dispatch re-checks before every send. Tasks already handed off cannot be recalled.
+Invalidate cached preferences on change. Recheck before each send and refresh or defer if the authoritative snapshot may be 60 s old. Do not restart the freshness clock on a delayed fill. Tasks already handed off cannot be recalled.
 
 **The SMS provider is down. Walk me through it.**
 Timeouts and 5xx trip the breaker; `critical` fails over to provider B; `bulk` goes to the delay queue with backoff; expired tasks become `EXPIRED`; after recovery, the delay queue drains at a limited rate and the DLQ is replayed after review.
@@ -61,7 +61,7 @@ At accept time, per-tenant token bucket on requests and on estimated tasks (segm
 | In-app only, real-time | Delivery through a WebSocket gateway; offline users read from an inbox store; presence lookup replaces providers |
 | Only OTP / security | Tiny volume, extreme latency focus; multi-provider and cross-channel fallback dominate; duplicates acceptable |
 | Digest emails | Aggregation window per user; state is "pending items per user"; send once per window |
-| Multi-region | Region-local accept and dispatch; preferences replicated; dedup keyed regionally (see Parking Lot) |
+| Multi-region | Region-local accept and dispatch; preferences replicated; dedup keyed regionally (see [Parking Lot](PARKING-LOT.md)) |
 | Webhooks to customers instead of users | Destination is a customer endpoint; per-endpoint rate limit, signing, retries for days, endpoint disable after failures |
 
 ## 5. Self-check

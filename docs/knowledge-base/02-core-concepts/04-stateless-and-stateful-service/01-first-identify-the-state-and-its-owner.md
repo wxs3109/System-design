@@ -1,75 +1,50 @@
-# First identify the State and its Owner
+# Identifying State and Its Owner
 
-Before discussing "whether this service is stateless", let's honestly list the status. Many seemingly stateless services actually control connections, caches, deduplication keys, or the progress of background tasks; conversely, many stateful services themselves are composed of a set of replaceable computing instances and a persistent log.
+Before calling a service stateless, list what a process holds. Can a replacement reconstruct what it needs from a request, durable records and logs? Distinguish losing performance from losing a business fact.
 
-## 1. State is not just a record in the database
+## What can disappear with an instance?
 
-| Status Category | Example | What happens if lost | Where is it usually placed |
+| State | Example | Consequence of loss | Typical home |
 |---|---|---|---|
-| Authoritative business facts | Orders, balances, Posts, seat attributions | Business errors, or permanent data loss | Fact storage that supports persistence and constraints |
-| Coordination status | Lease, Leader Epoch, Task Owner | Repeated execution, Split Brain, or the whole stuck | Strongly consistent storage, or scheduling library with Fencing |
-| Session State | Login session, shopping cart, idempotent results | Being logged out, repeated side effects, experience regression | Signed Token or shared Session Store |
-| Connection status | Socket, subscription list, sending buffer | Disconnection, short-term missed push or replay | The node where the current connection is located, equipped with a recoverable cursor |
-| Derived State | Search Index, Feed Inbox, Statistical View | Temporarily not found or Stale | Rebuildable storage, and record Source Offset |
-| Cache | Object Cache, configuration snapshots | Back-to-origin is slower; but this should never result in loss of facts | Local Cache or Distributed Cache |
-| Progress status | Consumer Offset, Job Checkpoint | Work is repeated or missed | Broker, task library, or atomic write Checkpoint |
+| Authoritative fact | Balance, post, seat ownership | Incorrect result or permanent loss | Durable database with constraints |
+| Coordination | Lease, leader epoch, task owner | Concurrent writers or stalled work | Coordination store with fencing |
+| Session | Login context | Sign-in required again | Shared session store or signed claims |
+| Connection | Socket, subscriptions, send buffer | Interrupted delivery | Connection host plus a durable resume cursor |
+| Derived view | Search index, feed inbox | Stale or incomplete reads | Rebuildable store with source offsets |
+| Cache | Configuration snapshot | Slower reads | Local or shared cache |
+| Progress | Consumer offset, job checkpoint | Repeated or missed work | Durable checkpoint coordinated with output |
 
-## 2. Assign an authoritative Owner to each status
+## Assign an authority to each fact
 
-A state can have many copies, but there must be a clear authoritative source. Take News Feed as an example:
+In News Feed, the post store owns post content and deletion state. The follow store owns relationships. Feed inboxes and search indexes are derived views, and hot caches are disposable. A missing inbox can be rebuilt from posts, relationships and logs. An inbox cannot reconstruct every post: it contains only entries selected for distribution. That asymmetry determines backup priorities and restore order.
 
-```text
-Post Store = Post fact
-Follow Store = Follow the fact of the relationship
-Feed Inbox = Rebuildable Derived ReadView
-Redis = Disposable Hot Cache
-Search Index = Rebuildable search view
+## When to externalize state
+
+Externalize shared state that must survive restarts, enforce uniqueness, support transactions or provide an audit trail. Keep a socket, request-local calculation or disposable cache local. A partition worker can keep an in-memory index if a durable log or checkpoint makes recovery possible.
+
+Remote access costs a network round trip and adds a dependency. A shared session store may be worth that cost; moving every fine-grained stream update off the worker can destroy locality. Measure access frequency and recovery time.
+
+## Define the state lifecycle
+
+- **Creation:** which operation creates the state, and what commits atomically?
+- **Update:** who can write, and what prevents conflicting changes?
+- **Expiry:** does time or a business transition invalidate the state?
+- **Recovery:** which facts, logs or backups restore it?
+- **Deletion:** what prevents old events or caches from restoring deleted data?
+- **Monitoring:** how are stale data, lost progress or competing owners detected?
+
+For a 30-minute login session, specify whether activity renews the expiry, how revocation reaches other regions and what happens if the store is unavailable. A TTL alone answers none of those questions.
+
+## Operations and attempts
+
+An operation represents one business intent. Each attempt represents one worker execution. Persist both IDs and the committed outcome. A lost heartbeat alone cannot tell the scheduler whether the operation finished.
+
+```mermaid
+flowchart TD
+    O[One operation] --> A[Attempt 1]
+    O --> B[Attempt 2]
+    A --> X[Expired token rejected]
+    B --> Y[Current token commits]
 ```
 
-If the Feed Inbox is lost, you can backfill from Post, Follow, and event logs; but if the Post Store is lost, you cannot deduce the complete facts from the Inbox - there is only the distributed part in the Inbox. This difference directly determines the backup strategy, replication method, RPO and recovery sequence.
-
-## 3. Determine whether it can be externally installed
-
-States suitable for external use usually have these characteristics:
-
-- Multiple Instances need to read or write it;
-- It must still be there after the Instance is restarted;
-- It requires Unique Constraint, Transaction, Version or Audit;
-- Accessing it requires no nanosecond local latency;
-- External storage can be copied, partitioned and backed up on demand.
-
-There is no need for an external state:
-
-- A connection object tied to the TCP/WebSocket life cycle;
-- Local Cache that can be quickly reconstructed from authoritative sources;
-- Intermediate results within a single request;
-- An in-memory index that is exclusive to a Partition Worker and has a persistent log or checkpoint recoverable.
-
-Externals are not free. Accessing the shared Session Store for every request will increase network latency and the load of this dependency; moving fine-grained stream processing state to the remote end may directly destroy data locality. This should be decided based on recovery goals and access frequency, rather than trying to achieve a "stateless" appearance.
-
-## 4. Each state must have a life cycle
-
-Complete these six items for each status:
-
-- **Creation**: which action is generated and whether it is atomic;
-- **Update**: Who can write, how to handle concurrency;
-- **Expiration**: TTL is based on physical time or business status;
-- **Restore**: From which facts, logs or backups to rebuild;
-- **Delete**: After authoritative deletion, how to prevent Cache or old events from resurrecting it;
-- **Observability**: How to know that this state has been Stale, lost, or Split Brain has appeared.
-
-For example: when the login Session is placed in Redis, you cannot just say "Set 30 minutes TTL". It is also necessary to clarify: whether the renewal is sliding, whether Redis is Fail Open or Fail Closed, how to automatically invalidate permissions when revoked, whether they are shared across Regions, and whether multiple Sessions will be generated when the client retries.
-
-## 5. Case: Why Operation and Attempt should be separated
-
-In the data platform, `Operation` represents a user's business intention, and `Attempt` represents a specific execution of a Worker. Worker's memory is a temporary execution state, while Operation/Attempt must be persistent.
-
-```text
-Operation RUNNING
-├─ Attempt 1: Lease expired and the result is invalid
-└─ Attempt 2: Get a higher Fencing Token and submit successfully
-```
-
-If you only store "the task is running" in the Worker memory, once the Worker disappears, the Scheduler will have no way to judge whether it should be retried or has been completed. And if there is no Fencing Token, the restored old Worker may also overwrite the new results - it does not know that its Lease has expired long ago. Can be compared with [Operation and Job scheduling domain](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/02-business-domain-design/05-operation-and-job-scheduling-domain.md).
-
-[Return to the entrance of this chapter](README.md) · [Next section: Stateless Scaling and Session external](02-stateless-scaling-and-session-external.md)
+Install the newer fencing token at the commit store before allowing the replacement to publish. Check that token and commit the result atomically. A late result from the first attempt cannot overwrite the winner. Compare [Operation and Job scheduling domain](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/02-business-domain-design/05-operation-and-job-scheduling-domain.md#authoritative-records).

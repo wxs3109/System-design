@@ -17,38 +17,19 @@ Everything else is a **ticket** (needs attention this week), a **dashboard** sig
 
 ## 3. Symptoms vs causes
 
-| Alert on | Examples | Use as |
+| Response | When to use it | Examples |
 |---|---|---|
-| **Symptoms** (what users feel) | SLO burn rate, journey success rate, latency SLI, business KPI drop (orders/min), freshness SLI | **Pages** |
-| **Causes** (why it might happen) | CPU 90%, one pod restarted, disk 80%, replica lag 5 s, GC pause | Dashboards for diagnosis; tickets if trend-based |
-| **Imminent symptoms** | Disk will be full in 4 h (predictive), certificate expires in 7 days, quota 95% | Pages or tickets depending on lead time |
+| **Page** | Urgent, actionable user impact or imminent irreversible loss | Checkout SLO fast burn, confirmed 60% drop in orders versus last week, critical search freshness breach |
+| **Ticket** | A trend needs action but can wait for working hours | Disk full in five days, certificate expiry in 14 days, 10% of a monthly budget spent in three days |
+| **Dashboard** | A possible cause without evidence of urgent impact | CPU, memory, garbage collection, one pod restart, per-instance latency or replica lag |
 
-Why symptoms: there are many causes but few symptoms. Cause alerts fire when users are fine (CPU 90% with healthy latency), and miss new causes nobody predicted. A symptom alert catches unknown failures; dashboards and traces then find the cause.
-
-```mermaid
-flowchart TB
-  subgraph Page
-    S1[Checkout SLO fast burn]
-    S2[Orders/min 60% below same time last week]
-    S3[Search freshness SLI violated]
-  end
-  subgraph Ticket
-    C1[DB disk forecast full in 5 days]
-    C2[Cert expires in 14 days]
-    C3[Slow SLO burn: 10% budget in 3 days]
-  end
-  subgraph Dashboard_only[Dashboard only]
-    D1[CPU, memory, GC]
-    D2[Single pod restarts]
-    D3[Per-instance latency]
-  end
-```
+CPU at 90% can coexist with healthy latency. Conversely, a broken checkout can leave CPU unchanged. Page on the user symptom and use dashboards and traces to find the cause. Escalate a forecast to a page if the time to intervene is short.
 
 Exceptions where cause-based pages are justified: conditions with no user-visible symptom until it is too late (data durability: backup failures, replication broken; security: audit log pipeline stopped; capacity that runs out abruptly).
 
 ## 4. Alert design details
 
-- **Burn-rate alerts** for SLOs, multi-window (see [Burn-Rate Alerts](../05-sli-slo-and-sla/03-burn-rate-alerts-case-study-and-checklist.md)).
+- **Burn-rate alerts** for SLOs, multi-window (see [Burn-Rate Alerts](../05-sli-slo-and-sla/03-burn-rate-alerts-case-study-and-checklist.md#3-multi-window-multi-burn-rate-alerts)).
 - **Scope**: per region/cell/tenant tier, so a total outage of a small segment is not hidden by the global average.
 - **Duration** (`for: 5m`) avoids flapping; combined with burn-rate windows it is mostly built in.
 - **Grouping and inhibition**: when the region-down alert fires, inhibit per-service alerts in that region; group alerts by incident so one problem is one page.
@@ -61,13 +42,13 @@ Exceptions where cause-based pages are justified: conditions with no user-visibl
 
 Track monthly per team:
 
-| Metric | Healthy |
+| Metric | Example team target |
 |---|---|
-| Pages per on-call shift | ≤ 2 (Google SRE guidance: at most ~2 incidents per 12-hour shift) |
+| Pages per on-call shift | At most two per 12-hour shift |
 | Pages outside business hours | Trending down |
 | Actionable ratio (page led to human action) | > 80% |
 | Pages with no runbook | 0 |
-| Duplicate pages per incident | ~1 |
+| Duplicate pages per incident | 0 |
 | Time to acknowledge | Minutes |
 
 Every page gets a quick review in the weekly on-call handoff: was it actionable? If not, **delete, demote to ticket, tune, or automate**. Deleting alerts must be culturally acceptable — an unused alert is not a safety net, it is noise.
@@ -87,5 +68,3 @@ Restart a stuck consumer, fail over a replica, scale up a pool — automation re
 - Alerts that depend on the failing system (alerting hosted in the same cluster, or relying on logs that stop flowing) → absence-of-data alerts, external probes.
 - "Missing data" treated as healthy: a metric that stops reporting should alert, not silently stay green.
 - Thresholds tuned once and never revisited after traffic doubled.
-
-[Return to the entrance of this chapter](README.md) · [Next section: On-call, Incident Response and Runbooks](02-on-call-incident-response-and-runbooks.md)

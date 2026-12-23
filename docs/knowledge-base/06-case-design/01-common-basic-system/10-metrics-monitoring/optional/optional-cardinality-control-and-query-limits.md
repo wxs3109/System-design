@@ -1,6 +1,6 @@
 # Optional: Cardinality Control and Query Limits
 
-Read on demand. It deepens section 6 and section 7 of the [Progressive Design Mainline](../01-metrics-monitoring-progressive-design-mainline.md).
+Compare [ingestion and cardinality limits](../01-metrics-monitoring-progressive-design-mainline.md#6-pressure-one-tenant-explodes-cardinality) with [long-range query controls](../01-metrics-monitoring-progressive-design-mainline.md#7-pressure-long-range-dashboards-are-slow-and-expensive).
 
 ## 1. Where cardinality comes from
 

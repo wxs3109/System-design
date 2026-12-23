@@ -1,29 +1,19 @@
-# Large Object and Object Storage
+# Large objects and object storage
 
-Pictures, videos, compressed packages and model files are accessed differently from ordinary business lines. Application-level designs usually put binary content into object storage and queryable business metadata into databases.
+Images, videos, archives and model files have different access patterns from ordinary database rows. Store queryable metadata in a database and transfer large byte streams through object storage when their bandwidth, retention or scaling requirements differ.
 
-This section only discusses this data layout and object contract, and does not design the disk, replication or erasure coding inside the object store.
+## When a database blob makes sense
 
-## Why not put it directly into the business database?
+Small, infrequent objects can be simpler to store as binary fields when their bytes must commit atomically with a business row. For a video platform, large streams would also consume database I/O, replication and backup capacity. Direct uploads and byte-range downloads can keep that traffic off application servers.
 
-Large objects usually have these characteristics:
+## Metadata and content
 
-- A single object is large, mainly read in whole blocks or in byte ranges;
-- The content is rarely modified in place after it is written;
-- The total capacity and download bandwidth are much larger than metadata;
-- Requires separate retention, archiving and delivery strategies;
-- The client can upload or download directly without having the application server forward all bytes.
-
-Treating large objects as database BLOBs is not always wrong. It is probably simplest when the objects are small, few in number, and must be committed in a local transaction with the business line. But in video and file platforms, this often leaves database backup, replication, query I/O, and capacity scaling burdened by large byte streams.
-
-## Save the two types of data separately
-
-| Location | Saved content | Typical queries |
+| Location | Contents | Typical operations |
 |---|---|---|
-| Metadata Database | Owner, Status, Visibility, Object Key, Size, Type, Checksum, Version | Enumeration by Business ID, Lists and Permissions Checks |
-| Object Storage | Raw bytes, transcoded results, thumbnails, fragmented files | Get, write, delete or Range Read by Object Key |
+| Metadata database | Owner, status, visibility, key, size, type, checksum and version | Lookup by ID, list by owner, check permissions |
+| Object storage | Source bytes, renditions, thumbnails and segments | Upload, fetch, read a range or delete a version |
 
-`object_key` in the database is a stable reference; temporary upload URLs, download signature URLs, and CDN URLs usually expire and should not be used as permanent business identifiers.
+Persist the object key and version, not a temporary upload or playback URL.
 
 ```text
 MediaAsset
@@ -38,31 +28,26 @@ MediaAsset
   created_at
 ```
 
-Metadata records answer "Who does this object belong to and can it be used?"; object storage answers "Where are these bytes?" Just knowing the Object Key does not equal having read permissions.
+The metadata determines ownership and permitted use. Knowing a storage key does not grant permission to read the bytes.
 
-## Object Storage’s application layer capabilities
+## Object storage capabilities to verify
 
-| Capabilities | What you need to know when designing |
+| Capability | Design question |
 |---|---|
-| Key access | Usually positioned according to the complete Object Key, and does not undertake any business field query |
-| Large capacity and high throughput | Suitable for saving large amounts of immutable bytes; actual latency, throughput, and request quotas depend on product and region |
-| Range Read | You can read only a section of the file, suitable for video playback and breakpoint resume downloading |
-| Metadata / Tag | Suitable for a small number of object attributes and does not replace business databases that can be queried complexly |
-| Versioning | Historical versions can be retained, but will increase capacity and delete management costs |
-| Lifecycle | Can be cold, archived or expired according to rules; recovery time and cost vary with storage tier |
-| Checksum / ETag | Can be used to determine transmission integrity or version; please check the product contract for specific semantics |
-| Signed URL | Allows the client limited access, the application is still responsible for authorization, validity period and revocation policy |
+| Key access | Can the caller retrieve the intended object version by key? |
+| Capacity and throughput | What are the request, bandwidth and size limits? |
+| Range reads | Can playback or a resumed download fetch only the bytes needed? |
+| Tags | Which attributes can be queried without a separate database? |
+| Versioning | How are older versions retained, billed and deleted? |
+| Lifecycle | How long does an archived object take to restore? |
+| Integrity | Which checksum covers the bytes? Do not assume an ETag is a content checksum. |
+| Signed URLs | Who authorizes issuance, what access is granted, when does it expire, and can access be revoked early? If so, how? |
 
-Common products include Amazon S3, Azure Blob Storage, and Google Cloud Storage. Do not infer consistency, coverage, enumeration, and cross-region recovery guarantees based on product category alone; check the public contracts for corresponding products and configurations when selecting.
+Also verify read, overwrite, listing and cross-region recovery behavior for the chosen configuration.
 
-## Objects are best immutable
+## Immutable object versions
 
-When modifying content, first write a new Object Key or a new version, and then let the metadata switch references. This avoids the following problems:
-
-- CDN or client cache continues to save old content with the same name;
-- Process tasks while reading the object being overwritten;
-- The previous version cannot be found when rolling back;
-- It is impossible to determine which version of the input the late task is processing.
+Write new content under a new key or version. Verify it, then conditionally switch the metadata reference. This keeps workers on a known input, avoids reusing stale cache entries when the version is part of the cache key, and permits rollback while the old bytes are retained.
 
 For example:
 
@@ -71,60 +56,51 @@ tenant/42/assets/9f3a/source/v1
 tenant/42/assets/9f3a/hls/720p/build-17/segment-00042.ts
 ```
 
-Paths can help with operation and maintenance positioning, but directory semantics cannot be regarded as the only security boundary. True tenant ownership and permissions should still be determined by authoritative metadata and authorization policies.
+A tenant prefix helps organize objects but does not enforce access control. Check ownership and permissions against authoritative metadata.
 
-## Completion of uploading does not mean that the business is visible
+## Upload completion versus publication
 
-Object writes and database commits are usually not a local transaction, so there must be explicit state:
+An object upload and a database commit are usually separate operations. Model their boundary explicitly:
 
-1. Create `PENDING` metadata and assign Object Key;
-2. The client or service writes the object;
-3. Verify object existence, size and Checksum;
-4. Metadata is switched to `READY`;
-5. Only `READY` objects can be officially referenced by posts, videos or Items.
+1. Create `PENDING` metadata and allocate a key for this upload.
+2. Upload the bytes and capture the exact version.
+3. Verify existence, size and checksum. For a playable asset, also verify the required renditions and manifest.
+4. Change `PENDING` to `READY` only if the metadata still refers to the expected version and publication is allowed.
+5. Serve only authorized requests for `READY` assets. A repeated completion request for the same version must not publish twice.
 
-If the object is written successfully first and the metadata fails to be written later, an orphan object will be generated; if the metadata exists but the object is incomplete, a dangling reference will be generated. Applications should scan for both types of differences and clean up or retry respectively. For details on messages, idempotence and retries of reliable workflows, see [General Design Pattern](../../05-general-design-patterns/).
+A successful upload followed by a failed metadata update can leave unreferenced bytes. An incomplete upload can leave metadata without a usable object. Reconcile pending records and objects, retry recoverable work, and clean up only after checking for active uploads and live references. See [long-running task execution](../../05-general-design-patterns/04-long-running-task-submission-and-execution/README.md).
 
-## Life cycle and deletion
+## Lifecycle and deletion
 
-Each type of object must define at least:
+Define retention periods for originals, derivatives, temporary parts and old versions. Specify which objects may be archived, how quickly they must be restored and when abandoned uploads can be collected.
 
-- How long original content, derivatives and temporary uploads are retained respectively;
-- What content can be transferred to cold storage or archived, and how long it takes to restore it;
-- Whether the deletion is immediately invisible or the physical erasure is completed immediately;
-- How database records, object versions, derivatives, and CDN replicas are deleted together;
-- When are objects that have not been uploaded completed and those that have failed to be processed determined to be orphans;
-- Whether physical removal is prevented by legal retention or audit requirements.
-
-"Invisible to users" and "All physical copies cleared" are two completion points. External API and internal task status should be clearly distinguished.
+Move an asset to `DELETING` to stop new publication and deny new access. Address already issued URLs and cached copies according to the revocation deadline. Track deletion of versions, derived files and cached copies. Mark `DELETED` when the defined cleanup checks pass, recording any legal holds or backup retention separately. Logical invisibility and physical erasure are different milestones.
 
 ## Case: YouTube-style video platform
 
-In [YouTube case](../../06-case-design/02-specific-application-system/05-video-streaming/), it can be divided like this:
+For a [video streaming platform](../../06-case-design/02-specific-application-system/05-video-streaming/), distinguish these records:
 
 | Data | Placement | Role |
 |---|---|---|
 | Video ID, author, title, visibility, processing status | Metadata database | Authoritative business record |
 | Original video | Object storage | Authoritative content object |
-| Different code rates, Manifest, Thumbnail | Object storage | Reconstructible derived products |
+| Renditions, manifests and thumbnails | Object storage | Rebuildable outputs |
 | Playback URL | Generated at runtime | Short-term access capability, not persistent identity |
-| Playback events | Event/analysis storage | Analysis input without blocking video metadata reading |
+| Playback events | Event log or analytical store | Analytics input independent of metadata reads |
 
-When publishing a video, it should not return "playable" immediately because the original object has been uploaded. The status goes to `READY` only if the metadata points to a set of verified playable products.
+A verified source can be ready for transcoding before the video is ready for playback. Track the two states separately.
 
-## Do not expand in this section
+## Related topics
 
-- Node layout, replication, erasure coding and consensus of object storage;
-- Complete reliability links for upload queue, transcoding Worker and Workflow;
-- CDN cache, Purge and multi-CDN strategies: see [Infrastructure Components](../../04-Infrastructure-Components/);
-- Designing S3 itself: see [Object Storage Case](../../06-case-design/01-common-basic-system/05-object-storage/).
+- [CDN and edge delivery](../../04-Infrastructure-Components/05-cdn-and-edge-delivery/README.md)
+- [Object storage system design](../../06-case-design/01-common-basic-system/05-object-storage/README.md)
 
-## Checklist
+## Object storage checklist
 
-- [ ] Binary content and queryable metadata are stored separately;
-- [ ] The Object Key is persisted, not the short-term URL;
-- [ ] Each reference contains information required for version, size and integrity verification;
-- [ ] `PENDING`, `READY`, deletion and other statuses have clear meanings;
-- [ ] can detect dangling references and orphan objects;
-- [ ] defines the life cycle of original objects, derived products and temporary objects;
-- [ ] Permission judgment does not rely on "knowing the URL" or "unguessing the Key".
+- [ ] Justify where bytes and metadata live.
+- [ ] Persist a stable key and version rather than a temporary URL.
+- [ ] Verify the referenced version, size and checksum.
+- [ ] Define upload, publication and deletion transitions.
+- [ ] Detect orphan objects and dangling references.
+- [ ] Set retention rules for originals, derivatives and temporary uploads.
+- [ ] Enforce authorization instead of relying on unguessable keys.

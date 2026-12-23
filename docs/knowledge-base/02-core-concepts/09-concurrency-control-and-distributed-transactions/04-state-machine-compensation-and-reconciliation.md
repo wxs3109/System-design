@@ -1,31 +1,25 @@
 # State Machine, Compensation and Reconciliation
 
-Distributed processes cannot be expressed only with `success: true/false`. Network timeouts, repeated callbacks, and manual processing can create a lot of intermediate states. Explicit state machines are the basis for recovery.
+A Boolean success flag cannot distinguish a declined payment from an unanswered request. Persist intermediate states so recovery can decide what to do after a timeout or late callback.
 
-## 1. Why do we need a state machine?
+## Why do we need a state machine?
 
-The payment request timeout only means that the caller did not receive the result, but does not mean that the payment failed:
+A provider can return a definitive result or leave the payment service unsure whether the charge completed:
 
-```text
-CREATED -> PROCESSING -> SUCCEEDED
-                   |
-                   +-> FAILED
-                   +-> UNKNOWN -> SUCCEEDED / FAILED
+```mermaid
+flowchart LR
+  CREATED --> PROCESSING --> SUCCEEDED
+  PROCESSING --> FAILED
+  PROCESSING --> UNKNOWN
+  UNKNOWN --> SUCCEEDED
+  UNKNOWN --> FAILED
 ```
 
-If the timeout is written directly as `FAILED` and the user is allowed to repay, repeated deductions may occur.
+A timeout leaves the outcome unknown. Marking it `FAILED` and offering a new payment can cause a second charge.
 
-The state machine should define:
+For each transition, specify its actor, preconditions and idempotency key. Distinguish terminal and recoverable states. Define how to handle timeouts, late callbacks and illegal transitions.
 
-- allowed conversions;
-- Who can trigger;
-- Preconditions;
-- Idempotent keys;
-- Timeouts and retries;
-- Final state and recoverable state;
-- How to deal with illegal or late incidents.
-
-## 2. Conditional state transition
+## Conditional state transition
 
 ```sql
 UPDATE payments
@@ -34,81 +28,75 @@ WHERE payment_id = :payment_id
   AND state IN ('PROCESSING', 'UNKNOWN');
 ```
 
-A late `FAILED` callback cannot change the already `SUCCEEDED` state back to failure. State transitions and event logging should be committed in the same transaction.
+Treat this statement as one step in a local transaction. If exactly one row changes, insert balanced ledger entries and a success outbox row, then commit all three changes together. Roll back on error. For zero rows, compare the recorded result with the provider transaction. Guard failure callbacks too, so a late failure cannot overwrite `SUCCEEDED`.
 
-## 3. How to design compensation
+## Designing compensation for each Saga step
 
 Each Saga step defines at least:
 
 | Content | Questions |
 |---|---|
-| Forward action | What should I do normally? |
-| Idempotency key | Does repeated execution produce a second side effect? |
-| Compensation | How to restore business invariants in case of subsequent failure? |
+| Forward action | Which change does the step commit? |
+| Idempotency key | What prevents a retry from repeating the effect? |
+| Compensation | Which action restores the invariant after a later failure? |
 | Retry policy | Which errors are retried and how often? |
 | Terminal failure | Who will handle it after permanent failure? |
-| Audit data | How to prove what happened? |
+| Audit data | What evidence establishes the outcome? |
 
-The compensatory sequence is usually the reverse of the forward steps, but does not necessarily lead to complete restoration. Refunds, cancellations, and apology notices are all new facts.
+Compensate in reverse dependency order where possible. A refund or cancellation creates a new record and may not recover every cost.
 
-## 4. Why is Reconciliation still needed?
+## Reconciliation after missed events
 
-Even with Outbox, retries, and idempotence, this can happen:
+Even with an outbox, retries and idempotent consumers, records can diverge:
 
 - The external system succeeds but the callback is permanently lost;
-- Bug incorrectly marks certain types of events as consumed;
+- A bug marks an event as processed without applying its effect;
 - Manual operations bypass normal processes;
-- After data recovery, the two systems returned to different points in time;
+- Two systems restore to different points in time;
 - Long-term failure exceeds the message retention period.
 
-Reconciliation compares two independent Data Sources:
+Compare independent records at a common cutoff. Queue discrepancies for review or repair and retain evidence of every decision.
 
-```text
-Local Payment Ledger <-> payment channel settlement file
-Post fact table <-> Timeline / FeedItem derived index
-Object Metadata <-> Actual Object List
-```
+| Local record | Comparison source |
+|---|---|
+| Payment ledger | Provider settlement file |
+| Authoritative posts and eligible follow relationships | Timeline and feed entries |
+| Object metadata | Stored object inventory |
 
-Discrepancies are queued for remediation and evidence and audit records are retained.
+## Making reconciliation reliable
 
-## 5. The Reconciliation Job itself must also be reliable
-
-- Incremental scanning based on time windows or shards to avoid frequent full database scans;
-- Use stable cursors and checkpoints;
-- Fix operation idempotence;
-- Speed ​​limit to avoid restoring traffic from overwhelming online services;
-- Record discovery time, discrepancy type, repair results and manual decisions;
-- Support Dry Run and sampling verification.
+- Scan incremental windows or shards with stable cursors and checkpoints.
+- Make repairs idempotent and rate-limit them to protect live traffic.
+- Record discovery time, discrepancy type, repair outcome and manual decisions.
+- Support dry runs and verify a sample before enabling automatic repair.
 
 Case: [News Feed Observability and Recovery](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/12-observability-and-recovery.md).
 
-## 6. The normal path and recovery path must be designed at the same time
+## Payment confirmation and recovery
 
-Take payment as an example:
-
-```text
-Normal path: Create Intent -> Call channel -> Success callback -> Accounting
-Recovery path: call timeout -> query status -> wait for callback -> reconciliation -> manual processing
+```mermaid
+flowchart TD
+    A[Persist intent] --> B[Contact provider]
+    B -->|Confirmed| C[Post ledger entry]
+    B -->|Declined| D[Record failure]
+    B -->|Timeout| E[Mark unknown]
+    E --> F[Query or await callback]
+    F -->|Confirmed| C
+    F -->|Declined| D
+    F -->|Unresolved| G[Reconcile and review]
 ```
 
-An architecture diagram that only draws normal paths is incomplete. You should pick at least one timeout point during the interview to explain:
+Both confirmation paths must share the same idempotent ledger transition. While the outcome is unknown, show a pending status and a query link. Define when reconciliation or manual review takes over and what evidence permits a retry.
 
-1. What is the local status;
-2. Whether it can automatically retry;
-3. How to avoid repeated side effects;
-4. Recovery by event, inquiry or reconciliation;
-5. What users see;
-6. How long does it take for an alarm or manual intervention to occur.
+## Payment recovery metrics
 
-## 7. Monitoring indicators
-
-- Stay time in each state and the oldest unfinished record;
-- `UNKNOWN`, `COMPENSATING`, `MANUAL_REVIEW` quantity;
-- Callback delays, repetition rates and illegal state transitions;
+- Time spent in each state and age of the oldest unfinished operation;
+- Counts of operations in `UNKNOWN`, `COMPENSATING` and `MANUAL_REVIEW` where applicable;
+- Callback latency, duplicate callbacks and invalid transitions;
 - Compensation success rate and number of retries;
-- Reconcile discrepancy rate, discrepancy age and repair backlog;
+- Discrepancy rate, age and repair backlog;
 - The difference between the ledger and external settlement amounts.
 
-## 8. Trade-off
+## The cost of recoverable workflows
 
 State machines, compensation, and reconciliation add table, event, worker, and operational costs, but they turn inevitable partial failures into observable, recoverable business states. For payment, inventory, and customer data platforms, this is more realistic than pursuing one “magic atomic transaction” that covers all systems.

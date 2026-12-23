@@ -6,9 +6,7 @@ Without explicit targets, reliability is negotiated during every incident and ev
 
 ## 2. Setting targets
 
-```text
-SLO: 99.9% of checkout requests succeed, measured at the edge, over a rolling 28-day window
-```
+**Example:** Over a rolling 28-day window, at least 99.9% of valid checkout requests must succeed at the edge. Exclude health checks and demonstrably invalid requests.
 
 Each SLO states: SLI, target, window, measurement point, and exclusions.
 
@@ -16,26 +14,26 @@ How to choose the number:
 
 1. Start from **current performance** over the last months — an SLO far above reality just pages forever; far below hides regressions.
 2. Check **user expectation**: which outage durations produce complaints, churn, revenue loss?
-3. Check **dependency limits**: you cannot exceed the reliability of a hard dependency without redundancy (see [Choosing SLIs](01-choosing-slis-availability-latency-correctness-and-freshness.md) on composition).
+3. Check **dependency limits**: you cannot exceed the reliability of a hard dependency without redundancy (see [Choosing SLIs](01-choosing-slis-availability-latency-correctness-and-freshness.md#4-user-perspective-vs-component-perspective) on composition).
 4. Choose a target that is **achievable and worth defending**; revisit quarterly.
 
-Budget arithmetic for a 30-day window:
+For a separate 30-day example, the outage equivalents assume a time-based SLO or constant valid request volume with no other errors. A request-based budget is spent faster at peak traffic.
 
 | SLO | Error budget | Allowed full-outage time per 30 days |
 |---|---|---|
 | 99% | 1% | 7 h 12 min |
 | 99.5% | 0.5% | 3 h 36 min |
-| 99.9% | 0.1% | 43 min |
+| 99.9% | 0.1% | 43.2 min |
 | 99.95% | 0.05% | 21.6 min |
-| 99.99% | 0.01% | 4.3 min |
+| 99.99% | 0.01% | 4.32 min |
 
 At 99.99%, one bad deploy with 10-minute detection plus rollback consumes more than two months of budget; it requires automated canary analysis and automated rollback, not just "be careful". Each additional nine changes the architecture and process, not just the number.
 
-**100% is the wrong target**: users cannot perceive the difference beyond their own network's reliability, and a 100% target forbids all change.
+A 100% availability target leaves no error budget. Distinguish an availability trade-off from a correctness invariant such as never charging twice.
 
 ## 3. SLO vs SLA
 
-| | SLO | SLA |
+| Dimension | SLO | SLA |
 |---|---|---|
 | Audience | Engineering and product | Customers, legal |
 | Consequence | Internal policy (freeze, prioritization) | Service credits, penalties |
@@ -48,12 +46,11 @@ Keep a gap so you notice and react to SLO breaches before they become SLA breach
 
 The budget is only useful if spending it has agreed consequences. A written policy, signed off by engineering and product leadership:
 
-```mermaid
-flowchart LR
-  A[Budget remaining > 50%] -->|normal| N[Release freely<br/>run experiments, chaos tests]
-  B[Budget 0-50%] -->|caution| C[Extra review for risky changes<br/>prioritize top reliability items]
-  D[Budget exhausted] -->|freeze| F[Only fixes and security patches<br/>reliability work first<br/>until budget recovers]
-```
+| Remaining share of budget | Release policy |
+|---|---|
+| Above 50% | Release normally with standard safeguards. |
+| Above 0% and at most 50% | Require extra review for risky changes and prioritize reliability work. |
+| Zero or below | Freeze routine releases. Allow approved recovery and security fixes until the budget recovers. |
 
 Policy details to agree in advance:
 
@@ -76,7 +73,5 @@ Policy details to agree in advance:
 | SLO set aspirationally | Constantly violated, ignored | Base on reality, improve deliberately |
 | No policy attached | Budget exhausted, releases continue | Written, signed error budget policy |
 | Too many SLOs | Nobody tracks them | 3–5 per service, journey-focused |
-| SLO only reviewed monthly | Budget gone before anyone notices | Burn-rate alerts (next section) |
+| SLO only reviewed monthly | Budget gone before anyone notices | [Multi-window burn-rate alerts](03-burn-rate-alerts-case-study-and-checklist.md#3-multi-window-multi-burn-rate-alerts) |
 | SLA = SLO | Every SLO miss costs money, encourages hiding incidents | Keep margin |
-
-[Previous section: Choosing SLIs: Availability, Latency, Correctness and Freshness](01-choosing-slis-availability-latency-correctness-and-freshness.md) · [Return to the entrance of this chapter](README.md) · [Next section: Burn-Rate Alerts, Case Study and Checklist](03-burn-rate-alerts-case-study-and-checklist.md)

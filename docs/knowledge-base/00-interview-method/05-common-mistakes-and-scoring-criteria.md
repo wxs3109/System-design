@@ -1,248 +1,176 @@
 # Common Mistakes and Scoring Criteria
 
-There is usually no one right answer to a System Design interview. What the interviewer really judges is whether you can continue to make well-founded engineering decisions and explain your ideas clearly when the information is incomplete and time is limited.
+A useful review asks more than whether the diagram looks right. Can you trace each decision to a requirement, explain where it breaks, and adjust it when the interviewer changes an assumption?
 
-Therefore, when reviewing, don’t just ask “Is my architecture diagram correct?”, but also ask:
+## What interviewers evaluate
 
-- Have you grasped the core contradiction of the topic?
-- Is each key decision derived from requirements and orders of magnitude?
-- Do you know where the solution will fail and how to continue evolving?
-- Have you maintained effective collaboration with the interviewer?
+Expectations vary by role. These six dimensions give you a consistent way to compare practice sessions.
 
-## 1. What do interviewers usually evaluate?
-
-The rating scales are not exactly the same for different companies and job levels, but they can usually be summarized into six dimensions.
-
-| Dimensions | What interviewers want to see | Common negative signs |
+| Dimension | Positive evidence | Warning sign |
 | --- | --- | --- |
-| Requirements and scope | Proactively clarify users, core use cases, scale, and non-functional requirements | Start drawing without clarification; keep expanding irrelevant functionality |
-| Structured advancement | Clear stages, ability to control time, and timely summary | Jumping ideas; spending too much time on local details |
-| Technical correctness | Data flow is closed loop, component responsibilities are clear, and the critical path is executable | Only technical terms are listed; the reading and writing paths do not make sense |
-| Capacity and scalability | Use estimates to identify bottlenecks, and expand strategies to match access patterns | Default is "just add machines"; no order of magnitude awareness |
-| Reliability and consistency | Can explain failure behavior, data semantics, and recovery methods | Only talk about normal paths; blindly promise strong consistency and high availability |
-| Weighing and communicating | Comparing alternatives, clarifying reasons for selection, accepting prompts and making adjustments | Treating preferences as conclusions; avoiding costs; not listening to prompts |
+| Requirements and scope | Identify users, core flows, scale and exclusions | Start drawing before agreeing on the problem |
+| Structured communication | Outline the plan, manage time and summarize decisions | Jump between details without finishing a path |
+| Technical correctness | Trace an API call to stored data and back | The proposed keys cannot serve the API |
+| Capacity and scalability | Use estimates to predict the first bottleneck | Assume adding instances fixes every limit |
+| Reliability and consistency | Explain what callers see during failure and recovery | Promise success without defining what survives |
+| Trade-offs and collaboration | Compare alternatives and respond to new constraints | Defend a preference without discussing its costs |
 
-Interviewers generally will not directly reject a candidate just because a certain component is missing. A more serious problem is: there is no causal relationship between components and requirements, or the solution cannot be corrected after contradictions are discovered.
+A missing component matters when its absence breaks a requirement. If the design works without it, explain why you left it out.
 
-## 2. Common mistakes and why points will be deducted
+## Mistakes in framing and modeling
 
-### 1. Start designing without clarifying the requirements
+### Designing before clarifying scope
 
-"Designing YouTube" might focus on uploading and transcoding, video distribution, recommendation systems, or it might focus on metadata storage. If you do everything by default, it will be easy to lose focus later.
+“Design a video platform” could mean transcoding, playback, recommendations or metadata search. Ask about the core actions, read/write ratio, latency and consistency targets. Then narrow the task:
 
-Improvement method: First spend a few minutes to clarify the core use cases, user scale, read-write ratio, latency goals, consistency requirements and parts that are not done, and then reiterate the scope:
+> I’ll cover upload, processing and playback. I’ll define the interface to recommendations but leave the ranking model out of scope.
 
-> This time I gave priority to designing the video upload, processing and playback links; the recommendation algorithm only defines the interface and does not expand the model details.
+### Listing components instead of decisions
 
-### 2. Stack components as soon as they come up
+Start with the smallest architecture that supports the core flow. Before adding a cache, queue or partition, answer three questions:
 
-"Load Balancer + Redis + Kafka + Cassandra + CDN" is not the design. The interviewer will continue to ask: what is cached, why is it asynchronous, what is the Partition Key, what is the Source of Truth, and what to do after Cache Invalidation.
+1. Which requirement fails without it, and under what load?
+2. How does the mechanism address that failure?
+3. What operational cost or new failure mode does it introduce?
 
-Ways to improve: Let’s talk about the minimum viable architecture and main data flow first; introduce new components only when capacity, latency, or reliability goals expose problems. Every time a component is added, three questions can be answered:
+### Disconnecting the API from the data model
 
-1. What specific problem does it solve?
-2. What complexity or new failure modes does it introduce?
-3. Under what conditions will the system fail when it is not used?
+A time-ordered list needs a way to find one user's records in a stable order. A retried create needs a way to recognize the original operation. Trace one write and one read from caller to storage and back, including authorization, errors, asynchronous effects and retries.
 
-### 3. API, data model and architecture are disconnected from each other
+### Estimating without making a decision
 
-For example, the API supports page turning by time cursor, but the storage model cannot efficiently query by user and time; or the interface promises idempotence, but the system does not have idempotent keys and deduplication status.
+Use peak requests per second to check instance capacity, daily bytes and retention to estimate storage, and outbound bandwidth to evaluate a CDN. Compare the busiest key with a single partition's capacity before relying on an average. State the assumptions and units behind each comparison.
 
-Improvement method: Choose a core write path and a core read path, from the client to the persistence layer, and then back to the response. Checks for identity, validation, data changes, asynchronous events, error returns, and retry semantics along the way.
+## Mistakes in failure analysis and trade-offs
 
-### 4. Estimation is only for formality and does not affect decision-making.
+### Covering only the happy path
 
-Once DAUs, QPS, and storage are listed, and the architecture doesn't quote those numbers at all, the estimates lose their usefulness.
+Choose one operation and ask:
 
-How to improve: Only count numbers that can change the design. For example:
+- After a timeout, can the caller safely retry, accept a degraded result or check status?
+- If a consumer crashes after writing but before acknowledging delivery, what prevents duplicate effects?
+- How does the system recover after losing the primary database or an availability zone?
+- What are the [recovery objectives](../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/03-replication-failover-and-disaster-recovery.md)? How much recent data can be lost (RPO), and how long can the service be down (RTO)?
 
-- Peak QPS determines whether a single instance solution is sufficient;
-- Object size and daily increment determine storage level and life cycle strategy;
-- Outbound bandwidth determines whether a CDN must be used;
-- The hotspot ratio determines whether normal caching or hotspot isolation is required.
+### Treating terminology as a guarantee
 
-Numbers do not have to be exact, but the assumptions, units, and magnitudes must be consistent.
+“Eventual consistency” does not specify a freshness target. State the guarantee separately for each operation:
 
-### 5. Only talk about normal paths, not failure paths.
+> We aim to update the public like count within a few seconds. The person who clicked Like must see their own action immediately, so the personal indicator reads the committed relationship rather than inferring it from the count.
 
-Timeouts, duplications, reordering, partial failures, and network partitions are all normal in real distributed systems. Completely ignoring these situations will make the design appear to be at the drawing level.
+### Promising every guarantee at once
 
-How to improve: Choose at least one key link to answer:
+[CAP](../02-core-concepts/03-cap-and-consistency-model/02-cap-partition-and-pacelc.md) asks what happens when replicas cannot communicate. A replica that cannot confirm the latest booking may have to reject a reservation rather than sell a seat twice. A feed can often serve an older ranking instead. State what can be stale, what must be correct, and what becomes unavailable.
 
-- After a dependency times out, should I retry, downgrade or return on failure?
-- Will retrying cause repeated writing?
-- What should I do if the consumer crashes after half of processing?
-- How to recover after the main database or an availability zone fails?
-- What are the [recovery objectives](../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/03-replication-failover-and-disaster-recovery.md)? How much recent data can we afford to lose (RPO), and how long can the service be down (RTO)?
+### Choosing the wrong deep dive
 
-### 6. Use technical terms as answers
+Ten minutes on login leaves little time to explain why a popular author's post might overload feed delivery. Choose one or two constraints specific to the prompt. For object storage, consider durability or resumable uploads rather than a progress bar.
 
-"Use Eventual Consistency", "Do Sharding" and "Use Consistent Hashing" are just directions, not complete decisions. It is also necessary to explain the consistency object and time window, Shard Key, Resharding method, Hotspot, and behavior in case of failure.
+### Omitting the alternative
 
-Improvement method: Add semantics and boundaries after technical nouns. For example:
+State the goal, compare choices, then explain the cost:
 
-> The like count allows for eventual consistency at the second level, but whether the user has liked it must read his or her latest write; therefore, the two types of data adopt different consistency strategies.
+> To reduce feed read latency, I’ll precompute entries for ordinary authors. This increases storage and write amplification. For authors with millions of followers, I’ll merge recent posts at read time instead, at the cost of extra read latency.
 
-### 7. Pursuing unnecessary strong consistency or "never downtime"
+### Running out of time before verification
 
-Demanding strong consistency, high availability, and low latency for every operation leaves a key decision unresolved. [CAP](../02-core-concepts/03-cap-and-consistency-model/02-cap-partition-and-pacelc.md) asks what happens when a network partition prevents replicas from communicating: must a read see the latest completed write, even if that means refusing the read, or can it return stale data to stay available?
+Reserve the last three to five minutes to trace the main flows, check them against the original requirements and name the largest remaining uncertainty. Identify a metric or failure test that would resolve it.
 
-How to improve: Discuss semantics by operation. The tolerance levels for payment deductions, ticket booking, feed sorting, and pageview statistics are not the same. Make it clear which data cannot be wrong, which data can be converged later, and which functions can be temporarily degraded.
+## Mock interview scorecard
 
-### 8. The direction of in-depth exploration has nothing to do with the core of the question.
+Score each dimension from 0 to 4. Record a timestamp and a concrete example for each score in your notes.
 
-Spending ten minutes designing the login system in the News Feed question, or discussing the front-end upload progress bar in detail in the Object Storage question, will take away time from demonstrating core capabilities.
-
-Ways to improve: Choose one or two Deep Dives based on the unique difficulty of the question and confirm with the interviewer. For example, News Feed can drill down to Fan-out and Celebrity Hotspot; S3 can drill down to Metadata Sharding, Durability, and large object uploads.
-
-### 9. No explanation of trade-offs
-
-Giving only one option makes it difficult for people to judge whether it is a choice or just knowing this method.
-
-Improvement method: Use a short "goal-option-choice-cost" structure for key decisions:
-
-> The goal is to reduce feed read latency for the average user. You can use Fan-out on Read or Fan-out on Write. There is more reading and less writing here, so ordinary users use Fan-out on Write; the cost is increased Write Amplification and storage, and celebrity accounts use Fan-out on Read instead.
-
-### 10. Lack of closing and verification
-
-If the time is up and still stays in a certain part, the overall design will appear incomplete.
-
-How to improve: Set aside the last three to five minutes to complete the following actions:
-
-- Restate core data flows and key decisions;
-- Conduct item-by-item acceptance against initial requirements;
-- Identify the biggest risks and next steps;
-- If time permits, add monitoring, security or cost.
-
-## 3. Actionable mock interview scorecard
-
-Each dimension is rated on a scale of $0$ to $4$, for a total score of $24$. Don’t substitute “feels good” for evidence; record what the candidate said at each minute.
-
-| Score | Meaning |
+| Score | Evidence |
 | --- | --- |
-| 0 | Completely missing, or there is a fatal error that cannot be corrected |
-| 1 | Only fragmentary content can be given after the prompt |
-| 2 | Meets the basic requirements, but has shallow coverage, weak reasons, or relies on many tips |
-| 3 | Complete independently, make reasonable derivation, and be able to discuss main boundaries and trade-offs |
-| 4 | Outstanding performance, able to proactively discover hidden problems and promote high-quality and in-depth discussions |
+| 0 | Missing, or a critical error remains unresolved |
+| 1 | Fragments of an answer only after prompting |
+| 2 | Basic coverage with weak justification or frequent hints |
+| 3 | Independent, coherent reasoning with clear trade-offs and limits |
+| 4 | Identifies hidden constraints and tests the decision against them |
 
-### A. Requirements and Scope:__/4
+### Requirements and scope
 
-- Have core users and key use cases been identified?
-- Are functional requirements and non-functional requirements distinguished?
-- Are scale, literacy ratios, and key SLAs clearly defined?
-- Do you actively declare out of scope?
+Score: __/4
 
-### B. Structured promotion and time management: __/4
+- Did I identify the users and their main actions?
+- Did I distinguish features from quality targets?
+- Did I state the scale, read/write ratio, service objectives and exclusions?
 
-- Should we give a roadmap first and then proceed in stages?
-- Is time allocated appropriately between requirements, estimation, API, architecture, drill-down, and closing?
-- Will it be summarized in stages and solicit the interviewer’s opinions on the in-depth direction?
-- Can I return to the main line after being interrupted?
+### Structured communication and time management
 
-### C. Core design and technical correctness: __/4
+Score: __/4
 
-- Are APIs, data models, components and data flows consistent?
-- Can the critical read and write paths be communicated end-to-end?
-- Are component boundaries and responsibilities clear?
-- Are single points of failure and obvious data correctness issues avoided?
+- Did I outline a plan and leave enough time for a deep dive and summary?
+- Did I summarize decisions and invite input before changing focus?
+- Did I return to the main question after interruptions?
 
-### D. Capacity planning and scalability:__/4
+### Technical correctness
 
-- Have adequate but not excessive order-of-magnitude estimates been made?
-- Do estimates actually influence architectural choices?
-- Are hotspots, shards, caches and bandwidth bottlenecks identified?
-- When faced with ten times the traffic, can you point out the location and evolution sequence of the first failure?
+Score: __/4
 
-### E. Reliability, consistency and operation and maintenance: __/4
+- Did the APIs, data model and component responsibilities agree?
+- Could I trace the critical read and write paths end to end?
+- Did I identify single points of failure and protect key invariants?
 
-- Explain Timeout, Retry, Idempotency, Deduplication and Backpressure?
-- Do you choose consistency based on business operations rather than drawing general conclusions?
-- Consider Replication, Failover, Data Recovery and Graceful Degradation?
-- Are key indicators, logs, tracking and alerts presented?
+### Capacity and scalability
 
-### F. Trade-offs, Communication and Technical Leadership: __/4
+Score: __/4
 
-- Are requirements used to support key decisions?
-- Can you compare alternatives and proactively state the costs?
-- Are assumptions clearly expressed and can they be broken down reasonably if they are not understood?
-- Do you listen to prompts, fix mistakes, and keep the conversation collaborative?
+- Did I use estimates to justify specific choices?
+- Did I check hotspots, partition limits, cache capacity and bandwidth?
+- At ten times the traffic, which component would fail first and what would I change?
 
-$$
-\text{Total score}=A+B+C+D+E+F
-$$
+### Reliability, consistency and operations
 
-It is recommended that the scores be used to track your own progress and not be mechanically mapped to the company's employment conclusion. The following practice grading can be used:
+Score: __/4
 
-- $0$–$9$: The main process has not been established yet, priority is given to practicing the fixed answering framework;
-- $10$–$14$: The design can be completed, but there are obvious gaps, and the closed loop must be completed item by item;
-- $15$–$19$: Reach a stable interview level, focusing on improving the quality and trade-offs of in-depth research;
-- $20$–$24$: Overall mature, continue to use unfamiliar questions and follow-up stress tests.
+- Did I explain timeouts, safe retries, deduplication and backpressure?
+- Did I choose consistency guarantees per operation?
+- Did I describe replication, failover, recovery and graceful degradation?
+- Which metrics, logs, traces and alerts would reveal user impact?
 
-A fatal problem should not be obscured by the total score. For example, core data may be missing, duplicate deductions may be paid, critical paths may not be runnable at all, or the candidate may not be able to accept any corrections, all need to be flagged individually.
+### Trade-offs and collaboration
 
-## 4. Focus on different ranks
+Score: __/4
 
-The same set of designs has different expectations under different ranks.
+- Did I compare alternatives and explain their costs against requirements?
+- Did I clarify assumptions and revisit them when challenged?
+- Did I listen to prompts and correct mistakes?
 
-### Intermediate Engineer
+## Interpreting the total
 
-- Ability to clarify main requirements and complete end-to-end design;
-- Master the basic applicable scenarios of commonly used components;
-- Discover bottlenecks and improve reliability with prompts;
-- The data flow and interface semantics are basically correct.
+Add the six scores for a maximum of 24. These are practice targets, not predictions of hiring decisions.
 
-### Senior Engineer
+| Total | Next practice goal |
+| --- | --- |
+| 0–9 | Rehearse a consistent sequence from scope to summary. |
+| 10–14 | Fix the first missing step in a read, write or recovery path. |
+| 15–19 | Defend a difficult trade-off with evidence. |
+| 20–24 | Try an unfamiliar prompt or a mid-interview constraint change. |
 
-- Proactively identify implicit constraints, failure modes and evolution paths;
-- Use order of magnitude and business semantics to make key trade-offs;
-- Ability to choose high-value depth directions instead of average force;
-- Have practical judgment on operability, cost and migration risk.
+Flag critical errors separately. A good total cannot compensate for lost acknowledged writes, duplicate charges, a broken core flow or a refusal to revisit a contradiction.
 
-### Staff and above
+## Expectations by role
 
-- Able to redefine ambiguous problems and establish cross-team boundaries and long-term architectural direction;
-- Differentiate between short-term delivery, scale-up stage and final form;
-- Discuss organizational, compliance, regionalization, cost and platformization implications;
-- Not only design components, but also explain the decision-making mechanism, risk control and implementation sequence.
+- **Intermediate:** clarify the main requirements, choose suitable components, trace a working design and address bottlenecks with guidance.
+- **Senior:** identify hidden constraints and failure modes independently. Show selective depth by spending time on the highest-impact decision. Explain migration risk, cost and operations.
+- **Staff and above:** define ownership across teams and a delivery sequence. Distinguish immediate needs from future scaling, regional, compliance and cost constraints.
 
-The higher the rank, the less depth should be reflected by stacking more technical terms. Higher-level signals are often about identifying a critical problem within complex constraints and solving it with a simple, scalable solution.
+## Review template
 
-## 5. Review template
+Use the [mock interview log](../08-templates-and-review/review-log.md) to record the prompt, time limit, actual time per phase, total score and critical errors. Then capture evidence:
 
-Immediately after each exercise, complete the recording below. The goal of review is not to rewrite the "standard answer", but to find the behavior that is most worth changing next time.
+- Best-supported decision and least-supported decision:
+- Missed requirement or failure scenario:
+- Interviewer prompt and response:
+- First bottleneck at ten times the load:
 
-### Basic information
+Choose one behavior to stop, one to start and one to continue. Use the same rubric for the next few sessions so you can compare results.
 
-- Title:
-- Limited time:
-- Actual phase time: requirements __ / estimation __ / architecture __ / in-depth __ / closing __
-- Total score: __/24
-- Are there any fatal problems:
+## Final minute checklist
 
-### Evidence Record
-
-- The best decision ever made:
-- The most unfounded decision:
-- Missed critical requirements or failure scenarios:
-- Prompts given by the interviewer, and my response:
-- If traffic increases tenfold, where will the current design fail first:
-
-### Only change three things in the next round
-
-1. Stop doing:
-2. Start doing:
-3. Continue:
-
-The next round of practice should deliberately verify these three points, rather than correcting a dozen problems at the same time. Only by retaining the same scoring dimension three times in a row can we judge whether the improvement is stable.
-
-## 6. 60-second self-examination before the end of the interview
-
-- Can all core functions find corresponding paths in the architecture?
-- Does the order of magnitude support the current capacity solution?
-- Are the most important consistency and reliability semantics clearly stated?
-- Is at least one trade-off discussed that really affects the solution?
-- Have the biggest bottlenecks, failure points and evolution directions been pointed out?
-- Did you respond to the original question in one sentence?
-
-A good answer does not need to cover all knowledge points. It needs to let the interviewer clearly see: why the system is designed this way, under what conditions it is effective, at what cost, and how to evolve next.
+- Can I map each core feature to a working path?
+- Do the estimates support the capacity plan?
+- Did I explain the main consistency and reliability guarantees?
+- Did I justify a consequential trade-off and identify the next bottleneck?
+- Can I answer the original question in one sentence?

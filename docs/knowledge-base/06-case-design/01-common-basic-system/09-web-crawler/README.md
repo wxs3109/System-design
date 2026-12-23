@@ -1,12 +1,8 @@
 # Design a Web Crawler
 
-This case trains how to grow a crawler from "a loop that fetches a URL and pushes its links onto a queue" into a distributed crawler whose frontier survives node loss, whose politeness cannot be bypassed by any single host, and whose recrawl policy spends a fixed fetch budget where content actually changes. It is a basic system: search indexing, archiving, price monitoring and ML data teams consume its output.
+Grow a single fetch loop into a distributed frontier that survives node loss, respects host policies and spends its recrawl budget where pages change.
 
-Default path:
-
-1. This article: scope, assumptions, architecture map and completion conditions.
-2. [Progressive Design Mainline](01-web-crawler-the-main-line-of-progressive-design.md).
-3. [Review and Practice](02-web-crawler-review-and-practice.md).
+Start with the assumptions here. Follow the [design walkthrough](01-web-crawler-the-main-line-of-progressive-design.md), then try the [closed-book exercises](02-web-crawler-review-and-practice.md).
 
 Optional: [Frontier internals and politeness scheduling](optional/optional-frontier-and-politeness-scheduling.md), [Deduplication, traps and recrawl](optional/optional-dedup-traps-and-recrawl.md). Parked: [Parking Lot](PARKING-LOT.md).
 
@@ -58,7 +54,7 @@ Out of scope:
 | Corpus | 20 B known URLs in the frontier/URL store; ~50 M high-priority pages targeted for hourly refresh |
 | Page size | 100 KB average HTML uncompressed, ~25 KB compressed; cap 10 MB per response |
 | Hosts | ~200 M hosts; heavy skew (a few million hosts hold most URLs) |
-| Politeness | Default 1 request at a time per host and ≥1 s between requests, unless `robots.txt` `Crawl-delay` or a site agreement says otherwise; `robots.txt` cached ≤ 24 h, and policy updates apply within 10 minutes |
+| Politeness | Default 1 request at a time per host and ≥1 s between requests, unless `robots.txt` `Crawl-delay` or a site agreement says otherwise; `robots.txt` cached ≤ 24 h, and operator policy updates apply within 10 minutes |
 | Durability | ≥ 99.9% of accepted URLs are not silently lost to node failure; failures retried by policy |
 | Freshness | Important pages hourly; ordinary daily to weekly; duplicate-content rate below 1% of stored pages |
 | Isolation | DNS failures, slow hosts, oversized responses and traps are contained with deadlines |
@@ -67,7 +63,7 @@ Out of scope:
 
 | Concept | Meaning |
 |---|---|
-| Canonical URL | Normalized URL (scheme/host lowercase, default port removed, fragment removed, query parameters sorted, known tracking parameters dropped) |
+| Canonical URL | Normalized URL (scheme/host lowercase, default port removed, fragment removed, query order preserved unless a site-specific rule proves it irrelevant, known nonessential tracking and session parameters dropped) |
 | URL record | Canonical URL → host, status, last fetch, next fetch time, priority, content fingerprint, retry count |
 | Host record | Host → next allowed fetch time, error/backoff state, IP; per origin (scheme, host, port) → `robots.txt` rules, expiry and optional crawl delay |
 | Frontier | The set of URLs due for fetching, organized by priority and by host |
@@ -76,40 +72,23 @@ Out of scope:
 ## 5. Target architecture map
 
 ```mermaid
-flowchart LR
-    Seeds --> Ingest[URL ingest: canonicalize, dedup]
-    Ingest --> US[(URL store)]
-    US --> Sched[Recrawl scheduler]
-    Sched --> F[Frontier shards by host]
-    F --> Fetch[Fetchers]
-    Fetch --> DNS[DNS cache]
-    Fetch --> Robots[robots.txt cache]
-    Fetch --> Web[(Web)]
-    Fetch --> Blob[(Object storage)]
-    Fetch --> PQ[Parse queue: content references]
-    PQ --> Parse[Parser and extractor]
+flowchart TB
+    Seeds --> Ingest["URL ingest: canonicalize, dedup"]
+    Ingest --> US[("URL store")]
+    US --> Sched["Recrawl scheduler"]
+    Sched --> F["Frontier shards by host"]
+    F --> Fetch["Fetchers"]
+    Fetch --> DNS["DNS cache"]
+    Robots["robots.txt cache"] -->|policy| Fetch
+    DNS -->|approved destination| Web[("Web")]
+    Fetch --> Blob[("Object storage")]
+    Fetch -->|complete| US
+    US -->|outbox relay| PQ["Parse queue: content references"]
+    PQ --> Parse["Parser and extractor"]
     Blob --> Parse
     Parse --> Ingest
-    Parse --> CD[Content dedup]
-    CD --> Out[Page-fetched events]
-```
-
-Pressure chain:
-
-```text
-Single-process BFS loop
-→ hammering one host
-→ per-host politeness queues
-→ billions of URLs do not fit in memory or one machine
-→ partition by host, persistent frontier
-→ worker crashes lose in-flight URLs
-→ leases and checkpointed frontier
-→ duplicate URLs and duplicate content
-→ canonicalization, seen-set, fingerprints
-→ traps and slow hosts
-→ budgets, deadlines, size caps
-→ fixed budget vs changing web
-→ priority and adaptive recrawl
+    Parse --> CD["Content dedup"]
+    CD --> Out["Page-fetched events"]
 ```
 
 ## 6. Core invariants
@@ -148,15 +127,4 @@ Single-process BFS loop
 - [Batch and streaming pipelines](../../../05-general-design-patterns/07-batch-and-streaming-data-pipeline/README.md)
 - Related cases: [Object Storage](../05-object-storage/README.md), [Job Scheduler](../06-job-scheduler/README.md), [Rate Limiter](../04-rate-limiter/README.md)
 
-## 10. Directory
-
-```text
-README.md
-01-web-crawler-the-main-line-of-progressive-design.md
-02-web-crawler-review-and-practice.md
-optional/
-  optional-frontier-and-politeness-scheduling.md
-  optional-dedup-traps-and-recrawl.md
-PARKING-LOT.md
-REVIEW.md
-```
+For a worked failure analysis, see the [design review](REVIEW.md).

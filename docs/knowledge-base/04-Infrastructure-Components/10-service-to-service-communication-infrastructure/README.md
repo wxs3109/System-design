@@ -2,9 +2,9 @@
 
 Service-to-service calls require protocols, connection management, identity, and traffic policies. Applications can use HTTP/gRPC clients directly or centralize some common capabilities in proxies or a service mesh.
 
-This article discusses only the communication stack's contract, configuration, and failure behavior. For the principles behind deadlines, retries, circuit breakers, and overload protection, see [Core Concepts](../../02-core-concepts/). For composing resilient call chains, see [General Design Patterns](../../05-general-design-patterns/08-resilient-synchronous-call-path/).
+This article discusses only the communication stack's contract, configuration, and failure behavior. For the principles behind deadlines, retries, circuit breakers, and overload protection, see [Core Concepts](../../02-core-concepts/README.md). For an example, see [resilient synchronous calls](../../05-general-design-patterns/08-resilient-synchronous-call-path/README.md).
 
-## 1. Define the Call Contract First
+## Define the Call Contract First
 
 | Item | Question to answer |
 |---|---|
@@ -20,7 +20,7 @@ This article discusses only the communication stack's contract, configuration, a
 
 A framework's ability to send a request does not mean the business contract has been defined.
 
-## 2. Usage-Level Differences Between HTTP/JSON and gRPC
+## Comparing HTTP/JSON with gRPC
 
 | Dimension | HTTP/JSON API | gRPC |
 |---|---|---|
@@ -32,7 +32,7 @@ A framework's ability to send a request does not mean the business contract has 
 
 This table does not imply a universal performance conclusion. Payload, TLS, proxies, serialization, and connection reuse all affect results. Start with client ecosystem, schema management, and call pattern, then validate using the actual workload.
 
-## 3. A Connection Pool Is Also a Capacity Boundary
+## A Connection Pool Is Also a Capacity Boundary
 
 Clients usually reuse connections. Examine:
 
@@ -45,7 +45,7 @@ Clients usually reuse connections. Examine:
 
 A pool that is too small causes queueing; one that is too large may overwhelm the downstream service or exhaust ports. Derive the configuration from instance count, per-instance concurrency, call duration, and downstream capacity.
 
-## 4. Where Proxies and Service Meshes Fit
+## Where Proxies and Service Meshes Fit
 
 Central proxies can provide:
 
@@ -58,7 +58,7 @@ Central proxies can provide:
 
 In a service mesh, a control plane distributes routing and security rules. The proxies that apply them to live traffic form the data plane. A proxy running alongside each service instance is called a sidecar. It adds capabilities but also increases resource use and the complexity of configuration, upgrades, and troubleshooting.
 
-## 5. A Mesh Does Not Understand Business Success
+## A Mesh Does Not Understand Business Success
 
 A proxy usually does not know:
 
@@ -70,7 +70,7 @@ A proxy usually does not know:
 
 Therefore, idempotency keys, business error classification, transaction boundaries, and reconciliation remain application concerns. Before a retry is configured centrally, the API owner must declare which operations are retryable and define the budget.
 
-## 6. A Deadline Must Propagate Through the Call Chain
+## A Deadline Must Propagate Through the Call Chain
 
 If the upstream caller has only a 500 ms budget, each downstream cannot use a one-second timeout. Clients, proxies, and service frameworks should propagate the remaining deadline and reserve budgets for connection setup, individual attempts, and retries.
 
@@ -82,9 +82,9 @@ Verify:
 - whether the business operation may have succeeded after the timeout;
 - which idle and total limits apply to streaming and long polling.
 
-For budgeting methods, see [Latency, Throughput, and Tail Latency](../../02-core-concepts/02-latency-throughput-and-tail-latency/).
+For budgeting methods, see [Latency, Throughput, and Tail Latency](../../02-core-concepts/02-latency-throughput-and-tail-latency/README.md).
 
-## 7. Scope of Traffic Policies
+## Scope of Traffic Policies
 
 | Policy | Direct use | Primary risk |
 |---|---|---|
@@ -97,7 +97,7 @@ For budgeting methods, see [Latency, Throughput, and Tail Latency](../../02-core
 
 Every policy should define matching conditions, scope, duration, and fallback.
 
-## 8. Critical Capacity and Cost Factors
+## Critical Capacity and Cost Factors
 
 - requests per second, concurrent requests, and call size;
 - service-instance, proxy, and connection counts;
@@ -109,7 +109,9 @@ Every policy should define matching conditions, scope, duration, and fallback.
 
 Small per-sidecar overhead becomes significant across many instances. Measure the actual deployment density and traffic.
 
-## 9. Failure Behavior
+## Failure Behavior
+
+When a service call fails, distinguish a broken transport path from a rejected business operation. Check local proxies and shared policies before assuming that the destination is down.
 
 ### Local Proxy Unavailable
 
@@ -131,7 +133,7 @@ The data plane should not block requests while exporting logs or traces. Verify 
 
 An SDK, sidecar, gateway, and load balancer may each retry, creating multiplicative amplification. Critical calls must identify one responsible layer and a total attempt budget.
 
-## 10. When a Service Mesh Is Unnecessary
+## Choosing between a client library and a service mesh
 
 Language SDKs, platform services, and a small number of shared libraries may suffice when:
 
@@ -143,7 +145,7 @@ Language SDKs, platform services, and a small number of shared libraries may suf
 
 Re-evaluate a mesh when consistent cross-language security policies, large-scale certificate rotation, complex traffic management, or uniform service identity becomes necessary.
 
-## 11. Product Forms as Navigation Only
+## Comparing RPC clients, proxies and meshes
 
 | Form | Representative implementations | Verify first |
 |---|---|---|
@@ -154,19 +156,19 @@ Re-evaluate a mesh when consistent cross-language security policies, large-scale
 
 Specific guarantees come from the documentation for the selected version and deployment mode.
 
-## 12. Case Study: Synchronous Order Query
+## Case Study: Synchronous Order Query
 
-An Order Service calls Inventory and Payment:
+An order service queries inventory and payment status:
 
 - the API contract defines stable IDs, error codes, and the remaining deadline;
 - client connection pools limit concurrency to avoid downstream overload;
 - the mesh provides mTLS, endpoint routing, and tracing;
 - only read requests declared safe receive controlled retries;
-- if Payment times out, a proxy retry cannot prove to Order that payment failed; the application must query business status or reconcile.
+- if the payment status query times out, report an unknown status. A missing response is not evidence that payment failed.
 
 Communication infrastructure is responsible for transport and common policies. The service contract still defines business outcomes.
 
-## 13. Checklist
+## Checklist
 
 - [ ] Defined protocol, schema, error codes, deadline, and size limits.
 - [ ] Derived connection-pool and concurrency limits from total instance count and downstream capacity.

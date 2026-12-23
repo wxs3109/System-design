@@ -1,16 +1,10 @@
 # Metrics Monitoring: Case Review
 
-## Conclusion
+## Test the guarantee
 
-The case grew from a short outline into a pressure-driven main line. The original decisions are kept: no unbounded cardinality, accepted data queryable by tenant and time range, deduplicated and auditable alert transitions, 15 days raw and 13 months downsampled, 10M samples/s, query P99 < 2 s, alert P99 < 30 s, 99.99% ingest availability, and an independent dead-man signal.
+A tenant adds a unique request ID to every sample. Check new-series rejection and head memory, then verify that alert evaluation still meets its deadline. An independent heartbeat receiver must notice if the entire platform stops.
 
-Default path:
-
-```text
-README → 01 Progressive Design Mainline → 02 Review and Practice → stop
-```
-
-## What stays in the core
+## Design checks
 
 - Series identity and cardinality as the dominant cost.
 - Series-hash sharding with RF3 and write quorum; WAL and object-storage blocks.
@@ -19,13 +13,13 @@ README → 01 Progressive Design Mainline → 02 Review and Practice → stop
 - Separate alert evaluation path, alert state machine, duplicate-tolerant HA alert manager.
 - Dead-man switch outside the platform.
 
-## What moved out
+## Related trade-offs
 
 - Encoding details (delta-of-delta, XOR, chunk layout) → [optional storage encoding](optional/optional-storage-encoding-and-downsampling.md).
 - Limit tables and query cost control → [optional cardinality control](optional/optional-cardinality-control-and-query-limits.md).
 - Global view, streaming aggregation, logs/traces, anomaly detection → [Parking Lot](PARKING-LOT.md).
 
-## Numbers to keep consistent
+## Capacity assumptions
 
 | Number | Value |
 |---|---|
@@ -38,4 +32,13 @@ README → 01 Progressive Design Mainline → 02 Review and Practice → stop
 
 ## Known uncertainties
 
-Per-series memory and bytes-per-sample vary by implementation and label size; they are planning numbers. The alert manager's "usually exactly once" depends on gossip and staggering, not a consensus protocol.
+Per-series memory and bytes-per-sample vary by implementation and label size; they are planning numbers. Gossip and staggered sends reduce duplicate notifications but cannot eliminate them during a partition.
+
+## Further practice
+
+- [Case assumptions](README.md)
+- [Design walkthrough](01-metrics-monitoring-progressive-design-mainline.md)
+- [Review and practice](02-metrics-monitoring-review-and-practice.md)
+- [Cardinality Control and Query Limits](optional/optional-cardinality-control-and-query-limits.md)
+- [Storage Encoding and Downsampling](optional/optional-storage-encoding-and-downsampling.md)
+- [When to extend the design](PARKING-LOT.md)

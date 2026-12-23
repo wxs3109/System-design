@@ -1,24 +1,21 @@
-# Why unified WRITE fails
+# When fan-out on write becomes too expensive
 
-## Fifth Edition of Write Amplification
+## Write amplification with uniform fan-out
 
 A post by an average author with 500 followers generates about 500 FeedItems. A post by a celebrity with 100 million followers may generate 100 million logical writes.
 
-This leaves a small number of authors in charge:
+A small number of authors then dominate:
 
-- Queue backlog；
+- Queue backlog;
 - FeedItem writing cost;
-- Distribution Freshness (data visibility delay) P99;
-- Invalid copy count for inactive followers.
+- Distribution Freshness P99;
+- Writes wasted on inactive followers.
 
 ## Trigger criteria
 
 Count followers who will actually receive a FeedItem. Version 05 writes to all eligible followers, including inactive ones. Compare like units:
 
-```text
-writes per post   ≈ recipient count
-writes per minute ≈ writes per post × posts per minute
-```
+With $f$ eligible followers and $p$ posts per minute, each post costs about $f$ writes. The sustained rate is $f \times p$ writes per minute.
 
 For example, 500,000 recipients and 4 posts/minute mean 500,000 writes per post but 2 million writes/minute. That fits a one-million-write per-post budget yet exceeds an allocation of 1.5 million writes/minute. Switch the author to READ if either budget is exceeded or the oldest queued job is missing its freshness target.
 
@@ -33,4 +30,4 @@ Use different thresholds for entry and exit to avoid frequent switching at criti
 
 READ saves writing, but increases fan-in when reading, so it is only used by authors whose distribution costs are particularly high.
 
-[Return to the sixth edition directory](README.md)
+[Back to the version guide](README.md)

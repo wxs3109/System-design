@@ -1,8 +1,8 @@
-# Feed assembly, notification and counting
+# Feed assembly, notifications and counters
 
 ## FeedItem does not copy media
 
-Version 8 FeedItem continues to save only Post ID, Author, Sort Time, and Distribution metadata. Don't copy the full Media URL, count and author information to millions of FeedItems:
+As in version 08, each FeedItem keeps the post and author IDs, `follow_id`, ordering and distribution metadata. Fetch media URLs, counts and author profiles separately rather than copying them into millions of FeedItems:
 
 - Video status and thumbnail will change;
 - Count high-frequency changes;
@@ -11,14 +11,16 @@ Version 8 FeedItem continues to save only Post ID, Author, Sort Time, and Distri
 
 ## Hydration process
 
-```text
-Feed candidates
-→ Batch Post
-→ Batch Author
-→ Batch Media Metadata
-→ Batch Counts
-  → Visibility / Policy Filter
-  → Response
+```mermaid
+flowchart TD
+    C["Feed candidates"] --> P["Batch-load posts"]
+    P --> A["Authors"]
+    P --> M["Media metadata"]
+    P --> N["Counts"]
+    A --> F["Apply visibility policy"]
+    M --> F
+    N --> F
+    F --> R["Response"]
 ```
 
 Feed Query Service uses request-scoped DataLoader or batch RPC to avoid N+1 calls for 20 Posts.
@@ -44,7 +46,7 @@ Like, Reply, Repost, Quote, and Mention publish an InteractionEvent after the fa
 
 | Consumer | Results |
 |---|---|
-| Counter Worker | Update impression count |
+| Counter Worker | Update the relevant interaction count |
 | Notification Worker | Create and push notifications |
 | Feed Distribution | Repost/Quote into candidate feed |
 | Search Indexer | Update searchable documents and interaction signals |
@@ -58,13 +60,11 @@ High frequency counting should not lock the Post main row. Counter Store is shar
 (post_id, counter_type, stripe_id) → count
 ```
 
-Aggregate a small amount of Stripe when reading, and Compact periodically in the background. The Like fact is written successfully and the Counter is updated using Eventual Consistency; canceling the Like produces the opposite increment.
-
-Counting events requires `event_id`, `entity_version` or deduplicated records. Otherwise, Queue re-rolling will count one Like twice.
+Sum the stripes on read and compact them periodically. A like increments the derived count; removing it decrements the count. Deduplicate by `event_id` and apply changes atomically with the deduplication record so redelivery does not count a like twice.
 
 ## View Count
 
-Views cannot be returned once by the feed API and then +1ed directly: prefetching, bots, and swiping all create noise. The client sends ViewEvent after reaching the visible area and dwell time defined by the product.
+Returning a post in the feed does not count as a view: prefetching, bots, and swiping all create noise. The client sends ViewEvent after reaching the visible area and dwell time defined by the product.
 
 View pipeline performs sampling, anti-cheating, deduplication and streaming aggregation. Exact raw events go into analytics storage, and the feed displays an approximate count.
 
@@ -74,6 +74,6 @@ View pipeline performs sampling, anti-cheating, deduplication and streaming aggr
 - Multiple users' short-term Likes can be aggregated into one "X and other people liked your post".
 - A reverse notification is usually not sent when the user cancels the Like.
 - Blocked/mute or invisible Posts should not leak notification content.
-- Notify consumers by event_id idempotent.
+- Deduplicate notifications by event ID.
 
-[Return to the ninth edition directory](README.md)
+[Back to the version guide](README.md)

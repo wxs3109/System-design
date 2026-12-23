@@ -1,33 +1,33 @@
-# From Load Contract to Concurrency, Capacity and Bottleneck
+# Estimating Concurrency, Capacity and Bottlenecks from Load
 
-This section will not teach you the complete estimation process of "DAU divided by seconds per day". [Back-of-the-Envelope](../../01-Back-of-the-Envelope/) has produced peak QPS, request bytes, working set, growth and fault margin, etc. **Load Contract**; these inputs are consumed here to determine Concurrency, Resource Saturation, Bottleneck and Safe Operating Zone.
+Start with the [back-of-the-envelope estimates](../../01-Back-of-the-Envelope/README.md): peak QPS, request sizes, working set, growth and failure margin. Use these inputs to identify the resource that limits safe throughput.
 
-The purpose of capacity analysis is not to guess an exact number of machines, but to identify upgrade signals that dominate resources and solutions. The number of registered users is usually not the direct load, active behavior and data distribution are. A short calculation example is reserved below, which is only used to demonstrate how the inlet traffic is amplified by the internal fan-out. The estimation arithmetic itself is not the focus of this section.
+Active behavior and traffic distribution matter more than registered user count. Estimate how many internal operations a single incoming request triggers before sizing the service.
 
 ## Write the workload model first
 
-At least make it clear:
+Collect the inputs that determine peak work and failure margin:
 
 | Dimensions | Required inputs | What will be affected |
 |---|---|---|
-| User behavior | DAU, daily operations per person, read-write ratio | Average request volume |
-| Time distribution | Peak coefficients, activity spikes, periodic tasks | Peak capacity and queuing |
-| Request cost | Request/response size, per fan-out, CPU time | Bandwidth, CPU, downstream calls |
+| User behavior | DAU, daily operations per person, read/write ratio | Average request volume |
+| Time distribution | Peak-to-average ratio, bursts, periodic jobs | Peak capacity and queueing |
+| Request cost | Request and response sizes, calls per request, CPU time | Bandwidth, CPU, downstream calls |
 | Data distribution | Hot keys, large tenants, large objects, shard skew | Single shard bottleneck |
-| Data lifecycle | New increments, retention periods, replicas, indexes and compression ratios | Storage capacity and background maintenance |
-| Failure conditions | Single instance/single zone offline, cache invalidation, dependency slowdown | Safety capacity and downgrade |
+| Data lifecycle | Daily growth, retention, replication, indexes and compression | Storage and maintenance work |
+| Failure conditions | Instance or zone loss, cache invalidation, dependency slowdown | Safe capacity and degradation policy |
 
-For example, 30 million DAU, each person reads the feed 20 times per day:
+Suppose 30 million daily active users each read the feed 20 times a day. Average incoming QPS is:
 
 $$
 QPS_{avg}=\frac{3\times 10^7\times 20}{86{,}400} \approx 6{,}944
 $$
 
-If the peak factor is 4, the inlet peak is about 28,000 QPS. This result is still just a starting point: a feed may read 20 objects in a single request, while a post may generate hundreds of derived writes. The internal work amplification must continue to be calculated.
+A peak factor of four gives about 28,000 incoming requests/s. Reading 20 objects per feed or distributing one post to hundreds of followers can multiply the internal work.
 
-## Calculate the number of requests and the number of bytes at the same time
+## Estimate requests and bytes together
 
-At 28,000 requests/s with an average response of 80 KiB, convert [binary size units](../../01-Back-of-the-Envelope/01-commonly-used-orders-of-magnitude-and-unit-conversions.md) to bytes before calculating network bandwidth:
+At 28,000 requests/s with an average response of 80 KiB, convert [binary size units](../../01-Back-of-the-Envelope/01-commonly-used-orders-of-magnitude-and-unit-conversions.md#decimal-and-binary-units) to bytes before calculating network bandwidth:
 
 $$
 B_{out}=28{,}000\times80\times1{,}024\text{ B/s}=2{,}293{,}760{,}000\text{ B/s}\approx2.14\text{ GiB/s}
@@ -35,18 +35,18 @@ $$
 
 Network rates use decimal gigabits. Multiply bytes by 8 and divide by $10^9$ to get **18.35 Gbit/s** of payload before protocol overhead.
 
-In turn, small requests may be dominated by TLS, serialized, or random IOPS. Each key component is estimated separately:
+Small requests may instead be limited by TLS, serialization or random I/O. Estimate these quantities for each component:
 
 - Logical QPS and physical operation amplification;
 - Average and P99 bytes;
-- CPU-seconds/s；
+- CPU-seconds/s;
 - Database IOPS, number of scanned rows and number of connections;
 - Network bandwidth and new connection rate;
-- Memory Working Set and Cache Hit Ratio.
+- Memory working set and cache hit rate.
 
-## Little’s Law: Push concurrency from rate
+## Estimating concurrency with Little’s law
 
-In a stable system, the average in-transit quantity $L$, the average arrival rate $\lambda$ and the average stay time $W$ satisfy:
+In a stable system, mean concurrency $L$, arrival rate $\lambda$ and mean time in the system $W$ satisfy:
 
 $$
 L=\lambda W
@@ -58,29 +58,29 @@ $$
 20{,}000\times0.2=4{,}000
 $$
 
-If end-to-end latency rises to 1 s at the same throughput, approximately 20,000 request slots will be occupied. Exhausting connections, memory, and threads first exacerbates queuing, which is why slow dependencies can bring down upstream.
+At the same throughput and one second of mean latency, about 20,000 requests would be in flight. A slow dependency can exhaust upstream memory, connections or worker threads and cause further queueing.
 
-Little's law requires approximate stability within the observation window; when the queue continues to grow, the input rate and completion rate are not equal, and it cannot be used to cover up overload. Capacity protection should also not only configure concurrency by average latency, but also combine tails, maximum request sizes, and acceptable memory limits.
+Use matching boundaries and a stable measurement window. When a queue grows continuously, arrivals outpace completions. Do not use an average concurrency estimate as a hard limit without checking tail latency, request sizes and memory.
 
-## What happens after saturation point
+## What happens after saturation?
 
-When the system is under low load, increasing Concurrency usually improves Throughput; after a resource approaches Saturation, new requests start queuing. Throughput tends to a plateau and Response Time rises rapidly. Continuing to pressurize may cause the effective throughput to decrease due to Context Switch, GC, Lock Contention, Cache Thrashing and Timeout Retry.
+At low load, more concurrency can improve throughput. Near saturation, requests queue and latency rises. Beyond the throughput plateau, context switching, garbage collection, contention, cache churn and retries can reduce useful throughput.
 
-Therefore "5000 QPS per machine at 100% CPU" is not a safe capacity. The inflection point that still meets P99, error rate, and resource margin should be selected from the stress test curve. For example, a single machine meets SLO at 3000 QPS, and it is regarded as the service capacity.
+A node reaching 5,000 QPS at 100% CPU may already miss its SLO. If the load test shows that 3,000 QPS is the highest rate meeting p99, error and headroom targets, use 3,000 as safe capacity.
 
-## Calculate the number of instances and fault margin
+## Sizing the fleet for peak load and failure
 
-Calculate each constraint separately and take the maximum value:
+For evenly distributed work, compare peak QPS, bandwidth $B$ and concurrency $C$ with the safe per-node limits. Round up the largest requirement and validate the combined workload:
 
 $$
-N_{steady}=\max\left(
+N_{steady}=\left\lceil\max\left(
 \frac{QPS_{peak}}{QPS_{safe,node}},
 \frac{B_{peak}}{B_{safe,node}},
 \frac{C_{peak}}{C_{safe,node}}
-\right)
+\right)\right\rceil
 $$
 
-If any availability zone is required to continue to carry the peak value after a failure, it must be verified based on the remaining availability zone capacity, rather than simply multiplying by a fuzzy 20% margin. For example, if 3 zones are deployed evenly, only $2/3$ of capacity will be left after losing 1 zone; when healthy, each zone cannot reach 80% for a long time. Also consider scaling startup time, Connection Draining, and dependency quotas.
+To survive one zone failure, check capacity in the remaining zones. With three equally sized zones, only two thirds of capacity remains after losing one. Running at 80% across all three leaves insufficient headroom. Include startup time, connection draining and dependency quotas.
 
 ## Find bottlenecks instead of just adding application instances
 
@@ -89,26 +89,24 @@ The throughput cap is determined by the necessary resources that are saturated f
 | Phenomenon | Possible bottleneck | Verify first |
 |---|---|---|
 | High CPU, throughput grows nearly linearly with instances | Computation or serialization | Profile, CPU time per route |
-| Not high CPU but requests are queued | Connection pool, lock, thread pool or downstream quota | Wait time, pool utilization, lock contention |
-| Overall OK but single shard P99 high | Hot key or shard skew | QPS/bytes/queue per shard |
-| Database crash after cache hit drop | Insufficient Origin Capacity | Miss QPS, Request Coalescing, DB Safe Utilization Threshold |
-| The larger the batch, the higher the throughput but the P99 worsens | Waiting for the batch or large request to block | batch wait, processing time, size distribution |
+| Low CPU but growing queues | Connection pool, lock, thread pool or downstream quota | Pool wait time, utilization and lock contention |
+| High p99 on one shard despite healthy averages | Hot key or skew | Requests, bytes and queue depth per shard |
+| Database overload after a drop in cache hit rate | Insufficient origin capacity | Miss rate, request coalescing and safe database throughput |
+| Larger batches improve throughput but worsen p99 | Batch formation delay or head-of-line blocking | Batch wait, processing time and size distribution |
 | DB becomes slower after adding application instances | Connection and query amplification | Total number of connections, slow queries, IOPS |
 
-Horizontal scaling is only effective when work can be distributed and there is room for shared dependencies. Strong global locks, single leader, hot sharding, and downstream fixed quotas will not disappear automatically due to the addition of front-end instances.
+Adding front ends helps only when requests can spread out and shared dependencies have headroom. A global lock, single writer, hot shard or fixed downstream quota can still cap throughput.
 
-## The cost also belongs to the capacity contract
+## Compare cost per unit of work
 
-When both scenarios meet the SLO, the cost per unit of work should be compared, such as cost per million requests, per GB processed, or per minute of video. Over-replication, low-hit caching, and unbounded precomputation can cost expensive resources for little gain.
+Compare designs that meet the SLO by cost per million requests, gigabyte processed or minute of video. Extra replicas, rarely used caches and unbounded precomputation can cost more than they save.
 
-## When to evolve
+## Signals that justify a redesign
 
-Instead of triggering a transformation with "the user has reached a certain integer", use an observable signal:
+Use measured pressure rather than a round number of registered users to trigger a redesign:
 
-- The peak safety capacity continues to exceed 60% to 70%, and the expansion time is too late to absorb the forecast growth;
-- P99 has an obvious inflection point when the load increases;
+- Peak load is approaching safe capacity faster than new resources can come online;
+- Tail latency rises sharply as load increases;
 - A single shard or a single tenant is approaching the physical limit;
-- Unable to maintain core SLO in case of cache failure or single zone failure;
+- The service misses its core SLO when a cache or zone fails;
 - Cost per request worsens as traffic grows.
-
-[Previous section: Indicator caliber](01-metrics-definition-and-correct-measurement.md) · [Next section: Delay budget](03-latency-budget-deadline-and-critical-path.md) ·[Return to the entrance of this chapter](README.md)

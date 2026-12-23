@@ -15,11 +15,11 @@ Read the [main line](01-chat-system-the-main-line-of-progressive-design.md), clo
 | 32–37 | Offline + multi-device | Log + cursors, SYNC on reconnect, push notifications as a wake-up |
 | 37–41 | Groups | Store once, Fan-out notifications; why 1,000 is the limit |
 | 41–44 | Presence + failures | TTL heartbeats, advisory; gateway crash, shard failover, zone loss |
-| 44–45 | Wrap-up | Parking Lot items and their triggers |
+| 44–45 | Wrap-up | [Parking Lot](PARKING-LOT.md) items and their triggers |
 
 ## 2. Follow-up questions with model answers
 
-**How do you guarantee ordering?** Per conversation only. One owner per conversation partition assigns dense `seq` and appends; clients render by `seq`. Cross-conversation order is not promised, which keeps the system shardable.
+**How do you guarantee ordering?** Per conversation only. The store checks the owner epoch and previous `last_seq`, then commits the append, sequence advance and deduplication record atomically. A new owner installs a higher epoch before resuming. Clients render by `seq`. Cross-conversation order is not promised, which keeps the system shardable.
 
 **Why not use timestamps?** Clocks on different servers skew, and two messages can share a millisecond. Timestamps are for display; `seq` is for order.
 

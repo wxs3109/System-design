@@ -21,10 +21,10 @@ Weighted routing keeps B warm; a cold standby fails exactly when needed (expired
 Options:
 
 - Central token bucket (for example in Redis) per provider account: precise, but one more hop per send.
-- Local buckets: each of $N$ dispatchers gets limit$/N$; drift when $N$ changes.
+- Local buckets: each of $N$ dispatchers gets a share of $1/N$; drift when $N$ changes.
 - Token leases: dispatchers take batches of tokens; bounded over-use.
 
-A small overshoot is tolerable because the provider returns 429; treat 429 as a signal to reduce the local rate (AIMD) rather than as an error.
+Allow overshoot only if the provider contract permits it. On `429`, reduce the send rate and respect the retry delay. Strict caps require coordinated admission.
 
 ## 3. Reserved shares
 

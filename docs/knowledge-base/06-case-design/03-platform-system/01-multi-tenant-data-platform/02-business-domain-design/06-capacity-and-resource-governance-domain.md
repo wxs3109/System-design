@@ -1,73 +1,50 @@
 # Capacity and resource governance domain
 
-This field answers: **How ​​much logical computing budget does the customer have, can the current operation be started, how are multiple Workspaces and Workloads shared fairly, and how much is ultimately used? **
+**How much compute can a tenant use, which Operations can start now and what did they consume?**
 
-Capacity is a product and resource management object, not a machine, nor equal to a Worker Pool.
+Capacity is a logical budget, not a machine or worker pool. This domain owns assignments, quotas, reservations, fairness across traffic classes, debt and usage accounting. It does not resolve job dependencies, edit Items, execute queries or place workers on machines.
 
-## 1. Business boundaries
-
-Responsible:
-
-- Capacity creation, status, specifications and Tenant ownership;
-- Binding of Workspace and Capacity;
-- Operation Admission, Reservation, concurrency and quota;
-- Fairness of Interactive, Background and System traffic;
-- Workload usage is normalized to Compute Units;
-- Usage Ledger, Debt, quota reports and billing upstream data.
-
-Not responsible for:
-
-- Determine whether the Job dependencies are satisfied;
-- Implement specific execution of Pipeline, SQL or BI;
-- Directly maintain Item Definition;
-- Replaces the underlying Kubernetes, VM or Engine Scheduler to allocate machines.
-
-## 2. Authoritative object
+## Authoritative records
 
 ```text
-Capacity(capacity_id, tenant_id, sku, total_units, state)
-CapacityAssignment(capacity_id, workspace_id, effective_at)
-Quota(capacity_id, dimension, limit, window)
-Reservation(operation_id, capacity_id, estimated_units, expires_at)
-UsageEvent(operation_id, attempt_id, sequence_number, workload_id, quantity, schema_version)
-UsageLedger(capacity_id, operation_id, consumed_units, period)
+Capacity(tenant_id, capacity_id, sku, total_units, state)
+CapacityAssignment(tenant_id, capacity_id, workspace_id, effective_at)
+Quota(tenant_id, capacity_id, dimension, limit, window)
+Reservation(
+  tenant_id, operation_id, capacity_id, estimated_cu_seconds, expires_at
+)
+UsageEvent(
+  tenant_id, operation_id, attempt_id, sequence_number,
+  workload_id, quantity, schema_version
+)
+UsageLedger(tenant_id, capacity_id, operation_id, consumed_cu_seconds, period)
 ```
 
-Capacity configuration and Usage Ledger are authoritative data for this domain. Real-time utilization and leaderboards can be derived views.
+Configuration and the usage ledger are authoritative. Real-time utilization charts and leaderboards are derived views.
 
-## 3. Internal capabilities
+## Internal capabilities
 
-| Competencies | Answered questions |
+| Component | Decision |
 |---|---|
-| Capacity Service | What capacity has the customer purchased or been assigned? |
-| Admission Controller | Can this Operation start now? |
-| Fairness Controller | How do multiple queues share budget and concurrency? |
-| Reservation Manager | How much of the budget has been approved but not yet completed? |
-| Usage Meter | How to convert the original usage of different workloads into CU? |
-| Usage Ledger | Who ultimately uses how much when? |
+| Capacity service | Which budget is assigned to this Workspace? |
+| Admission controller | May this Operation proceed now? |
+| Fairness controller | How do queues share concurrency and budget? |
+| Reservation manager | How much unexpired budget is already reserved? |
+| Usage meter | Which versioned rule converts runtime samples to CU-seconds? |
+| Usage ledger | How much did each Operation consume in this period? |
 
-In the first version, Capacity, Admission and Metering can be deployed together, but Usage Ledger should use a traceable persistence model.
+## Admission decisions
 
-## 4. Admission decision
+| Decision | Scheduler action |
+|---|---|
+| `ADMIT` | Use the short-lived reservation to queue and dispatch work. |
+| `DELAY` | Wait for budget and retry before the deadline. |
+| `THROTTLE` | Reduce concurrency or rate and request admission under the lower limit. |
+| `REJECT` | End this request with a reason, such as a disabled Capacity or a hard limit. |
 
-```text
-ADMIT has a budget, creates a short-term reservation
-DELAY No budget at the moment, try again later
-THROTTLE Reduce concurrency or execution rate
-REJECT request violates hard limit or Capacity is disabled
-```
+Check current budget and debt, estimated cost, deadline, class reservations, concurrency and per-Operation limits. Reserve resources for recovery and cancellation. Do not bill estimates as actual usage. Underestimates can create debt or trigger a hard cap.
 
-Check dimensions include:
-
-- Capacity status, current window budget and Debt;
-- Estimated resource requirements and deadline of Operation;
-- Interactive/Background reservation ratio;
-- Workspace, Workload and single Operation concurrency upper limit;
-- Reserved resources for system cancellation and resume operations.
-
-The estimated value is only used for Admission, and the actual usage is reported by Runtime. Debt is formed or a hard cap is triggered when the estimate is low, and the estimate cannot be regarded as the real bill.
-
-## 5. Main interface
+## API examples
 
 ```http
 POST /tenants/{tenantId}/capacities
@@ -83,50 +60,49 @@ Admission request example:
 
 ```json
 {
+  "tenantId": "contoso",
   "capacityId": "cap-7",
   "operationId": "op-100",
   "workloadId": "pipeline",
   "class": "Background",
-  "estimatedUnits": 120,
+  "estimatedCuSeconds": 120,
   "deadline": "2026-08-14T01:00:00Z"
 }
 ```
 
-## 6. Published and consumed events
+## Published and consumed events
 
-release:
+**Publishes:**
 
-- `CapacityStateChanged`、`CapacityAssignmentChanged`
+- `CapacityStateChanged`, `CapacityAssignmentChanged`
 - `CapacityAdmissionDecided`
-- `CapacityDebtChanged`、`CapacityThresholdReached`
+- `CapacityDebtChanged`, `CapacityThresholdReached`
 - `UsageRecorded`
 
-Consumption:
+**Consumes:**
 
-- `OperationReady`、`OperationFinished`；
-- `RuntimeUsageReported`；
-- `WorkspaceDeleted`；
-- Capacity configuration events for packages or billing systems.
+- `OperationReady`, `OperationFinished`
+- `RuntimeUsageReported`
+- `WorkspaceDeleted`
+- Plan changes from the billing system.
 
 Release the reservation on `OperationFinished`. For `RuntimeUsageReported`, deduplicate within the tenant by `operation_id + attempt_id + sequence_number`: a retransmission keeps its sequence number, but a new usage sample gets a new one.
 
-## 7. Cooperation with other domains
+Expire abandoned reservations. Revalidate them before dispatch or renewal, and reconcile late usage even after a reservation has been released.
 
-```text
-Asset domain: Workspace holds the current capacity_id binding
-Access Domain: Only authorized administrators can modify Capacity and bindings
-Operation field: Request Admission after task Ready, release Reservation after completion
-Workload domain: declare the estimated model and report the actual resource usage
-Data plane: Scan bytes and IO can be usage inputs but do not directly determine CU policy
-```
+## How domains collaborate
 
-`Job Scheduler` should not copy the Capacity balance; it only consumes the Admission Decision. `Capacity Manager` also does not maintain DAG dependencies and Worker Lease.
+| Domain | Responsibility |
+|---|---|
+| Asset | Project `CapacityAssignmentChanged` into the Workspace view. Check current assignment when pinning a new run. |
+| Access | Limit changes to authorized administrators. |
+| Scheduling | Request admission for ready work. Report completion without maintaining a second balance. |
+| Workload | Estimate resource needs and report measured usage by Attempt. |
+| Data plane | Supply scan and I/O measurements, not billing policy. |
 
-## 8. When will the service be dismantled again?
+## When to split this service
 
-- When Admission requires extremely low latency and high availability, it is separated from the configuration class Capacity Service.
-- When the number of Usage Events is huge, remove the streaming Metering Pipeline.
-- When bill settlement requires stronger auditing and recalculation capabilities, independent Usage Ledger and Billing Export.
-- When large customers use dedicated computing pools, add Capacity-to-Pool Placement but maintain the same Capacity API.
-
-The core of this domain is not charging, but establishing explainable, limitable, and verifiable resource boundaries on a shared platform.
+- Separate admission from configuration when admission requires lower latency or higher availability.
+- Extract a streaming metering pipeline when usage events dominate writes.
+- Deploy the ledger and billing export separately when settlement requires independent auditing and recalculation.
+- Add a placement service for dedicated pools without changing the logical Capacity API.

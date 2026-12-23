@@ -1,12 +1,8 @@
 # Design a Distributed Key-Value Store
 
-This case trains how to grow a single-node `get / put` map into a partitioned, replicated, always-writable key-value store, adding consistent hashing, replication, quorum, versioning, failure detection and an LSM storage engine only when a specific pressure forces them. The model is a leaderless, Dynamo-style store; the leader-based alternative is discussed as a trade-off, not ignored.
+Grow a single-node map into a replicated, leaderless key-value store. Decide which failures still allow writes, how concurrent versions converge and when a consensus-backed leader is a better fit.
 
-The default learning path has three documents:
-
-1. This article: scope, contract, assumptions, architecture map and completion criteria.
-2. [Progressive Design Mainline](01-key-value-store-the-main-line-of-progressive-design.md): from one process with a hash map to a multi-node cluster that survives node loss and partitions.
-3. [Review and Practice](02-key-value-store-review-and-practice.md): a 45-minute interview walkthrough, follow-ups, mistakes, variations and self-check.
+Start with the assumptions here. Follow the [design walkthrough](01-key-value-store-the-main-line-of-progressive-design.md), then try the [closed-book exercises](02-key-value-store-review-and-practice.md).
 
 Deep dives on demand: [LSM storage engine](optional/optional-lsm-storage-engine.md) and [Versioning and conflict resolution](optional/optional-versioning-and-conflict-resolution.md). Cross-region replication, transactions and secondary indexes stay in the [Parking Lot](PARKING-LOT.md).
 
@@ -26,7 +22,7 @@ Deep dives on demand: [LSM storage engine](optional/optional-lsm-storage-engine.
 | Dimension | Focus |
 |---|---|
 | Primary Archetype | Partitioned replicated storage (stateful infrastructure) |
-| Core invariants | An acknowledged write survives the loss of any $N-W$ replicas of its key; a read with $R+W>N$ overlaps the latest acknowledged write set; versions never silently drop a concurrent write unless the declared policy is last-writer-wins |
+| Core invariants | An acknowledged write is durable on $W$ distinct nodes and can tolerate up to $W-1$ of those copies failing before repair; strict quorums overlap when $R+W>N$ on the same replica set; versions never silently drop a concurrent write unless the declared policy is last-writer-wins |
 | Quality attribute priority | Availability of writes → Durability → p99 Latency → Tunable consistency |
 | Traffic / Data Shape | Small values (≤ 10 KB, typical 1 KB), point lookups by key, 1:1 to 4:1 read/write, uneven key popularity |
 | Failure strategy | Tolerate node loss with Sloppy Quorum + Hinted Handoff; repair with Read Repair and Anti-entropy (Merkle Tree); return an explicit error when fewer than $W$ (or $R$) replicas answer within the deadline |
@@ -72,48 +68,34 @@ These numbers drive the design in the main line (about 36 nodes); they are not a
 | Preference list | The first $N$ distinct physical nodes clockwise from `hash(key)`; the first one is the usual coordinator |
 | Coordinator | The node that handles a client request, fans out to replicas and waits for $W$ or $R$ answers |
 | Version | Vector Clock (or a timestamp under LWW) attached to each value |
-| Tombstone | A delete marker that must outlive all replicas' repair window |
+| Tombstone | A versioned delete marker retained until all potentially stale replicas have been repaired or rebuilt |
 | Hint | A write held by a stand-in node for an unreachable replica |
 
 ## Target architecture map
 
 ```mermaid
-flowchart LR
-    Client --> Coord[Coordinator node]
-    Coord -->|replicate| R1[(Replica A)]
-    Coord -->|replicate| R2[(Replica B)]
-    Coord -->|replicate| R3[(Replica C)]
-    subgraph Node[Every node]
-        WAL[Commit Log] --> Mem[Memtable]
-        Mem --> SST[SSTables + Bloom Filters]
+flowchart TB
+    Client --> Coord["Coordinator node"]
+    Coord -->|replicate| R1[("Replica A")]
+    Coord -->|replicate| R2[("Replica B")]
+    Coord -->|replicate| R3[("Replica C")]
+    subgraph Node["Every node"]
+        WAL["Commit Log"] --> Mem["Memtable"]
+        Mem --> SST["SSTables + Bloom Filters"]
     end
-    Gossip[Gossip membership + Phi Accrual] -.-> Coord
-    AE[Anti-entropy Merkle Tree] -.-> R1
+    R1 -.->|local write| WAL
+    Gossip["Gossip membership + Phi Accrual"] -.-> Coord
+    AE["Anti-entropy Merkle Tree"] -.-> R1
     AE -.-> R2
-```
-
-The map must be re-derivable along this pressure chain:
-
-```text
-Single node hash map
-→ Data and QPS exceed one node → partition by key
-→ Modulo hashing reshuffles everything on resize → consistent hashing + virtual nodes
-→ A node dies and its keys vanish → N replicas on distinct racks
-→ Sync-to-all is slow and blocks on one bad node → tunable quorum W/R
-→ Concurrent writes on different replicas → versions and conflict policy
-→ Replicas drift during failures → hinted handoff, read repair, anti-entropy
-→ Who is dead? → gossip + accrual failure detector
-→ Random-write disk bottleneck → LSM storage engine
-→ Stop
 ```
 
 ## Core invariants
 
 1. Every key has exactly one preference list for a given ring version; all coordinators agree eventually through gossip.
 2. A write is acknowledged only after $W$ replicas have persisted it to their commit log.
-3. If $R + W > N$ and the replica set has not changed, every quorum read intersects the latest acknowledged write.
+3. If $R + W > N$ and reads and writes both use the same fixed set of $N$ replicas without stand-ins, every quorum read intersects the latest acknowledged write.
 4. Concurrent writes are either all preserved as siblings (Vector Clock) or resolved by a declared rule (LWW); never dropped by accident.
-5. A delete is a versioned write (tombstone); tombstones are kept longer than the maximum repair interval, otherwise deleted data resurrects.
+5. A delete is a versioned write. Keep its tombstone until every replica that could return the old value has been repaired or rebuilt. Elapsed time alone does not prevent resurrection.
 6. Hinted data is delivered back to its home replica and does not count as permanent placement.
 7. Node membership changes move only the key ranges adjacent to the changed tokens.
 
@@ -147,15 +129,4 @@ Without the documents, you can:
 - [Event ordering and logical clocks](../../../02-core-concepts/10-time-ordering-and-unique-id/02-event-ordering-and-logical-clock.md)
 - [Distributed Cache case](../03-distributed-cache/) for the volatile sibling of this design.
 
-## Directory
-
-```text
-README.md
-01-key-value-store-the-main-line-of-progressive-design.md
-02-key-value-store-review-and-practice.md
-optional/
-  optional-lsm-storage-engine.md
-  optional-versioning-and-conflict-resolution.md
-PARKING-LOT.md
-REVIEW.md
-```
+For a worked failure analysis, see the [design review](REVIEW.md).

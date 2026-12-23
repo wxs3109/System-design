@@ -1,6 +1,6 @@
 # Optional: health status and configuration convergence
 
-This article is only read when you need further explanation of "why different Data Planes make different decisions for a short period of time" and is not a requirement for first completion.
+Why might two proxies route differently during a deployment, and how long can the disagreement last?
 
 ## 1. The three types of status cannot be mixed into one `healthy`
 
@@ -29,11 +29,11 @@ $$
 T_{detect}\approx T_{wait}+(K-1)I+T+T_{local\_apply},\qquad 0\le T_{wait}\le I
 $$
 
-If the detection must be serial and the interval is calculated from the last time it was completed, the formula will also include each round of waiting; we do not pursue false accurate values ​​here, but only require that the time between consecutive $K$ failures cannot be missed. $T_{local\_apply}$ only indicates the time when this Data Plane applies local judgment; the control plane propagation budget of Membership changes is calculated separately.
+If the detection must be serial and the interval is calculated from the last time it was completed, the formula will also include each round of waiting; we do not pursue false accurate values here, but only require that the time between consecutive $K$ failures cannot be missed. $T_{local\_apply}$ only indicates the time when this Data Plane applies local judgment; the control plane propagation budget of Membership changes is calculated separately.
 
 The specific schedule may be different, this formula is only used to expose Trade-off:
 
-- Shorter intervals and lower thresholds: faster detection, higher detection costs and false picks.
+- Shorter intervals and lower thresholds: faster detection, higher detection costs and false ejections.
 - Longer intervals and higher thresholds: more resistant to jitter, longer true fault window.
 - Only detect process survival: low cost, but may consider instances with unready dependencies as healthy.
 - Execute full business query: more realistic, but may be expensive, have side effects or drain the full pool if a dependency fails.
@@ -56,8 +56,13 @@ When a few Endpoints are abnormal, Ejection can isolate gray faults; when all En
 
 The minimal relationship between configuration objects is:
 
-```text
-Listener → Route → Backend Pool → Endpoint Membership + Policies
+```mermaid
+flowchart LR
+  n0["Listener"]
+  n1["Route"]
+  n2["Backend Pool"]
+  n3["Endpoint Membership + Policies"]
+  n0 --> n1 --> n2 --> n3
 ```
 
 The Control Plane should first construct the complete candidate Snapshot and then check:
@@ -71,7 +76,7 @@ The Data Plane builds the runtime structure in bypass mode after downloading; it
 
 ## 5. Version Skew is not an automatic error
 
-Grayscale release means Fleet will briefly run $v$ and $v+1$ simultaneously. This is usually acceptable but requires:
+A canary rollout means Fleet will briefly run $v$ and $v+1$ simultaneously. This is usually acceptable but requires:
 
 - Statistics of requests, errors and delays by version.
 - Limit the maximum propagation time and the proportion of lagging nodes.
@@ -94,12 +99,8 @@ The maximum age for LKG should be set based on risk. Ordinary member staleness m
 
 ## 7. When to stop
 
-Stop after you can explain the following questions:
-
-- Why Membership and local Health exist at the same time.
-- Why there must be a time window for fault detection and misjudgment of trade-off.
-- Why Ejection is not a replacement for full pool overload protection.
-- What Snapshot atomic installation guarantees and does not guarantee.
-- What does LKG keep when the Control Plane loses contact, and what does it make obsolete.
-
-Do not continue to expand Registry Consensus, Full Configuration Schema, Watch Protocol, and Managed Product Console.
+- Why distinguish membership from local health?
+- How does faster failure detection affect false positives?
+- Why can’t endpoint ejection relieve overload across the entire pool?
+- What does atomic snapshot installation guarantee on one proxy but not across the fleet?
+- What can a last-known-good snapshot preserve, and which changes will it miss?

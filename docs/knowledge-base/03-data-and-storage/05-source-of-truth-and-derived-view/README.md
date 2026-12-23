@@ -1,63 +1,44 @@
-# Source of Truth and Derived View
+# Sources of truth and derived views
 
-The same business information often appears in databases, caches, search indexes, and precomputed lists at the same time. The focus of the design is not to eliminate duplication, but to answer: **Which copy has the final say, why other copies exist, and how to recover after an error. **
+When a database, cache, timeline and search index disagree, **which copy resolves the conflict?** Define who can change each fact and how to recover every copy.
 
-This section only defines data roles and application-visible correctness boundaries. How events are delivered reliably, how consumers retry, and how multiple components form links belong to [core concept](../../02-core-concepts/) and [general design pattern](../../05-general-design-patterns/) respectively.
+## Data roles and recovery
 
-## First distinguish four roles
+| Data role | Purpose | How it changes | Recovery | Example |
+|---|---|---|---|---|
+| Source of truth | Own the business fact | Only through the owning service | Restore protected data | Post, order status |
+| Derived view | Optimize a query | Recompute from facts | Snapshot and replay | Author timeline |
+| Search index | Retrieve ranked matches | Index committed changes | Reindex source records | Post search |
+| Read cache | Reduce latency | Refresh from a source | Discard and refill | Feed first page |
 
-| Data role | Purpose | Can it be modified independently | What to do if lost | Example |
-|---|---|---:|---|---|
-| Source of Truth | Determines the business truth | Can only be modified by the business write path that owns it | Restore from Backup or DR Copy | `Post`, `Follow`, order status |
-| Derived View | Reorganize facts for a certain query direction | No, re-derive after modifying the facts | Rebuild from Source of Truth and Change Log | Author Timeline, Followers, Report Summary |
-| Search Index | Supports full text, filtering and sorting | No | Rebuild from facts | Item Search, Post Search |
-| Cache | Reduce read latency, reduce Database Read load | No | Rebuild from authoritative source after discarding | Post Cache, Feed Head Cache |
+Durability and authority are independent. A persistent timeline can still be a derived view. Do not edit the post independently in a derived view, search index or read cache.
 
-"Durable Storage" does not equal "Source of Truth". A persistent Timeline may still be just a Derived Index; a search result cannot become a business fact just because it is convenient to query.
+## When to build a derived view
 
-## When is it worth creating a Derived View?
+A frequent query may require a costly join, aggregation, reversed relationship lookup or specialized search. First measure whether a normal index in the source database meets the target. If not, compare faster reads with additional writes, storage, stale results and repair work. An asynchronous view is appropriate only if the freshness contract allows lag or a fallback handles it.
 
-Consider Derived View when any of the following conditions are met:
+## Derived view contract
 
-- Authoritative models cannot answer high-frequency queries within latency targets;
-- The query direction is opposite to the organizational direction of authoritative data. For example, `Follow(follower, followee)` should answer both "Who do I follow" and "Who follows me";
-- Scan, join or aggregate large amounts of data for each read;
-- Full text, geographic, graph relational or analytic queries require dedicated access capabilities;
-- Results can tolerate limited freshness delays.
-
-If a single database plus a common index already meets the capacity and latency goals, there is no need to introduce a second storage. Derived View reduces read-time calculations but increases Write Amplification, storage costs, Stale Data, and repair work.
-
-## Each Derived View must write the Data Contract clearly
-
-| Contract | Questions that must be answered |
+| Decision | Question |
 |---|---|
-| Source of Truth | What facts is it generated from? Who do you listen to in times of conflict? |
-| Query purpose | Which access mode does it specifically accelerate? |
-| Derived Key | By what key to group, sort and paginate? |
-| Content Boundaries | Just save the fact ID, or copy the display field? |
-| Freshness | How far behind the truth is it allowed to be? Can users see their writes immediately? |
-| Deletion and permissions | After deleting, unblocking or revoking permissions, how long will it take before the post will be invisible? |
-| Rebuilding input | Rely on fact snapshots, change logs, or both? |
-| Verification method | How to detect missing items, multiple items, old versions and sorting errors? |
+| Authority | Which records resolve conflicting versions? |
+| Query | Which read does the view accelerate? |
+| Key | How are results grouped, ordered and paginated? |
+| Contents | Does the view store IDs, display fields or both? |
+| Freshness | How long can updates lag? Must authors see their own writes? |
+| Access | When must deletions and revocations take effect? |
+| Rebuild | Which snapshot, version and change stream are required? |
+| Verification | How are missing, duplicate, stale or misordered entries detected? |
 
-Freshness and invisibility are defined separately. It is usually acceptable for recommended results to appear a few seconds late; data whose permissions have been revoked continues to be visible, which often cannot be underestimated by just "eventually consistent".
+A new recommendation may appear seconds late. That does not imply a revoked user may keep reading it. Enforce the access policy when assembling the response, even while physical cleanup is pending.
 
-## What is stored in Derived View?
-
-Prioritize only the fields that are actually needed for the read path:
+## Feed entry fields
 
 ```text
-FeedItem
-user_id // Query grouping key
-rank_time // stable sort key
-post_id // Return to the reference of the authoritative Post
-source_author // required for filtering and troubleshooting
-source_version//Judge old events or old results
+FeedItem(viewer_id, rank_time, post_id, author_id, source_version)
 ```
 
-Only the ID is saved. When reading, you need to go back to the Source of Truth to complete the text. This makes it easier to keep the data correct. Copying the title, author name and other display fields can reduce the source lookup, but when deleting, editing, and permission changes, more copies need to be updated simultaneously. Both options are possible, the key is to record the cost explicitly.
-
-Derive data without secretly generating new business facts. For example, the recommendation score can determine the ranking, but it cannot replace the authoritative judgment of `Post.visibility` or `Follow.status`.
+Group by viewer and sort by `(rank_time, post_id)` for a chronological view. Use `source_version` to detect older post updates. Fetching text from the authoritative post adds a lookup but avoids keeping many text copies synchronized. Copying titles and author names saves reads at the cost of propagating edits, deletions and permission changes. A ranking score cannot override post visibility or follow status.
 
 ## Case: News Feed
 
@@ -67,41 +48,39 @@ In [News Feed](../../06-case-design/02-specific-application-system/03-news-feed/
 |---|---|---|
 | `Post`, `Follow` | Source of Truth | Determine whether the post exists and whether the user follows the author |
 | Author Timeline | Derived View | Quickly read Post ID by author and time |
-| Following / Followers | Derived Index of two Query Directions | serving home page reading and Fan-out on Write respectively |
+| Following / Followers | Forward and reverse indexes | Find followed authors for reads and followers for write fan-out |
 | FeedItem | Derived View | Calculate the home page candidates for ordinary users in advance |
-| Feed Cache | Cache | Reduce the reading delay of homepage header |
+| Feed Cache | Cache | Serve the first page faster |
 
-Therefore, Timeline or FeedItem can be cleared and rebuilt, but missing items in these indexes cannot be reversely interpreted as Post does not exist. When a post is deleted, the online assembly should authoritatively prevent the post from continuing to appear, even if physical cleanup has not yet been completed.
+A missing timeline entry does not prove that the original post was deleted. Rebuild the timeline from posts, relationships and the relevant ranking inputs. Conversely, a stale entry for a deleted post must not make it visible.
 
 ## Case: Multi-tenant data platform
 
-In [Multi-tenant Data Platform](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/), Item Catalog is the authoritative source of Item identity and definition; Search, Lineage Graph, and Top Ranking are derived views for different queries.
+In the [multi-tenant platform](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/04-what-exactly-is-stored-in-item.md), use the catalog to resolve item identity and the authoritative definition version. Search results, lineage graphs and rankings are derived views.
 
-All derived records should carry `tenant_id` and the source object version. The search service still needs to perform tenant and permission filtering, and it cannot be determined that the caller has access just because there is a record in the index.
+Include `tenant_id` and the relevant source version in each derived entry. Filter by tenant and enforce current permissions. A search match alone does not establish access.
 
-## What does the application need Observe for?
+## Derived-view monitoring
 
-- Derivation delay: the time it takes for the fact to be submitted to the view for readability;
-- Discrepancy rate: the proportion of factual sampling and derived results that are inconsistent;
-- Number of missing items, multiple items and old versions;
-- Reconstruction progress, estimated completion time and failed partitions;
-- Delete or revoke the broadcast time;
-- Traffic and success rate of Authoritative Read Fallback.
+- Measure commit-to-query delay, not just time to consume an event.
+- Compare sampled source records with expected entries and versions. Count missing, duplicate, stale and misordered results.
+- Track rebuild progress, failed partitions and estimated completion time.
+- Measure deletion and revocation propagation independently of ordinary update lag.
+- Check fallback traffic, success rate and load on the authoritative service.
 
-Broker Lag can only indicate the progress of message processing, but cannot prove the completeness of the business view. In the end, facts and derived results still need to be used for business-level verification.
+A consumer can have zero broker lag while silently skipping records. Reconcile business results, not just message offsets.
 
-## Do not expand in this section
+## Related topics
 
-- At-least-once delivery, idempotent, out-of-order and reconciliation principles: see [Core Concepts](../../02-core-concepts/);
-- Kafka, Queue, Cache and other individual products: see [Infrastructure Components](../../04-Infrastructure-Components/);
-- Outbox, CDC, CQRS and Derived Read Model links: see [General Design Patterns](../../05-general-design-patterns/);
-- Internal data structures for search engines, databases and caches.
+- [Reliable delivery and idempotent consumption](../../02-core-concepts/05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md)
+- [Distributed caches](../../04-Infrastructure-Components/04-distributed-cache/README.md)
+- [Reliable event publishing](../../05-general-design-patterns/03-reliable-event-publishing-path/README.md) and [derived read models](../../05-general-design-patterns/02-read-scaling-and-derived-read-model/README.md)
 
-## Checklist
+## Derived view checklist
 
-- [ ] Each duplicate is labeled with the Source of Truth or Derived role;
-- [ ] Each Derived View only serves the explicit Query Pattern;
-- [ ] defines upper limits on acceptable freshness and invisibility;
-- [ ] Deletions, permission changes and Schema versions entered into the contract;
-- [ ] Know where and according to which version the derived data will be reconstructed after it is lost;
-- [ ] There is business-level difference checking, not just message backlog.
+- [ ] Label each copy with its authority and purpose.
+- [ ] Identify the query each view serves.
+- [ ] Set separate deadlines for freshness and access revocation.
+- [ ] Define deletion, permission and schema version handling.
+- [ ] Identify the source version and replay point for recovery.
+- [ ] Reconcile actual results against source records.

@@ -1,83 +1,65 @@
-# Design Message Queue / Event Stream
+# Message queues, pub/sub and event streams
 
-## Case positioning
+## Choose the delivery contract
 
-Message Queue, Pub/Sub, and Event Stream are all used for asynchronous decoupling, but they answer different questions. This case is reserved as a top-level case, and three types of contracts must be distinguished internally:
+An order service needs to dispatch one invoice job, notify several independent services and rebuild a search index after a bug. All three paths can be asynchronous, but they need different progress records.
 
-| Model | Core Contract | Mechanisms that must be deployed | Typical scenarios |
-|---|---|---|---|
-| **Work Queue** | A task is processed by one Worker in one delivery attempt; it can be reassigned after failure | Ack / Nack, Visibility Timeout or Lease, Retry / DLQ, Delay, Priority, fairness | Email sending, image processing, background tasks |
-| **Pub/Sub** | One publication can serve multiple independent Subscriptions; each Subscription has its own progress and failure | Fan-out, Subscription Cursor, filtering, slow subscription isolation, independent Retry / DLQ | Domain events, notifications, multiple downstream integrations |
-| **Partitioned Log / Event Stream** | Event persists by Partition during the retention period; Consumer Group maintains Offset and can Replay | Retention, Offset, Consumer Group, Rebalance, Ordering by Partition, Compaction | CDC, stream processing, audit events, derived indexes |
-
-The three contracts are not interchangeable: Work Queue's Ack indicates the completion of a task processing; Pub/Sub's completion status belongs to each Subscription; Partitioned Log's Offset indicates the reading progress of a Consumer Group, rather than the event being globally "deleted". Before choosing a model, you must first answer whether the task can only be claimed by one Worker, whether independent Fan-out is required, and whether long-term retention and Replay are required.
-
-The current text uses Kafka/Pulsar style **Durable Partitioned Log** as the main design line, and Work Queue and Pub/Sub serve as semantic comparisons within the same case. Future expansion does not require duplication of three complete Broker architectures, but state ownership, confirmation methods, sequence boundaries, failure isolation and recovery behaviors must be clarified respectively.
-
-After studying this case, you should be able to answer: What exactly is confirmed by the Producer Ack, where is the authoritative copy of the Record, how does the Consumer Group ensure that the division of labor does not overlap, why business side effects and Offset cannot be naturally submitted atomically, and when the backlog should be expanded, limited, or downgraded.
-
-## Case portrait
-
-| Dimensions | Focus |
-|---|---|
-| Primary Archetype | Durable Partitioned Log (current mainline) + Work Queue / Pub/Sub (semantic comparison) |
-| Core invariants | Quorum Ack events can be recovered within the retention period; the same Partition is read according to Log Offset; the old Leader / old Consumer Generation cannot continue to write authoritative status |
-| Quality attribute priority | Durability → Throughput → Availability → Delivery Latency |
-| Traffic / Data Shape | Append-only, small to medium Events, burst writes, multiple independent Consumer Groups |
-| Failure strategy | Producer safely retries through Idempotent Write; Consumer defaults to At-least-once; backpressure is applied instead of silently discarding when backlogged |
-| Security Boundary | Producer/Consumer ACL, Tenant Quota, Secrets and PII in Events, Cross-Tenant Isolation |
-| Key Patterns | Partitioned Log、Replication、Consumer Group、Offset、Idempotency、Replay、DLQ |
-
-## Functional requirements
-
-- Create a Topic and configure the number of Partitions, Replication Factor and Retention.
-- Producer writes Event to the specified Topic and can provide Partition Key and Idempotency identification.
-- Consumer Group consumes independently, submits Offset, and Rebalances when members change.
-- Support pressing Offset or Timestamp Replay; expose Consumer Lag.
-- Supports Retry Topic or DLQ for persistently failing Events, but does not pretend to provide end-to-end Exactly-once.
-- Supports querying Topic/Partition metadata, Leader Epoch and valid Offset range.
-
-## Out of scope
-
-- The basic version does not implement arbitrary message priorities, complex workflows, and cross-topic transactions.
-- Global ordering across Partitions is not committed.
-- Do not treat Event Broker as long-term object storage; very large payloads should be written to Object Storage, and Events only carry reference and verification information.
-- Exactly-once business effects are realized by stable Event ID, idempotent Consumer / Sink and Reconciliation.
-
-## Non-functional requirements (design assumptions)
-
-| Metrics | Goals |
-|---|---|
-| Peak writes | 1,000,000 Event/s, average Event 1 KB |
-| Producer Ack | Normal load P99 < 50 ms |
-| Online delivery delay | When there is no backlog P99 < 1 s |
-| Durability | After Quorum Ack, single Broker or single AZ failure will not lose the confirmed Event |
-| Availability | Automatically select the master when a single Broker fails; reject writes instead of reducing confirmation semantics when most replicas are unavailable |
-| Retention / Replay | Default retention is 7 days and can be replayed from a valid Offset |
-| Rebalance | Restore stable consumption within 30 seconds after the Consumer member changes |
-| Tenant isolation | Limit bandwidth, storage and number of Partitions by Tenant / Producer |
-
-These numbers are used to derive architecture and do not represent specific product commitments.
-
-Capacity estimation cannot just write the final number of Partitions, but must at least derive:
-
-- Approximately 1 GB/s for raw writes and approximately 605 TB of uncompressed data for 7 days; including replicas, indexes, and safety margin.
-- The network needs to calculate Producer writing, Replica copying, and multiple Consumer Group readings separately, and cannot only count ingress traffic.
-- The number of Partitions is determined by the throughput of a single Partition, the Broker disk and network upper limit, and the Consumer parallelism. It also explains the metadata and Rebalance costs of excessive Partitions.
-
-## Conceptual model and authoritative status
-
-When expanding in the future, it must be clear who owns the following states. You cannot just draw a group of stateless Brokers:
-
-| Status | Minimal Identity | Authoritative Position / Owner |
+| Need | Model | What advances? |
 |---|---|---|
-| Topic Configuration | `topic_id` | Metadata Quorum / Controller |
-| Partition routing | `topic_id + partition_id + leader_epoch` | Metadata Quorum, Broker executes by version |
-| Event Record | `topic_id + partition_id + offset` | Partition Replica Set |
-| Producer deduplication status | `producer_id + epoch + sequence` | Current Partition Leader, and restored with the replica status |
-| Consumer Membership and Ownership | `group_id + generation + member_id` | Group Coordinator |
-| Consumer Progress | `group_id + partition_id -> committed_offset` | Replicated Offset Store |
-| Retry / DLQ Event | Original `event_id` + independent `delivery_attempt_id` + source location | Normal Retry Topic / DLQ Topic |
+| One worker handles an invoice | [Work queue](../../../04-Infrastructure-Components/06-task-queues-and-pub-sub/README.md) | Acknowledgment retires the job. A lost acknowledgment or expired lease can cause redelivery. |
+| Inventory and analytics each receive an update | Pub/sub | Each subscription acknowledges independently. An analytics backlog should not block inventory. |
+| Rebuild an index from past events | [Partitioned log](../../../04-Infrastructure-Components/07-event-streaming-platforms/README.md) | Each group commits a position per partition. Retention, not a read, removes old data. |
+
+Design the third path for one region. Aim for a producer acknowledgment within 50 ms at P99 and delivery within one second at P99 without backlog. Retain seven days of records, tolerate one zone failure after acknowledgment and restore consumer assignments within 30 seconds of a membership change. These are design targets, not product guarantees. Priorities, global order and cross-topic transactions are out of scope.
+
+## Start with one partition
+
+A producer appends a batch to one broker. The broker assigns increasing offsets and writes sequentially to a segment file. A sparse index maps offsets to approximate byte positions. To fetch from an offset, seek to the nearest earlier index entry and scan forward. Roll to a new segment at a size or age limit; expire a closed segment only when its newest record has passed retention.
+
+If an index rebuild needs only the latest state per key, use **log compaction** instead of keeping every change. Keep at least the latest record per key and retain delete markers long enough for consumers to observe deletions. Compaction does not preserve full history. For the seven-day replay contract here, retain all events for those seven days.
+
+A local flush survives a process restart but not loss of the disk. Waiting for every consumer before accepting a write would instead make the slowest consumer part of the write path. Separate **durable append** from **consumer progress**.
+
+## Size the log and split the load
+
+Suppose the peak persists for a week. Use decimal units and ignore compression:
+
+- **Ingress:** 1 million events/s at 1 KB each is 1 GB/s.
+- **One raw copy:** 604,800 seconds at 1 GB/s is 604.8 TB (about 605 TB).
+- **Three replicas:** 1,814.4 TB of payload. Allowing an illustrative 5% for indexes and metadata gives 1,905.12 TB. To leave 20% of provisioned disk free, divide by 0.8: about **2.38 PB**. Measure segment slack and rebuild space before committing to that budget.
+- **Network:** two follower copies add 2 GB/s; each full-rate reader group adds another 1 GB/s. With three groups that is 6 GB/s across these transfers, counting each transfer once, before retries and catch-up.
+
+If a partition sustains 20 MB/s of input under this replication and read load, throughput alone needs at least 50 partitions. If one consumer can process 10,000 events/s, a group needs at least 100 workers and thus at least 100 partitions for one active owner per partition. Add headroom for skew and failure; more partitions also increase metadata and reassignment work.
+
+Route by order ID for per-order append order. A hot order still has one serialization point. Before moving a key to a new partition, pause its writes, fence the old route, drain through a cutover offset and switch the mapping version. Simply changing the hash modulus can put later events on a faster path than earlier ones.
+
+## Replicate before acknowledging
+
+Use three replicas per partition in three zones. The control plane records placement and leader epochs. The data plane uses majority consensus: a leader can commit only under the current epoch, and elections preserve the committed prefix.
+
+```mermaid
+flowchart TB
+    Admin --> Meta["Control plane: topics and placement"]
+    Meta -.->|epoch| L["Partition leader"]
+    Meta -.->|routing| P["Producer"]
+    P -->|append| L
+    L --> F1["Follower B"]
+    L --> F2["Follower C"]
+    L -->|committed records| C["Consumer group"]
+    C -->|join and commit| G["Group coordinator"]
+    G --> O[("Replicated offsets")]
+```
+
+1. `CreateTopic` validates tenant access, quota, partition count, replication and retention. Repeat the same creation request safely; reject conflicting settings for an existing name.
+2. `Produce` sends the partition, producer ID, epoch, sequence and payload. The leader appends and replicates the batch. Acknowledge only after a durable majority commits it. Replicate the per-partition deduplication state with the log.
+3. If the reply is lost, retry the same sequence with the same payload. Within the deduplication window return the original offset; reject stale epochs and sequence gaps. Outside that window reconcile by event ID rather than assuming the write failed.
+4. On leader loss, elect an eligible replica in a higher epoch. Fence stale writers and repair divergent uncommitted tails before reuse. Clients refresh routing on a stale-leader error. Without a majority, reject writes rather than acknowledge a weaker guarantee.
+
+During a control-plane outage, existing leaders may serve while their authority, cached policies and replication quorums remain valid. Suspend placement changes and any election requiring unavailable metadata. An expired grant is not permission to keep writing.
+
+## Track progress without losing work
+
+`JoinGroup` assigns each partition to one member per generation. Members heartbeat; after a timeout the coordinator revokes ownership, advances the generation and reassigns partitions. `Fetch` reads committed records. `CommitOffset` checks membership, generation and assignment before advancing durable progress. A stale commit fails, but that check cannot cancel a side effect already in flight.
 
 ### Four positions in one partition
 
@@ -85,75 +67,33 @@ Suppose the leader of partition 2 holds records 0–109. Use **exclusive** posit
 
 | Position | Value | What it means |
 |---|---|---|
-| Log End Offset | 110 | The leader will append the next record at 110. |
-| High Watermark | 106 | Replication has made records through 105 readable. Records 106–109 are not yet safe to expose. |
-| Consumer Fetch Position | 104 | This consumer has fetched through 103. Its next fetch can return 104 and 105. |
-| Committed Offset | 101 | The group has durably saved progress through 100. A replacement resumes at 101. |
+| Log end offset | 110 | The leader will append the next record at 110. |
+| High watermark | 106 | Replication has made records through 105 readable. Records 106–109 are not yet safe to expose. |
+| Consumer fetch position | 104 | This consumer has fetched through 103. Its next fetch can return 104 and 105. |
+| Committed offset | 101 | The group has durably saved progress through 100. A replacement resumes at 101. |
 
-If the consumer crashes after applying 101–103 but before committing 104, all three may run again. Committing 104 **before** applying them risks skipping them instead. Commit only the contiguous completed prefix and make repeated effects safe. Other groups have their own progress; a commit does not delete records. See [Event Streaming Platforms](../../../04-Infrastructure-Components/07-event-streaming-platforms/README.md).
+If the consumer crashes after applying 101–103 but before committing 104, all three may run again. Committing 104 **before** applying them risks skipping them instead. Commit only the contiguous completed prefix and make repeated effects safe. Other groups have their own progress; a commit does not delete records.
 
-## The interface and process must be explained clearly
+For example, an indexer can record an event ID and update its document in one transaction. A replay then finds the ID and skips the duplicate update. For a remote effect, use a stable idempotency key supported by the receiver or reconcile uncertain outcomes. A broker acknowledgment alone cannot guarantee a single business effect.
 
-The interface is not required to be bound to a certain product protocol, but at least the request semantics, idempotent keys, error codes and retry conditions of `CreateTopic`, `Produce`, `Fetch`, `JoinGroup / Heartbeat`, `CommitOffset` and `ResetOffset` must be given.
+## Handle stalled consumers and replay
 
-The final manuscript will at least carry out the following processes:
+- **Backlog:** compare arrival and drain rates. At 1 million events/s in and 1.2 million/s out, a backlog of 600 million takes 3,000 seconds to drain. If the sink is saturated, adding readers may make things worse. Limit producers by tenant and reserve disk for recovery.
+- **Poison record:** retry with bounded backoff. If order is strict, pause that partition and alert. If skipping is allowed, durably quarantine the record with its source offset and event ID before advancing. Deduplicate repeated quarantine writes.
+- **Replay:** pause the group and fence previous owners before an authorized `ResetOffset`. Resolve a timestamp to a retained offset per partition. If progress predates the oldest retained record, report the gap and restore from a snapshot or archive. Never silently resume at the newest offset.
 
-1. Normal writing: Metadata Lookup → Partitioning → Leader Append → Replica Quorum → Producer Ack.
-2. Leader failure: Fault detection → Select qualified replica → Add Leader Epoch → Reject old Leader → Producer Refresh / Retry.
-3. Normal consumption: Join Group → Assignment → Fetch → Execute business side effects → Commit Offset.
-4. Consumer failure and Rebalance: Stop old Generation submission, reallocation, and reread from the last Committed Offset.
-5. Poison Event: Limited Retry, backoff, DLQ, manual repair and replay from original event.
+## Verify the boundaries
 
-The architecture diagram must distinguish between the Control Plane (Topic configuration, Placement, Leader Election, Quota) and the Data Plane (Produce, Replicate, Fetch), and explain whether existing Partitions can continue to read and write when the control plane is temporarily unavailable.
+| Test | Expected evidence |
+|---|---|
+| Lose a zone immediately after a producer acknowledgment | The newly elected leader contains the acknowledged record. |
+| Lose the reply after commit | Retrying the same producer sequence returns the original offset within the deduplication window. |
+| Crash after indexing but before committing progress | The replacement rereads the event; the document changes only once. |
+| Resume a revoked member | The old generation cannot advance group progress. |
+| Stall one group beyond retention | Its gap is visible; independent groups keep advancing. |
 
-## Core topics
+Track acknowledgment latency, replica lag, oldest unread record age, rebalance time and free disk in [Metrics Monitoring](../10-metrics-monitoring/README.md). Use [Object Storage](../05-object-storage/README.md) for large payloads, [Rate Limiting](../04-rate-limiter/README.md) for ingress budgets and a [Job Scheduler](../06-job-scheduler/README.md) for timed execution.
 
-- Topic, Partition, Segment, Replica, Leader and ISR.
-- Partition Key, local order, Hot Partition and online partition expansion.
-- Producer Ack, Batch, Compression, Idempotent Producer and Duplicate.
-- Consumer Group, Offset Commit, Rebalance, Lease and Poison Event.
-- Retention, Compaction, Replay, Backpressure, Quota and Fairness.
-- Broker/AZ failure, Leader Election, Unclean Election and data repair.
+## Interview practice
 
-## Suggested draft order
-
-Future expansions will be organized by problem, rather than listed by product function:
-
-1. **Scope and Semantics**: First fix the Log main line, Delivery Guarantee and content that is clearly not to be done.
-2. **Scale and API**: Derive capacity from throughput, retention period and Consumer Fan-out, and then define the protocol.
-3. **Single Partition baseline**: Segment, Offset, Batch, Index, Flush and Fetch.
-4. **Horizontal expansion**: Partition Key, Placement, Hot Partition, expanded Partition and Key sequential migration.
-5. **Replication and Failure Recovery**: Replica, Quorum Ack, High Watermark, Leader Epoch and Data Truncation/Repair.
-6. **Consumer Group**: Coordinator, Assignment, Heartbeat, Offset Store, Rebalance and Fencing.
-7. **End-to-end processing semantics**: At-most-once / At-least-once, idempotent Sink, Outbox / Inbox, Reconciliation.
-8. **Backlog and Life Cycle**: Retention, Compaction, Replay, Retry/DLQ, Backpressure and Disk Pressure.
-9. **Multi-tenancy and operation and maintenance**: ACL, Quota, fairness, cross-AZ, expansion and contraction, indicators, alarms and disaster recovery.
-10. **Model comparison and selection**: Compare Visibility Timeout / Ack / Priority of Work Queue, independent Subscription / Fan-out of Pub/Sub, and Retention / Offset / Replay of Partitioned Log; explain when another model should be selected.
-
-## Required fault testing and acceptance criteria
-
-The completion of the design is not subject to "mentioning the Kafka term". It must at least provide verifiable results for the following scenarios:
-
-- The Producer will try again after receiving no Ack, and no unexplainable duplicate events will be generated.
-- Broker crashes at any stage of Append, replication or Ack, which can indicate whether the Event is lost, duplicated or recoverable.
-- Consumer crashes after completing business writing but before Commit. Replay will not allow the business results to take effect again.
-- The late Commit of the old Consumer during Rebalance was rejected by the Generation Fence.
-- When the Offset of a slow Consumer falls outside the Retention, an explicit failure and warning will occur, and it cannot silently jump to the latest position.
-- There are clear Rate Limiting, migration and downgrade strategies for a single Hot Key, a single Tenant or when the disk is almost full.
-- After adding Partition, clearly explain the mapping changes from Key to Partition and the local order boundary.
-- Distinguish between Broker layer Delivery Guarantee and end-to-end business effects, and do not claim that the infrastructure alone can achieve Exactly-once.
-
-## Boundaries with other cases
-
-- [Job Scheduler](../06-job-scheduler/) determines when and on which Worker the task will run; this case is responsible for persistent delivery and retention of Events. Delayed messages can overlap, but are not extended to full DAG scheduling here.
-- [Object Storage](../05-object-storage/) saves large payloads and long-term archives; Broker retains the Log required for online consumption.
-- [Rate Limiter](../04-rate-limiter/) provides ingress rate control; the Broker itself still needs to perform Storage / Bandwidth Quota and Backpressure according to the Tenant.
-- [Metrics Monitoring](../10-metrics-monitoring/) consumer Broker indicator; this case must produce signals such as Producer Error, Under-replicated Partition, Consumer Lag, Rebalance and Disk Headroom.
-
-## Interview questions
-
-- Why does the Broker provide At-least-once and still make the payment results not valid again?
-- After adding Partition, how to migrate Producers and Consumers that depend on Key order?
-- When the Consumer Lag continues to grow, should we expand the Consumer, limit the Producer, or discard the data?
-- Why does Consumer "read in order by Offset" not equal to business "complete in order"?
-- Which scenarios should use Work Queue, Pub/Sub or Durable Event Stream; which client contracts will be changed by switching models?
+Explain why replaying an order event is different from retrying an invoice job. Then walk through a lost producer reply and a lost consumer commit. In each case, name the durable state, the retry identity and the point where the broker's guarantee ends.

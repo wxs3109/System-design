@@ -1,12 +1,12 @@
 # File Sync: Review and Practice
 
-No new knowledge here. Read the [Progressive Design Mainline](01-file-sync-progressive-design-mainline.md), close it, and work for 45–60 minutes.
+Read the [Progressive Design Mainline](01-file-sync-progressive-design-mainline.md), close it, and work for 45–60 minutes.
 
-Frame for every answer:
-
-```text
-pressure or failure → why the current design fails → minimal mechanism → guarantee → cost and boundary → verification signal
-```
+1. Identify the pressure or failure.
+2. Explain why the current design fails.
+3. Choose the smallest change that addresses it.
+4. State the guarantee and its cost.
+5. Name a measurement or test that could disprove the guarantee.
 
 ## 1. A 45-minute interview walkthrough
 
@@ -58,12 +58,12 @@ Either transport works. The key choice is that the notification carries only "na
 Writes serialize on one shard (fine at hundreds/s); the read stampede after each commit is smoothed by jittered wake-ups, a cached latest journal page and read replicas.
 
 **Q: How do you delete blocks safely?**
-Mark-and-sweep over all references with a multi-day grace period; never delete on the delete path; alert on any read of a block that was swept.
+Pin each block generation before commit and hold the pins until the references are durable. Use mark-and-sweep with a multi-day grace period to find candidates. Delete only if an atomic check confirms that the block is still unpinned and its generation has not changed since marking. Never sweep on the user delete path. Alert on any read of a swept block.
 
 ## 3. Common mistakes
 
 - Storing file bytes in the metadata database or proxying uploads through API servers.
-- Committing metadata before blocks exist.
+- Committing metadata without verifying and pinning every block.
 - Ordering changes by wall-clock timestamps instead of a per-namespace journal ID.
 - Silently picking a winner on conflict.
 - Sharding by file ID, which breaks per-namespace ordering and makes shared folders cross-shard.

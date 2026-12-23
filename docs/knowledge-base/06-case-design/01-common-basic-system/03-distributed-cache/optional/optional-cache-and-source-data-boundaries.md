@@ -1,70 +1,34 @@
 # Optional: cache and source data boundaries
 
-Read this article only if your business requires stronger read semantics than "allow bounded staleness". For the complete Cache-Aside process on the application side, see [Cache Read Link](../../../../05-general-design-patterns/01-cache-read-path/); here we only analyze the race conditions that will change the cache contract.
+The [cache-aside pattern](../../../../05-general-design-patterns/01-cache-read-path/README.md) keeps the database authoritative. What can a reader still see after a successful write?
 
-## 1. Baseline Contract
+## Read and write order
 
-```text
-Read: Cache HIT, or MISS after reading the Source and try to Fill
-Write: Submit Source of Truth first, then invalidate Cache
-```
+- **Read:** return a valid hit. On a miss, read the source and try to fill the cache. A failed fill need not fail the read.
+- **Write:** commit the source update first, then invalidate the cache. A failed invalidation does not roll back the committed write.
 
-The baseline guarantees that Source is the business fact, but it does not guarantee that the latest value is read every time. Must first declare:
+## Why commit before invalidating?
 
-- Maximum acceptable Staleness Window.
-- Whether to require Read-your-writes after writing.
-- When Cache or invalidation action fails, whether to read old, bypass or reject.
+If the writer deletes first, a reader can miss, read the still-current `v1` and refill it before the writer commits `v2`. No later invalidation removes that stale entry.
 
-Without these contracts, "Database is consistent with Cache" is not verifiable.
+Committing first avoids this ordering but **does not close the stale-read window**. Readers can hit `v1` between the commit and invalidation. If invalidation fails, the cached value can survive until expiry.
 
-## 2. There is still a window after deletion after submission
+## A late fill can outlive a successful invalidation
 
-When the Source has been submitted and the Cache has not been deleted, the Reader can hit the old value; when the deletion fails, the old value may be retained until the TTL. TTL only limits the returnable time from Fill time; if Late Fill exists, the bounded time of read requests and failure propagation will also be added, so TTL itself is not a proof of Source-relative Staleness.
+1. Reader A misses, reads `v1` from the database and pauses.
+2. Writer B commits `v2` and invalidates the cache.
+3. Reader A resumes and fills the empty cache with `v1`.
 
-A more dangerous intersection than "delete Cache first, then write Source" is:
+TTL starts at fill time, not commit time. A source-relative staleness bound must include the maximum delay of in-flight fills and any source replica lag. Storing a version only on the cached value cannot prevent this race: deletion removes the version too.
 
-```text
-Writer Delete Cache
-→ Reader MISS, read Source old value v1
-→ Writer commits new value v2
-→ Reader backfill v1
-```
+## Choose the guarantee
 
-Therefore, the baseline usually commits the Source first and then deletes the Cache, but still clears the stale window.
-
-## 3. Late Fill
-
-Even using commit-after-delete, this may occur:
-
-```text
-Reader A: MISS, read Source v1, paused
-Writer B: Submit v2, delete Cache
-Reader A: Backfill v1 after deletion
-```
-
-Simply putting `version=1` in Value is not enough to stop it: Cache may have forgotten to have seen v2 after deletion. To reject Late Fill, a comparable version lower bound is also required when writing.
-
-Optional mechanisms and costs:
-
-| Mechanism | What to gain | Cost / Boundary |
+| Mechanism | Benefit | Limit |
 |---|---|---|
-| Short TTL | Limit the longest natural survival of old values ​​| Cannot block windows, increase return to source |
-| Bypass after writing | Current writer can Read-your-writes | Other Readers may still read old |
-| Conditional Fill + Version Floor | Reject Fill below known lower bound | Requires monotonic version, atomic comparison and Floor recycling |
-| Reliable failure event | Deletion failure can be eventually repaired | Still during propagation; duplication and disorder need to be dealt with |
-| Authoritative reading | Directly satisfy strong semantics | Give up cache hit benefits |
+| Short TTL | Limits residence after a fill | Does not prevent races; increases origin traffic |
+| Bypass after writing | Read-your-writes from a source that includes the commit | Other readers may still see stale data |
+| Conditional fill | Reject fills below a known version floor | Check atomically and keep the floor across deletion until all older fills are impossible |
+| Durable invalidation event | Retry a failed deletion | Consumers must handle delayed, duplicate and out-of-order events |
+| Authoritative read | Use the source's consistency guarantee | No cache speedup |
 
-## 4. When to upgrade
-
-The baseline will only be exceeded if the following requirements are met:
-
-- Read-your-writes must be read immediately after successful writing.
-- Old values ​​for permissions, prices, or configurations have unacceptable consequences within the specified window.
-- Late Fill or invalidation failures have become a source of measurable errors.
-- Origin cannot afford Bypass or shorter TTL.
-
-If linearly consistent reads are required, you should go back to authoritative storage or choose a system that provides this consistency model. Do not continue to stack "double delete" and delay parameters to pretend to be strong consistency.
-
-## 5. Stopping point
-
-It can stop after explaining "Deletion after submission will still be stale", "How Late Fill occurs", "Why Version Floor has one more layer of status than Value's own Version". No further design of event schema, CDC platform, multi-region failure or code implementation.
+If a permission revocation requires linearizable reads, use a source that provides them. A second delayed delete cannot provide that contract.

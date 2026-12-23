@@ -1,10 +1,12 @@
 # Ticket Booking: Review and Practice
 
-No new knowledge here. Read the [Progressive Design Mainline](01-ticket-booking-progressive-design-mainline.md), close it, and work for 45–60 minutes.
+Read the [Progressive Design Mainline](01-ticket-booking-progressive-design-mainline.md), close it, and work for 45–60 minutes.
 
-```text
-pressure or failure → why the current design fails → minimal mechanism → guarantee → cost and boundary → verification signal
-```
+1. Identify the pressure or failure.
+2. Explain why the current design fails.
+3. Choose the smallest change that addresses it.
+4. State the guarantee and its cost.
+5. Name a measurement or test that could disprove the guarantee.
 
 ## 1. A 45-minute interview walkthrough
 

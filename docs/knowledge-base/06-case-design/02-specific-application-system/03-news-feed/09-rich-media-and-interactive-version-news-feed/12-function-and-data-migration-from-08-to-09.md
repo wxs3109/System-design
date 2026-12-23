@@ -2,9 +2,9 @@
 
 ## This is a function upgrade, not a capacity upgrade
 
-01–08 Keep the plain text Post, Follow, Delete, and Following Feeds unchanged. 09 adds Like, Reply, Repost, Quote, Bookmark, Poll, pictures and videos for the first time, so a new API, fact table and client version are required.
+Versions 01–08 keep the same text feed. Version 09 adds new APIs and authoritative records for interactions and media while preserving compatibility with older posts.
 
-## Like First time joining
+## Introducing likes without historical data
 
 New Like Facts:
 
@@ -15,11 +15,11 @@ unique(user_id, post_id)
 
 and add:
 
-- `POST /posts/{id}/likes`；
-- `DELETE /posts/{id}/likes`；
-- Interaction Outbox；
-- Counter Worker；
-- Notification Worker。
+- `POST /posts/{id}/likes`;
+- `DELETE /posts/{id}/likes`;
+- Interaction Outbox;
+- Counter Worker;
+- Notification Worker.
 
 There is no historical Like before going online, so Like Store and like_count start from 0. This isn't data loss, it's functionality that didn't exist before.
 
@@ -36,17 +36,17 @@ There is no historical Like before going online, so Like Store and like_count st
 
 - Reply/Quote is a new Post relationship, and the fields of the old Post can be compatible if they are empty.
 - Repost is a new user-Post relationship, accumulated since the function was opened.
-- The Conversation Index is created from a new Reply event and does not require Backfill (historical data supplementation) for historical conversations that do not exist.
+- The Conversation Index is created from a new Reply event and does not require Backfill for historical conversations that do not exist.
 
 ## Media
 
 PostMedia is an optional association. The old Post does not have a Media line and can still hydrate normally. The publishing service only allows binding if the media_id is READY and belongs to the author.
 
-## rollback
+## Rollback
 
 - Turn off the new API and feature flag, and the old plain text feed will continue to work;
 - The created Like/Reply/Media facts will not be deleted to avoid user data loss;
-- The new client hides the entrance, but the background consumer continues to process confirmed events;
+- Hide new controls while consumers continue processing acknowledged events;
 - Reopen after repair without regenerating business ID.
 
-[Return to the ninth edition directory](README.md)
+[Back to the version guide](README.md)

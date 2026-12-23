@@ -1,4 +1,4 @@
-# Job Scheduler：Parking Lot
+# Job Scheduler: Parking Lot
 
 The following topics are not required for completion of this case. Only reopen when real demand or measurement bottlenecks occur to avoid infinite expansion of Job Scheduler into a general platform.
 
@@ -46,11 +46,4 @@ Without measurement and recovery goals, complete protocols are not designed in a
 
 ## 4. Reopening rules
 
-The Parking Lot theme will enter the main design line only if it meets the following conditions:
-
-1. Real new requirements or measurement bottlenecks arise.
-2. It changes the architecture, invariants, dominant capacity, failure semantics, or external contracts.
-3. Be able to clearly explain the scenario in which it will fail if you don’t do it.
-4. Set new completion standards and stopping points for it.
-
-Otherwise, the Parking Lot status remains.
+Name a new requirement, failure or measured bottleneck. Explain where the current design fails and which guarantee or capacity limit changes. Define a test that would show the extension is sufficient.

@@ -1,40 +1,40 @@
 # Stable Ordering and Cursor Pagination
 
-## 1. Why sorting by time is not enough
+## Why sorting by time is not enough
 
-If multiple records have the same `created_at`:
+This query leaves the order of equal timestamps unspecified:
 
 ```sql
 ORDER BY created_at DESC
 ```
 
-The database can return these records in a different order on each query. Paging boundaries can miss records or duplicate records. The sorting must include a unique Tie-breaker:
+Rows with equal timestamps can change order between queries, causing omissions or duplicates at a page boundary. Add a unique tie-breaker:
 
 ```sql
 ORDER BY created_at DESC, post_id DESC
 ```
 
-## 2. Offset Pagination problem
+## Offset pagination under concurrent changes
 
 ```http
 GET /posts?offset=100000&limit=20
 ```
 
-question:
+Large offsets have several drawbacks:
 
 - The database needs to skip a large number of records;
-- Inserting new records after the first page will push Offset, causing duplication;
-- Deleting records will move the subsequent Offset forward, resulting in omissions;
-- It's hard to pin "snapshots seen on this view".
+- Inserting a row before the next offset can repeat a row from the previous page;
+- Deleting a row before that offset can skip an unseen row;
+- An offset alone does not pin a consistent snapshot.
 
-Offset is still suitable for: small result sets, background management pages, arbitrary page jumps and little data changes.
+Offset pagination can still be useful for small, slowly changing admin lists that need arbitrary page jumps.
 
-## 3. Keyset / Cursor Pagination
+## Keyset pagination with a cursor
 
-First page:
+Assume non-null, immutable sort keys, one row per user and post, and an index on `(user_id, rank_time DESC, post_id DESC)`. The first page uses:
 
 ```sql
-SELECT post_id, rank_time, content
+SELECT post_id, rank_time
 FROM feed_items
 WHERE user_id = :user_id
 ORDER BY rank_time DESC, post_id DESC
@@ -44,7 +44,7 @@ LIMIT 20;
 The next page uses the sort key of the last item on the previous page:
 
 ```sql
-SELECT post_id, rank_time, content
+SELECT post_id, rank_time
 FROM feed_items
 WHERE user_id = :user_id
   AND (rank_time, post_id) < (:last_rank_time, :last_post_id)
@@ -52,7 +52,9 @@ ORDER BY rank_time DESC, post_id DESC
 LIMIT 20;
 ```
 
-Cursor can encode:
+These queries return candidates, not post text. Batch-load the text and deletion status from the Post Store. For the full feed read path, also select `follow_id` from `feed_items` to check the follow interval against the Follow Store. Skip deleted or ineligible posts. Fetch more candidates if needed to fill the page.
+
+A cursor can encode the last sort key and query version:
 
 ```json
 {
@@ -62,60 +64,60 @@ Cursor can encode:
 }
 ```
 
-The external Cursor should be signed or encrypted to prevent the client from tampering with the internal location and filter conditions.
+Protect the cursor against tampering with a signature or authenticated encryption, or return an opaque reference to server-side state. A cursor does not grant access.
 
-## 4. Cursor must be bound to query semantics
+## Binding a cursor to the query
 
-Cursor is not just the last ID. It may also need to contain:
+Bind the cursor to the query, not just the last ID. Depending on the contract, include:
 
-- sort key;
-- Filter or its Hash;
-- Tenant/User；
-- Query Version；
-- Snapshot/Index Version；
-- Expiration time.
+- The full sort key;
+- Filters or their fingerprint;
+- Tenant and caller;
+- Query version;
+- Snapshot or index version;
+- Expiry.
 
-Otherwise, the client may use the Cursor used to search for A to search for B, or reuse the old Cursor to access data that should not be seen after permission changes.
+Reject a cursor if the tenant, caller, filters or query version no longer match. Recheck current authorization on every page, including snapshot reads.
 
-## 5. Semantics when data changes
+## Semantics when data changes
 
 ### Live Pagination
 
-Read the current data for each page. New content usually appears before the read boundary and does not affect page turning; deleted content will disappear naturally. Suitable for feed.
+Read current data on each page. With immutable sort keys, new posts ahead of the cursor generally appear on refresh, not on later pages. Deletions disappear. This suits a live feed but is not a fixed snapshot.
 
 ### Snapshot Pagination
 
-The first query fixes the Snapshot/Version, and subsequent pages read the same snapshot. Ideal for exports, billing, and background tasks that must be traversed in full. The price is saving a Snapshot or MVCC version.
+Pin a snapshot on the first request and read it on every later page. This supports complete exports or billing scans but requires retaining the snapshot or historical versions until traversal ends or the cursor expires.
 
 The choice must be made explicitly. You can't promise both real-time updates and a completely fixed collection across many pages.
 
-## 6. What to do if the ranking changes?
+## What happens when rankings change?
 
-`score` for personalized feeds may change over time. If the score is recalculated on the next page, the same Post will cross the Cursor boundary. plan:
+Recomputing a personalized score can move a post across the cursor boundary. Choose among these policies:
 
-- Fixed Ranking Version for a Session;
-- Pregenerated FeedItem with stable `rank_time`;
-- Accept a small number of duplicates and remove them by the client by pressing `post_id`;
-- Use Snapshot for strong integrity requirements.
+- Pin the actual scores and tie-breakers for the session, not just the ranking algorithm;
+- Precompute entries with a stable `rank_time`;
+- Accept occasional duplicates and deduplicate by `post_id` on the client. This cannot recover omissions;
+- Use a snapshot if complete traversal is required.
 
-Refer to [News Feed homepage read](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/04-home-page-reading-and-feeditem.md).
+Refer to [News Feed homepage read](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/04-home-page-reading-and-feeditem.md#home-feed-read-path).
 
-## 7. Shard query
+## Cross-shard pagination
 
-If the same user's feeds are placed in one shard by `user_id`, the Cursor only needs a single shard sort key. If you must merge across multiple shards:
+If each user's feed lives on one shard, one local sort boundary is sufficient. When merging pages from several shards:
 
-- Each shard saves an independent Cursor;
-- The aggregation layer performs K-way Merge;
-- Cursor volume and state complexity increase;
-- Each shard delay will increase the tail delay.
+- Track the last emitted position per shard, or reuse a global boundary if all shards support the same unique ordering;
+- Merge sorted results at the aggregation layer without advancing past unreturned rows;
+- Budget for larger cursors or server-side merge state;
+- Set a deadline for the slowest required shard.
 
 This is also why access patterns should affect shard keys: common pagination is best placed on a single logical partition.
 
-## 8. Checklist
+## Pagination checklist
 
 - Is the sort key unique, immutable, and indexed?
-- Is Cursor bound to Tenant, Filter and Query Version?
-- Use Live or Snapshot semantics?
-- Are duplications or omissions allowed when adding, deleting and rearranging?
-- Can the Cursor be forged or reused over the long term?
-- How many shards do one paging need to access after sharding?
+- Is the cursor bound to the tenant, caller, filters and query version?
+- Does the API promise live or snapshot pagination?
+- Are duplicates or omissions acceptable after insertions, deletions or ranking changes?
+- How does the server detect cursor tampering and enforce expiry?
+- How many shards must each page read?

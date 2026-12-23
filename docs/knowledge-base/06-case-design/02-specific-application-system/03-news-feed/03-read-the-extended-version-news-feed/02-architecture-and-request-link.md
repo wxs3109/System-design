@@ -1,33 +1,48 @@
-# Architecture and request link
+# Read scaling: architecture and request paths
 
-## Small architecture diagram
+## Read and write architecture
+
+```mermaid
+flowchart TD
+    API["Feed API"] -->|Writes| P["Primary"]
+    P -->|Synchronous| S["Failover standby"]
+    P -->|Asynchronous| R["Read replica"]
+    API -->|Candidates| C["Redis"]
+    API -->|Miss| R
+```
 
 [Open editable Draw.io diagram](assets/news-feed-read-scale.drawio)
 
 ## Write path
 
-Posting, following, and unfollowing are still written to Primary simultaneously, and the second version of synchronous replication confirmation is still used:
+The primary still commits posts, follows and unfollows with synchronous replication:
 
-```text
-Client → API Gateway → News Feed API → PostgreSQL Primary
+```mermaid
+flowchart LR
+  n0["Client"]
+  n1["API Gateway"]
+  n2["News Feed API"]
+  n3["PostgreSQL Primary"]
+  n0 --> n1 --> n2 --> n3
 ```
 
 The transaction returns after reaching the persistence confirmation boundary of the second version. This version does not have a business queue, nor does it wait for the background to generate a feed.
 
-## Home page reading path
+## Home feed read path
 
-```text
-Client → API Gateway → Feed Query API
-├─ Redis: Following / Post / First screen cache
-                         └─ PostgreSQL Read Replica：Follow JOIN Post
+```mermaid
+flowchart LR
+  C[Client] --> G[API Gateway] --> F[Feed Query API]
+  F --> R[Redis: Following / Post / First screen cache]
+  F -->|miss| PG[PostgreSQL Read Replica: Follow JOIN Post]
 ```
 
 Basic steps:
 
 1. Query the short TTL first screen cache.
 2. When there is a miss, the first version of Feed SQL is executed on the read replica.
-3. Batch reading or Backfill (historical data supplementation) Post text caching.
-4. Press `(created_at, post_id)` to generate the next page cursor.
+3. Fetch post bodies in batches and populate the post cache.
+4. Use the last returned `(created_at, post_id)` pair as the next page cursor.
 5. The first page of results is cached with a short TTL, subsequent pages are generally not cached.
 
 ## Why still keep JOIN?
@@ -38,8 +53,8 @@ The purpose of this release is to isolate and scale read workloads, not to chang
 
 - Feed Query API switches to healthy replicas.
 - When all replicas are unavailable, return acceptable fresh caches first.
-- Strict flow limitation is required when returning to the main database to protect writing transactions such as posting and following.
+- Rate-limit fallback to the primary to protect post and follow writes.
 
-Read Replica is for performance, allowing a short delay; synchronous Standby of 02 is for data security. The two roles cannot be mixed into one copy without a clear RPO to reduce costs.
+A read replica serves queries and may lag. The synchronous standby protects acknowledged writes and must remain ready for promotion.
 
-[Return to the third edition directory](README.md)
+[Back to the version guide](README.md)

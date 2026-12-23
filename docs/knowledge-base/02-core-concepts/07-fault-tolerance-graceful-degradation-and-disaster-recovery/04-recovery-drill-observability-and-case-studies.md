@@ -1,84 +1,82 @@
-# Recovery Drill, Observability and Case Studies
+# Recovery Drills, Observability and Case Studies
 
-## 1. Security sequence for a zone switch
+## Regional failover for a single-primary database
 
-The following is a general sequence for systems with a single master fact base:
+A zone failure affects part of a region; a regional failure can remove every zone in it. If healthy zones retain a quorum and sufficient capacity, recover within the region. For a regional outage with a standby elsewhere:
 
-1. Declare the incident and freeze unnecessary changes;
-2. Fencing writes in the original region to prevent dual masters;
-3. Confirm the replication sites in the target region and quantify the actual data loss window;
-4. Improve the target region’s fact base;
-5. Restore critical read-only first, and then restore necessary writes;
-6. Restore Outbox, Queue and Worker, and limit the catch-up rate;
-7. Gradually rebuild the hotspot cache and derived index from the fact store;
-8. Directed reconciliation of failure time windows;
-9. Verify user semantics, SLI, data verification and actual RPO/RTO;
-10. Maintain the original geographical isolation, develop a controlled failback, and do not switch back immediately.
+1. Declare the incident and freeze unrelated changes.
+2. Fence the original primary and verify that it cannot commit. Do not enable a second writer if fencing is uncertain.
+3. Compare the target replica's durable log position with the last known committed position. Apply available logs and establish whether the possible loss meets the RPO. Escalate an unknown or unacceptable gap.
+4. Promote the verified target replica under a new epoch and update routing. Scaling compute alone does not transfer write authority.
+5. Validate critical reads and guarded writes before gradually restoring traffic.
+6. Align outbox and consumer positions with the recovery point. Resume workers with a bounded catch-up rate.
+7. Rebuild derived indexes and warm hot cache entries from authoritative records.
+8. Reconcile affected orders, payments and events across the disruption window.
+9. Verify user-visible correctness and service indicators. Compare measured data loss and downtime with RPO and RTO.
+10. Keep the former primary fenced until it is resynchronized. Plan a controlled failback rather than immediately reversing the switch.
 
-DNS switching is also affected by TTL, client cache, and long connections; "modifying DNS" cannot be considered an instantaneous completion.
+Changing DNS does not move all traffic immediately. Account for resolver caching, client behavior and long-lived connections.
 
-## 2. Recovery drill and fault injection
+## Recovery drill and fault injection
 
-### What to practice?
+### Failures to rehearse
 
-- Kill a process, node or an availability zone;
-- Injects high latency, packet loss, DNS failures, and connection pool exhaustion;
-- Let the database copy fall behind and perform master cut;
+- Simulate loss of a process, node or availability zone;
+- Exercise latency, packet loss, DNS failures and pool exhaustion;
+- Rehearse the promotion decision with a lagging standby;
 - Clear a rebuildable derived partition;
 - Restore the backup at a specified point in time;
 - Simulate misconfiguration, certificate expiration and permission revocation;
-- Rate-limited replay of DLQs and verification that no duplicate side effects occur.
+- Replay dead letters at a bounded rate and verify that no effects occur twice.
 
-### How to control risks
+### Limiting the impact of a drill
 
-The drill should have clear assumptions, scope of impact, stopping conditions, rollback methods, and observation indicators. Execute in test environment and single instance/single tenant first, and then expand to availability zone or region. Don't just verify "the process is up", but also verify:
+Define the hypothesis, scope, stop conditions, rollback procedure and metrics. Start in an isolated test environment before widening the scope. Verify more than process health:
 
 - User request correctness and SLO;
 - Data invariants, row counts/checksums and reconciliation differences;
-- Whether Retry, Circuit Breaker and Graceful Degradation trigger as expected;
-- Actual RPO and RTO;
+- Whether retries, circuit breakers and fallback paths behave as expected;
+- Measured data loss and time to restore each service tier;
 - Whether the on-call staff can complete the recovery using the runbook alone.
 
-## 3. Mapping from alarms to recovery actions
+## From alerts to recovery actions
 
-Basic indicators include:
+Start with these signals:
 
-- User success rate, P95/P99, downgrade ratio;
-- Timeout Rate, Error Rate and Circuit Breaker status of each dependency;
-- Concurrency, connection pooling, queue length and number of rejections;
+- User success rate, P95/P99, degraded response rate;
+- Timeout rate, error rate and breaker state per dependency;
+- Concurrency, connection pool usage, queue length and rejected requests;
 - Queue lag and oldest message age;
-- Replication Lag, Primary/Replica roles and Failover times;
+- Replication lag, primary and replica roles, and failover duration;
 - Backup age and restore test results;
 - DLQ age, replay progress and reconciliation differences.
 
-"The oldest feed task is older than 30 seconds and still growing" is a better indicator of user impact than "queue has 1 million messages". The former can also guide consumption reduction, sharding repair, and rate limiting catch-up. See [News Feed: Observability and Recovery](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/12-observability-and-recovery.md) for the complete case.
+An alert that the oldest feed task has exceeded 30 seconds and is still aging signals a freshness problem. Check worker capacity, shard health and available headroom before increasing the catch-up rate. See [News Feed: Observability and Recovery](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/12-observability-and-recovery.md) for the complete case.
 
-## 4. Three specific decision-making cases
+## Recovery decisions by failure type
 
-### Case A: Recommended service failure
+### Recommendation service failure
 
-Home page assembly relies on recommendation services, and continuous timeouts lead to accumulation of web threads. Set 100 ms Timeout, independent concurrency pool, and Circuit Breaker; fallback to popular content when Circuit Breaker Open. Only a small number of Probe Requests are placed after recovery.
+Slow recommendations can tie up every homepage worker. Give recommendations an isolated concurrency limit and a deadline, for example 100 ms. When the breaker opens, serve popular content instead. After a cooldown, admit a few probes before resuming normal traffic.
 
-**Trade-offs**: The quality of personalization decreases, but the homepage is still usable; popular lists need to have expiration caps and obvious monitoring.
+**Trade-off:** the homepage stays usable but loses personalization. Bound the age of the fallback list and monitor how often users receive it.
 
-### Case B: Ticket inventory master node loses contact
+### Ticket inventory primary loses contact
 
-The read copy can still display the seat map, but it cannot confirm which party has the latest writing rights. Stop locking/payment confirmation, select a new master through consensus or fencing, and then resume writing.
+A replica can display a timestamped seat map but must not confirm reservations without authority. Suspend new holds and confirmations. Establish a new leader through the ownership protocol, fence the old one and verify committed state before resuming writes.
 
-**Trade**: Sacrifice write availability during partitioning to avoid oversold and double confirmation. Read-only pages must indicate that inventory may change.
+**Trade-off:** lower write availability prevents overselling and duplicate confirmations.
 
-### Case C: Accidentally deleting database table
+### Accidental table deletion
 
-Three online replicas will quickly replicate `DROP TABLE`, so replicas cannot replace backups. Immediately prevent further writing, select the PITR time point before accidental deletion to restore to the isolation environment, replay the allowed incremental log, verify the business invariants and then perform controlled switching.
+Accidental table deletion can propagate to every online replica. Isolate affected writes, restore to a point before the deletion in a separate environment, recover valid later changes without replaying the mistake and verify invariants before cutover.
 
 **Trade-off**: The closer you get to zero RPO, the more complex the logging and recovery process becomes; continuing writes during recovery also makes merging more difficult.
 
-## 5. Acceptance Checklist
+## Acceptance Checklist
 
-- How to perform regional recovery sequence, rate limit catch-up, directed reconciliation and failback?
-- What were the actual RPO/RTO and open issues from the most recent exercise?
+- How does the runbook cover regional failover, bounded catch-up, reconciliation and failback?
+- Did measured data loss and recovery time meet the RPO and RTO in the last drill? What remains unresolved?
 - Can the time window, shards, tenants and data objects affected by the failure be located?
 - After recovery, are business invariants verified instead of just looking at instance health?
 - Were the runbooks, permissions and owners actually available at the time of the incident?
-
-[Return to detailed directory](README.md)

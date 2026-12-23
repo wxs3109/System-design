@@ -1,18 +1,14 @@
 # Optional: Erasure coding and layout evolution
 
-This article is only read when you need to compare Replica, Erasure Coding and online migration in depth, and is not required for first time completion.
+Compare replication and erasure coding under the same failure model, then trace how to migrate a live layout.
 
 ## 1. Select layout from fault contract
 
-Redundant design answers first:
+Before choosing a layout, answer these questions:
 
-```text
-What kind of faulty unit is protected?
-→ The maximum number of units allowed to be lost at the same time
-→Write when to confirm
-→ Is Degraded Read acceptable?
-→ How soon redundancy must be restored
-```
+- Which failure domains must the object survive, and how many can fail together?
+- When can the service acknowledge a write?
+- Are degraded reads acceptable, and how quickly must repair finish?
 
 Replica/Fragment quantities alone cannot answer these questions. If three Replicas fall in the same power domain, they can only protect some of them from Disk/Node failures. $m$ in $(k+m)$ is the encoding upper limit of lost Fragment; if multiple Fragments share a Failure Domain, domain failure may lose multiple Fragments at one time.
 
@@ -39,14 +35,9 @@ The formula only describes theoretical Data Amplification. Real physical capacit
 
 Manifest needs to express at least:
 
-```text
-objectVersion
-layoutGeneration
-codec(k, m) or replica count
-fragment identities and locations
-fragment / chunk checksums
-logical size
-```
+- Object version, layout generation and logical size.
+- Codec parameters or replica count.
+- Fragment IDs, locations and checksums for fragments and chunks.
 
 PUT can publish the Manifest only after the confirmation conditions of the current Generation are met. You can't release a layout that will be "completed in the future" and still claim full durability. If the business chooses to allow Degraded Write, it must be defined as a different contract and limit the exposure window.
 
@@ -72,10 +63,10 @@ When Fragment is missing, the system may need to read at least $k$ pieces of inf
 So measure:
 
 - Normal/Degraded Read Bytes Amplification.
-- Encode / Decode CPU。
-- Repair Read / Write Bytes。
+- Encode / Decode CPU.
+- Repair Read / Write Bytes.
 - East-West networking and Storage Node I/O during single domain failure.
-- The interaction between front-end P99 and Repair Backlog.
+- How the repair backlog affects P99 latency for foreground requests.
 
 Encoding saves capacity, but moves some of the cost to network, CPU, latency, and recovery.
 
@@ -90,16 +81,14 @@ This will introduce:
 - One Pack damage affects many Objects, Repair priority and Blast Radius change.
 - Read Amplification appears for Range Read and random small reads.
 
-Only re-enable Packing when small object metadata / IOPS have been measured as the dominant bottleneck; for first time learning just know that Size Distribution changes layout choices.
+Consider packing only when measurements show that per-object metadata or I/O dominates. Test against the actual distribution of object sizes.
 
 ## 7. When to stop
 
-Stop after you can explain the following questions:
+Check your understanding:
 
-- Why $m$ is not a synonym for Failure Domain number.
-- Where to place costs between Replica and EC.
-- Manifest Generation How to make migration not expose mixed layout.
-- Repair / Migration Why use CAS and delayed recycling.
-- Why can't small objects be mechanically applied to large objects EC?
-
-Don't keep deriving Galois Field implementations, precise Stripe parameters, disk file formats, and vendor product configurations.
+- Why is $m$ not necessarily the number of failure domains the layout can lose?
+- How do replication and erasure coding trade storage for repair cost?
+- How do layout generations prevent readers from mixing fragments during migration?
+- Why use compare-and-swap and delayed reclamation during repair or migration?
+- Why might an erasure code designed for large objects be inefficient for small ones?

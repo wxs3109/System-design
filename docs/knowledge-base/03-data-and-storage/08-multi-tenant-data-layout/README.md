@@ -1,182 +1,98 @@
-# Multi-tenant Data Layout
+# Multi-tenant data layout
 
-The key to a multi-tenant system is not to "add an extra column to the table", but to allow each piece of data to answer: **Which tenant does it belong to, who can access it, where should it be placed, and how can it be individually migrated or deleted? **
+Every tenant-owned record needs four answers: **Who owns it? Who can access it? Where does it live? How can it be moved or deleted independently?** A tenant column is only part of the answer.
 
-This article only discusses the impact of these issues on data models and queries. Authentication, Rate Limiting, cell architecture, capacity scheduling and fault isolation are the responsibility of other chapters.
+## Ownership and isolation boundaries
 
-## 1. First distinguish four types of boundaries
-
-| Concept | Typical meaning | Whether it is usually used as a data isolation boundary |
+| Concept | Meaning | Isolation role |
 |---|---|---|
-| Tenant | Corporate, school or independent client | Yes |
-| Workspace | Collaboration space within Tenant | Typically not a top-level isolation boundary |
-| User | Login identity, can join multiple Tenants | No |
-| Subscription / Capacity | Billing or computing resource ownership | Not necessarily, cannot replace Tenant |
+| Tenant | Organization or independent customer | Top-level boundary in this model |
+| Workspace | Collaboration space within a tenant | May impose additional access rules |
+| User | Identity with memberships in one or more tenants | Identity alone does not select an authorized tenant |
+| Subscription or capacity | Billing or compute allocation | Does not establish data ownership |
 
-For example, when a user joins two companies A and B at the same time, User is the global identity, and Membership expresses its role in each Tenant. Business Items usually belong to Tenant and may further belong to Workspace.
+A user can have different roles at two companies. Store each role on the relevant membership. Define whether items can move between tenants, what workspace deletion means, which aggregates may cross tenants and whether billing ownership differs from data ownership.
 
-Before designing, it should be clear:
+## Storage layouts
 
-- Which field is the stable Tenant ID;
-- Can objects be moved from one Tenant to another;
-- What data can be aggregated across Tenants;
-- Whether deletion of Workspace means deletion of Item;
-- Whether billing ownership and data ownership are the same.
+### Shared tables
 
-Don't omit these semantics just because your current product only has one organizational structure.
+Many tenants share a schema, and each tenant-owned row carries `tenant_id`. This improves resource utilization and simplifies upgrades. Every query must enforce scope, large tenants can compete for resources, and restoring or exporting just one tenant requires explicit filtering.
 
-## 2. Three basic layouts
+### Per-tenant schemas
 
-### 2.1 Sharing table
+Separate schemas within one database give names and migrations clearer boundaries. Many schemas complicate upgrades and connection management. Verify privileges and routing: naming a schema after a tenant does not secure it.
 
-Multiple Tenants use the same set of tables, and each row carries tenant_id.
+### Per-tenant databases
 
-| Advantages | Cost |
-|---|---|
-| Low cost, unified Schema and operation and maintenance methods | Each query must correctly restrict Tenants |
-| Small tenants have high utilization | Large tenants may affect shared resources |
-| Function upgrade is simple | Single-tenant migration, recovery and export are more complex |
+Independent databases can simplify tenant-specific recovery, residency and capacity management. Costs include idle capacity for small tenants, connection and upgrade overhead, and additional work to aggregate operational metrics. Verify physical isolation separately.
 
-Suitable for tenants that are large in number and similar in size and whose isolation requirements are not so high that they must be physically separated.
+### Hybrid placement
 
-### 2.2 Per-tenant Schema
+Small tenants can share storage while large or regulated tenants use dedicated databases. Keep an authoritative placement record with `tenant_id`, location, region, status and routing version. Resolve the location from the stable tenant ID rather than encoding database addresses in business IDs. See [partitioning and hotspots](../../02-core-concepts/08-partition-sharding-and-hotspot/README.md).
 
-Tenants share a database instance but use different schemas.
+## Tenant-scoped keys
 
-It provides clearer naming and migration boundaries than shared tables, but as the number of schemas grows, version upgrades and connection management will become complex. Also confirm whether the selected database actually treats the Schema as a security boundary and cannot just rely on the naming convention.
+In this shared-table model, workspace and item IDs are unique within a tenant.
 
-### 2.3 Per-tenant database
-
-Each Tenant uses an independent database.
-
-| Advantages | Cost |
-|---|---|
-| Isolation, single-tenant recovery and data residency are more straightforward | High number of databases, connections and upgrade costs |
-| Capacity can be configured independently for large customers | Cross-tenant operational analysis requires additional summary links |
-| Single tenant migration boundaries are clear | Small tenants have low resource utilization |
-
-It's suitable for large tenants, strong isolation, independent keys, specific geographies or contract requirements, and is not the default answer.
-
-### 2.4 Mixed layout
-
-A hybrid approach is commonly used in real-life systems: a large number of small tenants share storage, and large tenants or regulated tenants use independent databases.
-
-Hybrid placement requires an authoritative Tenant Placement record containing at least tenant_id, placement, region, and status. The business code checks routing based on Tenant ID instead of writing the database address into the object ID or business logic.
-
-This article only defines this Data Contract; how to split, rebalance and handle Hotspot, see [Partition, Sharding and Hotspot Governance](../../02-core-concepts/08-partition-sharding-and-hotspot/).
-
-## 3. How to enter Schema with Tenant ID
-
-In the shared table, tenant_id should appear in all tenant data and its query path.
-
-Assuming that Item belongs to Workspace, the minimum relationship is as follows:
-
-| table | primary key or stable identifier | key constraint |
+| Table | Key | Constraint |
 |---|---|---|
-| Tenant | tenant_id | Tenant globally unique |
-| Workspace | tenant_id + workspace_id | workspace_id is at least unique within Tenant |
-| Item | tenant_id + item_id | Item must refer to the same Tenant's Workspace |
-| Membership | tenant_id + user_id | The same user has only one valid membership in one Tenant |
+| Tenant | `tenant_id` | Globally unique tenant |
+| Workspace | `(tenant_id, workspace_id)` | One workspace per local ID |
+| Item | `(tenant_id, item_id)` | Reference a workspace in the same tenant |
+| Membership | `(tenant_id, user_id)` | One current membership per user and tenant |
 
-### Primary key and unique key
+### Primary keys and business uniqueness
 
-- If the ID is only generated within Tenant, the primary key must contain tenant_id.
-- Even if item_id is globally unique, common indexes still tend to start with tenant_id because queries always limit tenants first.
-- Item names are unique within a workspace: `UNIQUE (tenant_id, workspace_id, normalized_name)`. Dropping `workspace_id` would enforce a different rule: no two workspaces in a tenant could reuse a name.
-- If an idempotent key is only valid within a tenant, its unique constraint should also contain tenant_id.
+- Include tenant scope in keys for tenant-local IDs. A global surrogate ID does not remove the need to enforce ownership.
+- Item names are unique within a workspace: `UNIQUE (tenant_id, workspace_id, normalized_name)`. Dropping `workspace_id` would prevent two workspaces within one tenant from reusing a name.
+- If an idempotency key is valid only within a tenant, include that tenant in its uniqueness constraint.
 
 ### Foreign keys and references
 
-Only saving the workspace_id may mistakenly connect the Item of tenant A to the Workspace of tenant B. Intra-tenant references in the shared table should also carry tenant_id, and composite foreign keys or equivalent constraints should be used as much as possible to ensure that the Tenants at both ends are the same.
+Reference `Workspace` using `(tenant_id, workspace_id)`. Using only `workspace_id` could attach an item to another tenant's workspace. Prefer a composite foreign key or an equivalent enforced constraint. Where the database cannot enforce it, validate the relationship on the write path, protect it against concurrent changes and audit stored references. Offline checks alone are not prevention.
 
-If the database cannot express the constraint directly, the application must verify and continuously discover cross-tenant references using offline checks. "IDs will most likely not collide" cannot be regarded as an isolation guarantee.
+### Indexes
 
-### Index
+List the actual queries: item lookup, workspace pagination by update time and item ID, tasks by status, and membership lookup. Each path must constrain the tenant. `tenant_id` need not lead every index, but a scoped equality prefix often helps. See [composite index order](../04-index-and-query-path/README.md#choosing-composite-index-order).
 
-The index should be derived from the real access pattern, for example:
+## Tenant context in queries
 
-- Check by Tenant and Item ID;
-- Paging by Tenant, Workspace, and update time;
-- List background tasks by Tenant and status;
-- Query Membership by Tenant, User.
+Authenticate the caller, verify membership and authorize the requested resource and action. Derive trusted tenant context from that decision rather than trusting a client-supplied ID. Fetch an item within its tenant rather than checking ownership after an unscoped lookup.
 
-tenant_id is not mechanically placed first in every index; however, any intra-tenant query must have a query path that both limits the tenant and complies with the filtering and sorting methods. For the specific order of indexing, see [Index and Query Path](../04-index-and-query-path/).
+1. Require tenant context in data access methods, including background jobs, exports and cleanup tasks.
+2. Apply tenant predicates to reads, writes, joins and deletes.
+3. Where supported, add row-level security and verify how pooled connections reset tenant context.
+4. Record tenant scope in audit events.
+5. Create two test tenants with the same local IDs. Verify that a caller authorized for only one cannot read or modify the other's records or create cross-tenant references.
 
-## 4. Query must carry Tenant Context
+## Moving a tenant to a dedicated database
 
-Tenant IDs should not be arbitrarily claimed by clients and then trusted directly. After the request is authenticated and membership checked, the service forms a trusted Tenant Context and passes it to the data access layer.
+Keep business IDs stable during the move. Enumerate the tenant's authoritative records, capture concurrent writes and compare counts, versions and business invariants at a common checkpoint. Fence the old writer before enabling the new one. Record the routing version and switch time. See [migration and cutover](../../05-general-design-patterns/10-evolution-and-data-migration/README.md).
 
-The data access interface should be prioritized to "get the Item from a certain Tenant" instead of "get the record by Item ID, and then the caller remembers to check the Tenant". Background tasks, scheduled cleaning, and export tools must also carry Tenant Context; they are often more likely to miss filter conditions than online APIs.
+## Residency, export and deletion
 
-Possible lines of defense include:
+### Data residency
 
-1. The Repository method requires tenant_id;
-2. The query constructor automatically injects Tenant conditions;
-3. Database Row-Level Security serves as an additional line of defense;
-4. Log and audit event recording Tenant ID;
-5. The test specially constructs the same local ID of two Tenants, and verifies that cross-reading or cross-writing cannot occur.
+Record permitted locations in tenant placement. Check source records, derived indexes, analytics and backups against that policy. Keep only necessary routing metadata in a global catalog. Confirm what identifying information may leave the designated region.
 
-The semantics and connection pooling behavior of Row-Level Security must be determined by the specific product documentation. It reduces risk but is not a substitute for proper data models and authorization checks.
+### Tenant export
 
-## 5. What data contracts are required for large tenants to be placed independently?
+Define which authoritative records, relationships, blobs, versions and audit events to export. Identify omitted rebuildable indexes, the snapshot represented, and how to verify counts, checksums and referential integrity.
 
-When migrating a large tenant from a shared library, the Tenant ID of the business object should remain unchanged. Applications rely on Tenant Placement to find the data location, rather than sensing "which database is this".
+### Tenant deletion
 
-The data layer must support at least:
+Mark the tenant as deleting and block new writes. Track cleanup of database rows, objects, search entries, caches, analytical copies and pending jobs. Document legal holds, backup expiration and evidence of completed cleanup. Deleting the tenant row alone does not remove all its data. See [deletion and tombstones](../09-schema-evolution-and-data-life-cycle/README.md#soft-deletion-hard-deletion-and-tombstones).
 
-- Complete enumeration of authoritative records by Tenant;
-- Identify new writes that occur during migration;
-- Compare quantities, versions and key business invariants between source and target;
-- Prevent the old location from continuing to accept writes after switching;
-- Keep auditable migration status and switchover time.
+## Tenant isolation pitfalls
 
-The concern here is "what data must be enumerable and verifiable". The operating mechanisms of Dual Write, Replay, Cutover and Rollback belong to the general migration mode and will not be discussed in this article.
+A user ID cannot identify a tenant when one user belongs to several organizations. A globally unique item ID does not establish permission. A safe online lookup does not protect a background export that omits the tenant predicate.
 
-## 6. Data Residency, Export and Delete
+## Tenant layout and isolation test plan
 
-### Data Residency
-
-Tenant Placement should record the authoritative territory. New objects, derived indexes, analysis data, and backups all need to inherit the corresponding region or compliance tags. You cannot just place the main database in a designated region and declare that data residency is complete.
-
-The global catalog should ideally hold only the minimal metadata required for routing. Whether tenant names, user IDs or content summaries can be saved needs to be confirmed according to specific compliance requirements.
-
-### Tenant-level export
-
-A verifiable export shall state:
-
-- What authoritative objects and relationships are included;
-- Whether to include blobs, historical versions and audit records;
-- whether derived indexes are omitted since they can be rebuilt;
-- Which Point-in-time or Version Checkpoint does Export correspond to?
-- How to check record count, object checksum and referential integrity.
-
-### Tenant level deletion
-
-Deleting a Tenant does not mean deleting a Tenant table. The removal manifest should cover references in authoritative databases, object stores, search indexes, caches, analytical replicas, and asynchronous tasks.
-
-You can first mark the Tenant as deleting to prevent new writes, and then delete and verify according to the list. The expiration method, legal retention and audit evidence in the backup must be stated separately; we cannot promise that all copies will disappear instantly after the database is deleted.
-
-For details on Soft Delete, Tombstone, Retention and Derived Data Cleanup, see [Schema Evolution and Data Lifecycle](../09-schema-evolution-and-data-life-cycle/).
-
-## 7. Common mistakes
-
-- Only tenant_id is saved in the top-level table, and sub-tables can be inferred through multiple joins;
-- Treating User ID as Tenant ID cannot indicate that a user belongs to multiple organizations;
-- The unique key forgets the Tenant boundary, resulting in different customers not being able to use the same name;
-- Online API has Tenant filtering, but background tasks and management scripts do not;
-- Use the sub-database name to carry the tenant identity, and the object identification will change after migration;
-- The main database is sufficient for data residence, but search, analysis or backup will copy the data to other regions;
-- Only verify "cannot find other people's data", cross-tenant writing and references will fail without verification.
-
-## 8. Output of this article
-
-After completing your multi-tenant data design, you should be left with:
-
-1. Relationship and ownership rules of Tenant, Workspace, User, and Subscription;
-2. Choice of shared tables, per-tenant Schema, per-tenant database or hybrid layout;
-3. The position of Tenant ID in primary key, unique key, foreign key and index;
-4. Tenant Context delivery rules for online requests and background tasks;
-5. Tenant Placement, data residency, export and deletion contracts;
-6. At least one set of cross-tenant string read, string write, and error reference tests.
-
-This is enough to support application-level design. Cells, capacity isolation, shard migration and scheduling strategies should be left to core concepts, general patterns or specific platform cases.
+- [ ] Map tenant, workspace, user and billing ownership.
+- [ ] Justify shared, dedicated or hybrid placement.
+- [ ] Show tenant scope in keys, constraints, references and query paths.
+- [ ] Trace trusted tenant context through requests and jobs.
+- [ ] Document placement, residency, export and deletion contracts.
+- [ ] Test that unauthorized cross-tenant reads, writes and references fail without changing data.

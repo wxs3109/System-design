@@ -6,19 +6,19 @@ The most important architectural split of API Gateway is to separate "configurat
 
 | Part | Responsible content | Whether it is located in the user request path |
 |---|---|---|
-| Control plane | API registration, routing, certificates, authentication methods, Rate Limiting rules, grayscale publishing | No |
+| Control plane | API registration, routing, certificates, authentication methods, rate limiting rules, canary rollouts | No |
 | Data plane | Receives requests, executes local rules, selects backends, forwards and returns responses | Yes |
 
 ```mermaid
-flowchart LR
-    O[Operator / CI] --> A[Admin API]
-    A --> V[Validate and Compile]
-    V --> C[(Versioned Config Store)]
-    C --> P[Config Distributor]
-    P -. immutable snapshot .-> G1[Gateway AZ-1]
-    P -. immutable snapshot .-> G2[Gateway AZ-2]
-    P -. immutable snapshot .-> G3[Gateway AZ-3]
-    U[Client Traffic] --> G1
+flowchart TB
+    O["Operator / CI"] --> A["Admin API"]
+    A --> V["Validate and Compile"]
+    V --> C[("Versioned Config Store")]
+    C --> P["Config Distributor"]
+    P -. immutable snapshot .-> G1["Gateway AZ-1"]
+    P -. immutable snapshot .-> G2["Gateway AZ-2"]
+    P -. immutable snapshot .-> G3["Gateway AZ-3"]
+    U["Client Traffic"] --> G1
     U --> G2
     U --> G3
 ```
@@ -40,10 +40,10 @@ Each Gateway instance saves locally:
 - Current configuration snapshot and last stable version;
 - Routing table, certificate and public key cache;
 - Service discovery results and backend health status;
-- Local current limit counting and short-term result caching;
+- Local rate-limit counters and short-lived cached results;
 - Connection pooling, Circuit Breaker status and few runtime statistics.
 
-Gateway does not store factual data such as orders, users, or payments. After an instance fails, other instances can take over new requests.
+The gateway does not own authoritative business data such as orders, users or payments. If an instance fails, other instances can take new requests.
 
 ## A secure configuration release
 
@@ -51,9 +51,9 @@ Gateway does not store factual data such as orders, users, or payments. After an
 2. Publish to a small number of canary Gateway instances first.
 3. Check configuration ACK, routing error rate, `4xx/5xx` and latency.
 4. After the indicators become normal, gradually expand according to the availability zone.
-5. Roll Back to the last stable snapshot when a problem occurs.
+5. If errors rise, publish the last stable snapshot under a newer version number.
 
-Configuration releases should not overwrite older versions; rollbacks should be a reactivation of known stable versions rather than in-field modification of bad configurations.
+Keep older versions immutable. A rollback republishes known stable content as a new version rather than editing the bad configuration in place.
 
 ## What to do when the control plane fails
 
@@ -63,6 +63,6 @@ When the control plane is temporarily unavailable:
 - It is forbidden to receive new configurations that cannot be persisted;
 - Certificates and public keys must be actively refreshed and alerted before expiration;
 - Service discovery can use the last known instance for a short period of time, but must respect instance health checks;
-- After the control plane is restored, check the configuration version of each instance and reissue the outdated version.
+- After the control plane is restored, check the version on each instance and send the latest verified snapshot to lagging instances.
 
-Therefore, a control plane failure primarily affects "changeability" and should not immediately disrupt an already functioning API.
+A control-plane outage delays changes. Continue serving only while the last validated snapshot and required credentials remain valid.

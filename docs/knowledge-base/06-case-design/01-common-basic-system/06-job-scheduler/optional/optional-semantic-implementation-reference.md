@@ -1,56 +1,56 @@
-# Optional: Semantic implementation reference
+# Optional: scheduler transaction boundaries
 
-These snippets are only used to bring the core semantics down to transaction boundaries, not the complete schema, runnable code, or specific database implementation.
+These SQL examples use data-modifying common table expressions. Assume unique execution IDs, a fresh attempt ID and lease token per claim, and a lease deadline derived from the database clock. Initialize `executions.attempt_number` to zero for each new execution. A failed insert rolls back its paired update.
 
-## 1. Enqueue is the same transaction as Outbox
+## 1. Enqueue and publish intent atomically
 
 ```sql
 BEGIN;
-
-UPDATE executions
-SET status = 'QUEUED'
-WHERE execution_id = :execution_id
-  AND status = 'SCHEDULED';
-
--- Insert only if the update affects a row
+WITH queued AS (
+    UPDATE executions
+    SET status = 'QUEUED'
+    WHERE execution_id = :execution_id
+      AND status = 'SCHEDULED'
+      AND scheduled_at <= CURRENT_TIMESTAMP
+    RETURNING execution_id
+)
 INSERT INTO execution_outbox(message_id, execution_id, status)
-VALUES (:message_id, :execution_id, 'PENDING');
-
+SELECT :message_id, execution_id, 'PENDING' FROM queued;
 COMMIT;
 ```
 
-Semantics: Either the state transition and the sending intention exist, or neither exists. Publisher marks `SENT` after receiving MQ persistence confirmation.
+If cancellation wins, `queued` is empty and the insert writes zero rows. For a retry, use `RETRY_WAIT` and check `next_attempt_at` instead. The publisher marks a row `SENT` only after durable broker acknowledgment.
 
-## 2. Worker CAS and ACK
+## 2. Claim and acknowledgment
 
 ```sql
 BEGIN;
-
-UPDATE executions
-SET status = 'RUNNING',
-    current_attempt_id = :attempt_id,
-    lease_token = :lease_token,
-    lease_expires_at = :expires_at
-WHERE execution_id = :execution_id
-  AND status = 'QUEUED';
-
--- Create an Attempt only if the update affects a row
-INSERT INTO attempts(...) VALUES (...);
-
+WITH claimed AS (
+    UPDATE executions
+    SET status = 'RUNNING',
+        current_attempt_id = :attempt_id,
+        attempt_number = attempt_number + 1,
+        lease_token = :lease_token,
+        lease_expires_at = :expires_at
+    WHERE execution_id = :execution_id
+      AND status = 'QUEUED'
+    RETURNING execution_id, current_attempt_id, attempt_number
+)
+INSERT INTO attempts(execution_id, attempt_id, attempt_number)
+SELECT execution_id, current_attempt_id, attempt_number FROM claimed
+RETURNING attempt_id, attempt_number;
 COMMIT;
 ```
 
-```text
-Transaction failed → No ACK
-Affected zero rows → Duplicate/Expired messages, ACK
-Submit successfully → ACK, then execute the business
-```
+Use the returned attempt ID and number only **after commit**:
 
-MQ Consumer Ownership does not replace this authoritative database preemption.
+- Failed or uncertain commit: do not acknowledge or execute. Redelivery and lease recovery resolve the outcome.
+- Commit with no returned row: acknowledge the duplicate or stale message without executing.
+- Commit with one returned row: acknowledge and run under that lease. A crash after acknowledgment is recovered by the lease reaper.
 
-## 3. Reaper and Fencing conditions
+## 3. Lease expiry and fencing
 
-Attempt and Lease observed during Reaper write-time revalidation scan:
+For an expired attempt with retries remaining, recheck the values observed by the scan. Use the same guards when marking an exhausted execution `FAILED` instead.
 
 ```sql
 UPDATE executions
@@ -60,12 +60,13 @@ WHERE execution_id = :execution_id
   AND status = 'RUNNING'
   AND current_attempt_id = :observed_attempt_id
   AND lease_token = :observed_lease_token
-  AND lease_expires_at <= :observed_expiry;
+  AND lease_expires_at = :observed_expiry
+  AND lease_expires_at <= CURRENT_TIMESTAMP;
 ```
 
-The result reported by the Worker also carries the current `attemptId + leaseToken`. The affected zero line means that the lease has been renewed, taken over or entered into a final state, and the current situation cannot be overwritten.
+Zero rows means the observation is no longer actionable. Renewals and worker results require `RUNNING`, the matching attempt and token, and a lease **still valid** at the point of the write. Use a fresh database time reading for that decision rather than a worker timestamp or a stale transaction start time.
 
-If the downstream supports fencing, it can use monotonic `attemptNumber` to reject writes that are older than the seen version.
+A downstream receiver can reject older attempt numbers after seeing a higher one. This cannot undo an earlier effect: deduplicate a one-time action by execution ID.
 
 ## 4. Keyset Pagination
 
@@ -81,13 +82,4 @@ LIMIT :batch_size;
 
 Stable compound sorting avoids large offsets. Cursors only optimize scan progress; losing a cursor should result in overlapping scans rather than permanently skipping tasks.
 
-## 5. Implement boundaries
-
-It is deliberately not specified here:
-
-- Complete fields, DDL, indexes and error codes;
-- Fixed Lease, Heartbeat or Batch parameters;
-- Specific MQ/database products;
-- Fixed Shard number, ID bit layout and migration protocol.
-
-These decisions require real workloads, benchmarks, and product contracts. If a piece of implementation cannot explain which invariant it protects, it should not enter the core design.
+Periodically rescan overdue buckets from the beginning. A cursor alone can miss an execution inserted behind it. Choose batch size and heartbeat frequency from measured scan delay and write load.

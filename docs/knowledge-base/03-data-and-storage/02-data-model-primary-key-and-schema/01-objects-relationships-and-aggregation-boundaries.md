@@ -1,8 +1,8 @@
-# Objects, relationships and aggregation boundaries
+# Objects, relationships and aggregate boundaries
 
-The first step in the model is to determine which data have independent identities, which are just attached values, and which relationships themselves carry business status.
+Distinguish objects with independent identities from values that belong to another object. Some relationships also carry business state.
 
-## Entity: has an independent identity
+## Entities and stable identity
 
 If an object needs to be individually referenced, updated, audited, or deleted, it should generally have a stable ID:
 
@@ -14,9 +14,9 @@ Reservation(reservation_id, user_id, show_id, state, expires_at)
 
 Names and titles change and are not a substitute for stable IDs.
 
-## Value Object: attached to other objects
+## Value objects
 
-It is not necessary for Value to have a global identity, for example:
+A value object belongs to another object and needs no independent identity:
 
 ```text
 Money(amount, currency)
@@ -24,9 +24,9 @@ ImageVariant(width, height, object_key)
 Address(city, region, postal_code, ...)
 ```
 
-An Image Variant may also evolve into an Entity if it later requires independent retries, audits, authorizations, and lifecycles. Boundaries depend on business operations, not type names.
+An image variant may become an entity if it later requires independent retries, audits, authorizations, and lifecycles. Boundaries depend on business operations, not type names.
 
-## The relationship itself may also be a model
+## Relationships with their own state
 
 The following relationship is more than just two IDs:
 
@@ -34,44 +34,26 @@ The following relationship is more than just two IDs:
 Follow(follower_id, followee_id, created_at)
 ```
 
-If the product supports pending, blocked, source, or notification settings, this relationship will have additional fields and states. At this point it should be built into a clear model, rather than a string of IDs hidden in User.
+A relationship may record pending or blocked status, how it started and notification preferences. At this point it should be modeled explicitly rather than stored as a list of IDs on the user.
 
-## Aggregate Boundary: What changes are needed as a whole
+## Aggregate boundaries and atomicity
 
-The "aggregation" here is not the `SUM` of the analysis query, but a set of data that needs to jointly maintain business invariants.
+An aggregate groups records that must preserve an invariant together. It is different from a SQL aggregation such as `SUM`.
 
-Take Order as an example:
+- **Order**
+  - `order_id`: stable identifier
+  - `customer_id`: reference to the customer
+  - `state`: current order status
+  - `total_amount`: sum of line amounts in this example
+  - `OrderLine[]`: the order's line items
 
-```text
-Order
-├── order_id
-├── customer_id
-├── state
-├── total_amount
-└── OrderLine[]
-```
-
-If "the order total is equal to the sum of the amounts of all order lines" needs to be true in one modification, Order and OrderLine usually belong to the same transaction boundary.
-
-Customer should therefore not be embedded in every Order:
-
-- Customer has an independent life cycle;
-- A Customer is referenced by many Orders;
-- Modifying customer information should not overwrite all historical orders.
+If the total must equal the sum of line amounts after every change, commit the affected lines and total in one atomic transaction. The customer has a separate lifecycle and may be referenced by many orders. Changing customer details should not rewrite order history.
 
 Orders can still save a snapshot of the address and display name when the order was placed, because historical transactions need to reproduce the facts at that time. This is intentionally redundant.
 
-## Do not increase the aggregation infinitely
+## Bounded aggregates
 
-Embedding all of a user's posts, followers, and notifications into a User will result in:
-
-- Objects grow infinitely over time;
-- Small modifications require updating large objects;
-- Multiple requests compete for the same record;
-- Unable to independently paging and retaining;
-- Single-object atomic capability becomes a throughput bottleneck.
-
-"Often read together" is not a sufficient condition. Also ask whether they need to jointly maintain invariants, and whether there is a clear upper bound on the set size.
+Embedding every post, follower and notification in a user record creates unbounded growth. Small updates contend on one large record, and independent pagination and retention become difficult. Reading data together is not enough to justify embedding. Ask which invariants require atomic updates and how large the collection can grow.
 
 ## Three cases
 
@@ -84,24 +66,24 @@ Embedding all of a user's posts, followers, and notifications into a User will r
 
 ### Ticket Booking
 
-- Seat is a stable position within a session;
-- Reservation is a user's reservation, with independent status and expiration time;
+- Seat inventory identifies a seat within a show;
+- A reservation has its own status and expiration time;
 - Payment has a provider-issued payment ID and an independent life cycle;
-- All fields of Payment should not be stuffed directly into Seat.
+- Reference the payment separately from seat inventory.
 
 ### Multi-tenant data platform
 
-- Item is an object saved by the user; Operation is a business run;
+- Item is an object saved by the user; Operation represents one requested run;
 - Attempt is an actual execution of Operation;
-- Retry can create a new Attempt, but cannot create multiple business operations;
+- A retry may create a new attempt but must reuse the original operation ID;
 - After the Item is updated, the old Operation must still be able to indicate the definition version it executes.
 
-## Checklist
+## Aggregate checklist
 
-- [ ] Each Entity has a stable ID and a clear life cycle;
-- [ ] The business fields carried by the relationship are not hidden in the objects at both ends;
-- [ ] Invariants that must be maintained together fall within the boundaries of supportable atoms;
-- [ ] Unbounded collections do not embed a single parent object;
-- [ ] Historical snapshots have been distinguished from current authoritative facts.
+- [ ] Assign a stable ID and lifecycle to each entity.
+- [ ] Model relationship attributes explicitly.
+- [ ] Place each invariant within an atomic transaction boundary the store supports.
+- [ ] Keep unbounded collections out of the parent record.
+- [ ] Distinguish historical snapshots from current authoritative facts.
 
-[Return to the table of contents of this section](README.md)
+[Data modeling overview](README.md)

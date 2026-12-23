@@ -1,16 +1,13 @@
-# Proximity Service: the main line of progressive design
-
-This is the only must-read knowledge line. Each step answers:
-
-> Pressure or failure → Why the current design fails → Minimal new mechanism → Guarantee obtained → Cost and boundary
+# Proximity Service: progressive design
 
 Assumptions are fixed in the [README](README.md#acceptable-nfr-design-assumptions).
 
 ## 1. Fix the contract
 
 ```text
-GET /v1/search/nearby?lat=37.7764&lng=-122.4172&radius=5000&category=cafe&limit=20&cursor=...
-→ { businesses: [ { id, name, lat, lng, distance_m } ... ], next_cursor }
+GET /v1/search/nearby?lat=37.7764&lng=-122.4172&radius=5000
+    &category=cafe&limit=20&cursor=...
+→ { businesses: [ { id, lat, lng, distance_m } ... ], next_cursor }
 
 GET  /v1/businesses/{id}
 POST /v1/businesses            (owner)
@@ -21,7 +18,7 @@ DELETE /v1/businesses/{id}     (owner or moderator)
 Decisions:
 
 - Search returns ids, coordinates and distance only; details come from `getBusiness` (or a batched call). This keeps the search result small and cacheable separately from details.
-- Pagination uses a cursor that encodes the last `(distance, id)` so pages are stable even when two businesses share a distance. See [Stable ordering and cursor pagination](../../../02-core-concepts/10-time-ordering-and-unique-id/04-stable-ordering-and-cursor-pagination.md).
+- To break distance ties, page by `(distance, id)` within the same index snapshot. See [Stable ordering and cursor pagination](../../../02-core-concepts/10-time-ordering-and-unique-id/04-stable-ordering-and-cursor-pagination.md).
 - Search is eventually consistent with edits (≤ 10 minutes); `getBusiness` reads the latest detail from cache or DB.
 - The client should round coordinates it logs; the server does not store raw user coordinates with user ids.
 
@@ -32,7 +29,7 @@ Decisions:
 | Peak search QPS | 100 M × 5 / 86,400 × ~3.5 | ≈ 20,000/s | One DB cannot serve it; but stateless service + replicas can |
 | Write QPS | 100k/day | ≈ 1–2/s | Writes are negligible → optimize for reads, accept async index |
 | Business table | 200 M × 1 KB | 200 GB | Fits a single primary with replicas; sharding not required by size |
-| Geo index entries | 200 M × (8 B id + 8 B cell + 8 B lat/lng) ≈ 24 B | ≈ 5 GB (×2 for overhead ≈ 10 GB) | **Fits in memory on one machine** → replicate the whole index instead of sharding it |
+| Geo index entries | 200 million entries × 24 bytes per entry (ID, cell and coordinates) | ≈ 5 GB (×2 for overhead ≈ 10 GB) | **Fits in memory on one machine** → replicate the whole index instead of sharding it |
 | Per-replica throughput | ~5,000 searches/s each (each search reads ~9 cells + distance filter) | 4 replicas at peak, 6–8 with headroom and AZ spread | Read replicas, not shards |
 
 The key insight: the index is small (GBs) and writes are tiny; the problem is read QPS and latency. That pushes toward full replication of the index, not partitioning.
@@ -55,47 +52,48 @@ Why it fails: two 1-D indexes cannot answer a 2-D proximity query efficiently. W
 
 Geohash interleaves latitude and longitude bits and encodes them in base32. Each extra character subdivides the cell into 32. Shared prefix ⇒ same larger cell.
 
-| Length | Cell size (approx., at equator) | Typical radius served |
+| Length | Cell size (approx., at equator) | Example radius for a 3×3 cover near the equator |
 |---|---|---|
-| 4 | 39 km × 19.5 km | 5–20 km (the 19.5 km side limits it) |
-| 5 | 4.9 km × 4.9 km | 0.6–5 km |
+| 4 | 39 km × 19.5 km | 5–19 km |
+| 5 | 4.9 km × 4.9 km | 0.6–4.8 km |
 | 6 | 1.2 km × 0.6 km | ≤ 0.6 km |
 | 7 | 153 m × 153 m | ≤ 150 m |
 
-Index: a table `geohash_index(geohash6, business_id)` (or store geohash at length 6 and query prefixes). For radius $r$, pick the longest length whose cell is at least $r$ in its **smaller** dimension, so the circle fits within the center cell plus its 8 neighbors. East–west cell width shrinks with cos(latitude) (a length-5 cell is ~2.4 km wide at 60° N), so compute the precision from the cell size at the query latitude, or drop one level at high latitudes; a 5 km radius is slightly larger than a length-5 cell (4.9 km) even at the equator, so a correct 5 km search uses length 4 (more candidates, removed by the distance filter) or queries a 5×5 block at length 5.
+Index: a table `geohash_index(geohash7, business_id)` with prefix lookups. For radius $r$, pick the longest length whose cell is at least $r$ in its **smaller** dimension, so the circle fits within the center cell plus its 8 neighbors. East–west cell width shrinks with cos(latitude) (a length-5 cell is ~2.4 km wide at 60° N), so compute the precision from the cell size at the query latitude, or drop one level at high latitudes; a 5 km radius is slightly larger than a length-5 cell (4.9 km) even at the equator, so a correct 5 km search uses length 4 (more candidates, removed by the distance filter) or queries a 5×5 block at length 5.
 
 ### Boundary problems and the fix
 
 1. Two points a meter apart can sit in cells with no common prefix (e.g. across the equator or prime meridian, or any cell edge).
 2. A point near the edge of the center cell has neighbors in the adjacent cell.
 
-Fix (invariant 2): always query the center cell **and its 8 neighbors**, then compute the true distance and drop points outside the radius (invariant 3).
+Choose a block that covers the entire search circle. Near the equator, a 5 km query can use nine coarse cells or 25 finer ones. Verify coverage against the bounding box at the actual latitude, wrapping longitude at the date line. If neither block covers it, choose coarser cells or enumerate all intersecting cells.
 
 ```mermaid
 flowchart TD
-    Q["search(lat, lng, 5 km)"] --> P["precision: geohash length 4 (or 5 with a 5×5 block)"]
-    P --> C["center cell 9q8y + 8 neighbors"]
-    C --> L["lookup business ids in 9 cells"]
-    L --> F["haversine filter: keep distance ≤ 5 km"]
-    F --> S["sort by distance, take limit"]
-    S --> R{"fewer than limit results?"}
-    R -->|yes, expand| P2["shorter geohash (bigger cells) or more rings"]
-    R -->|no| Out[return page]
+    P{"Verified cover for this radius?"} -->|Coarse| A["3 × 3: 9 cells"]
+    P -->|Fine| B["5 × 5: 25 cells"]
+    A --> L["Look up and deduplicate IDs"]
+    B --> L
+    L --> F["Filter by distance and sort"]
+    F --> R{"Page full or radius limit reached?"}
+    R -->|Yes| O["Return up to the requested limit"]
+    R -->|No| E["Increase radius up to the limit"]
+    E --> P
 ```
 
-Not enough results (desert)? Expand by using a shorter geohash or by adding a ring of neighbors, up to the maximum radius the product allows.
+For a fixed-radius request, start at the requested radius and treat it as the limit. An expanding search may start smaller but must never silently exceed that limit. Sort by distance and then business ID before paging. Bind the cursor to the query and index version; if that snapshot is unavailable, request a refresh.
 
 ### Option B: Quadtree (adaptive)
 
 Recursively split a square into four children until each leaf holds at most, say, 100 businesses. Dense cities get deep small leaves; oceans stay as one big leaf.
 
-- Search: find the leaf containing the point, then walk to neighboring leaves until enough results.
+- Search: find the leaf containing the point, then visit cells by minimum possible distance until every unvisited cell is farther than the current kth result or outside the requested radius.
 - Memory: 200 M / 100 ≈ 2 M leaves; with internal nodes ≈ 2.7 M nodes × ~100 B ≈ under 1 GB, plus the 200 M ids (~1.6 GB) — fits in memory.
 - Build: from the full table at startup, minutes for 200 M points. Updates touch a leaf and may split it; concurrent updates complicate a shared in-memory tree, so servers typically rebuild or apply changes in batches.
 
 ### Option C: S2 / H3 style cells
 
-S2 projects the sphere onto a cube and orders cells on each face with a Hilbert curve; cell ids are 64-bit integers, and a "region coverer" returns a small set of cells (of mixed levels) that cover any circle. H3 uses hexagons, whose neighbors are all equidistant. Both avoid geohash's distortion near the poles and its arbitrary neighbor jumps. Cost: libraries and concepts are less familiar; region covering is computed per query.
+S2 projects the sphere onto a cube and orders cells on each face with a Hilbert curve; cell ids are 64-bit integers, and a "region coverer" returns a small set of cells (of mixed levels) that cover any circle. H3 uses mostly hexagons, with some pentagons. Neither index makes grid distance an exact substitute for geographic distance. Cost: libraries and concepts are less familiar; region covering is computed per query.
 
 ### Decision
 
@@ -105,8 +103,8 @@ Geohash with neighbor expansion is the interview default: easy to explain, easy 
 
 A 5 km circle in Manhattan may contain 50,000 restaurants; in Nevada, three.
 
-- Dense area: limit by category filter first and return only the nearest `limit` results. Do not truncate a cell's list to a fixed number of candidates (e.g. the first 2,000): that silently drops nearer businesses and breaks invariant 3. Instead search **nearest first**: start with fine cells (length 6 or 7) around the point and add rings until `limit` results lie within a distance $d$ such that every unsearched cell is farther than $d$; only then stop. A 5 km search in Manhattan therefore never touches the full 5 km of candidates when the user asks for the nearest 20. Later pages continue from the cursor's distance.
-- Sparse area: expand radius in steps (ring by ring) until `limit` or the max radius.
+- Dense area: limit by category filter first and return only the nearest `limit` results. Do not truncate a cell's list to a fixed number of candidates (e.g. the first 2,000): that silently drops nearer businesses and breaks invariant 3. Instead search **nearest first**: start with fine cells (length 6 or 7) around the point and add rings until `limit` results lie within a distance $d$ such that every unsearched cell is farther than $d$; only then stop. A 5 km search in Manhattan often avoids scanning the full 5 km of candidates when the user asks for the nearest 20. Later pages continue from the cursor's distance.
+- Sparse area: expand radius in steps (ring by ring) until the page is full or the requested radius is reached.
 - Quadtree handles this naturally; geohash needs the explicit rules above. That is the most honest reason to prefer an adaptive index.
 
 ## 6. Pressure: 20,000 QPS and p99 < 200 ms → scale reads
@@ -114,7 +112,7 @@ A 5 km circle in Manhattan may contain 50,000 restaurants; in Nevada, three.
 ### Stateless service + replicated index
 
 ```mermaid
-flowchart LR
+flowchart TD
     LB[Load Balancer] --> S1[LBS 1]
     LB --> S2[LBS 2]
     LB --> SN[LBS N]
@@ -132,7 +130,7 @@ flowchart LR
 
 ### Sharding: when and how
 
-Shard only if the index outgrows memory (e.g. you add rich attributes) or the region is legally separated. Shard by **geography** (region or top-level cell), not by business id — otherwise every search fans out to all shards. Geographic shards are uneven (Tokyo vs Antarctica), so assign multiple small regions per shard and keep a directory. Searches near a shard edge must query two shards. See [Shard key and routing strategy](../../../02-core-concepts/08-partition-sharding-and-hotspot/02-shard-key-and-routing-strategy.md).
+Shard only if the index outgrows memory (e.g. you add rich attributes) or the region is legally separated. Shard by **geography** (region or top-level cell), not by business id — otherwise every search fans out to all shards. Geographic shards are uneven (Tokyo vs Antarctica), so assign multiple small regions per shard and keep a directory. Query every shard that intersects the search area. See [Shard key and routing strategy](../../../02-core-concepts/08-partition-sharding-and-hotspot/02-shard-key-and-routing-strategy.md).
 
 ### Caching
 
@@ -170,25 +168,26 @@ Pressure: 5 M drivers every 5 s ≈ 1 M updates/s; a position older than ~30 s i
 Changes:
 
 1. **In-memory index, no durable history on the hot path.** Store `cell → set(driver_id)` and `driver_id → (lat, lng, cell, ts)` in an in-memory store (e.g. Redis with sorted sets or its GEO commands, which are geohash-based). Persistence of location history, if needed, goes asynchronously to a stream for analytics.
-2. **Shard by cell** (city or geohash prefix), because both updates and queries are local; 1 M updates/s across ~50 shards ≈ 20k/s each (dense cities need several shards, so map small cells to shards through a directory rather than one city per shard). A driver crossing a shard boundary is removed from the old shard and added to the new one; a query near a boundary reads both shards, and TTL filtering hides a stale duplicate left by a failed removal.
+2. **Shard by cell** (city or geohash prefix), because both updates and queries are local; 1 M updates/s across ~50 shards ≈ 20k/s each (dense cities need several shards, so map small cells to shards through a directory rather than one city per shard). When a driver crosses a shard boundary, add the new position and remove the old one. During the overlap, keep the record with the latest `ts` for each driver ID.
 3. **TTL / timestamp filtering** (invariant 5): entries without an update in 30 s are dropped or ignored.
-4. **Cell change only on boundary crossing**: most updates only refresh `ts` and coordinates; moving between cells is a remove + add.
+4. **Cell change only on boundary crossing**: ignore updates with an older or equal `ts`. Most updates only refresh `ts` and coordinates. Change cell membership only when the driver moves to a different cell.
 5. **Update suppression**: clients send only when moved > 50 m or every N seconds; this halves write load cheaply.
-6. **Query by snapshot**: a rider query reads the center cell + neighbors from the in-memory shard, filters by distance and freshness.
+6. **Query by snapshot**: query every shard that intersects the search area. Merge candidates by driver ID before filtering by distance and freshness.
 
 ```mermaid
 sequenceDiagram
     participant D as Driver app
     participant G as Location gateway
-    participant S as Cell shard (in-memory)
+    participant S as Cell shards (in-memory)
     participant R as Rider search
     D->>G: (id, lat, lng, ts) every 5 s
-    G->>S: upsert position, move cell if changed
-    R->>S: nearby(lat, lng, 2 km)
-    S-->>R: drivers with ts > now - 30 s, sorted by distance
+    G->>S: upsert if ts is newer, move cell if changed
+    R->>S: query all shards intersecting the 2 km search circle
+    S-->>R: candidate IDs, coordinates and ts
+    R->>R: keep latest ts per ID, filter by age and distance, sort by distance
 ```
 
-Failure: losing a shard loses current positions for a city; drivers re-report within 5 s, so the index self-heals — no replication needed for correctness, only for availability during those seconds. Matching, dispatch and fairness belong to [Ride Dispatch](../10-ride-dispatch/).
+Failure: losing a shard loses current positions in its cells; drivers re-report within 5 s, so the index self-heals — no replication needed for correctness, only for availability during those seconds. Matching, dispatch and fairness belong to [Ride Dispatch](../10-ride-dispatch/).
 
 ## 9. Failure windows
 
@@ -199,7 +198,7 @@ Failure: losing a shard loses current positions for a city; drivers re-report wi
 | Cache cluster down | Higher latency, replicas take full load | Size replicas for cache-miss peak, or shed low-priority traffic |
 | Primary business DB down | Edits fail or queue; search unaffected | Failover |
 | Out-of-order CDC events | Without versions, a moved business may jump back | Versioned upserts |
-| Moving-object shard down | No drivers shown in that city for ~5–10 s | Re-reports refill the index |
+| Moving-object shard down | Drivers in affected cells missing for ~5–10 s | Re-reports refill the index |
 
 ## 10. Where to stop
 

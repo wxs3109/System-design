@@ -8,7 +8,7 @@ Default learning path:
 2. [Progressive Design Main Line](01-pastebin-the-main-line-of-progressive-design.md).
 3. [Review and Practice](02-pastebin-review-and-practice.md).
 
-The ordering of metadata and blob writes, and the deletion / expiry window, are deepened in [`optional/`](optional/). Version history, end-to-end encryption UX, collaborative editing and multi-Region stay in the [Parking Lot](PARKING-LOT.md).
+For optional topics, see [further practice](#further-practice). Version history, end-to-end encryption UX, collaborative editing and multi-Region stay in the [Parking Lot](PARKING-LOT.md).
 
 ## Interview guide
 
@@ -44,7 +44,7 @@ In scope:
 
 Out of scope:
 
-- Editing a paste in place or version history (see [Parking Lot](PARKING-LOT.md)).
+- Editing a paste in place or version history (see [Parking Lot](PARKING-LOT.md#1-editing-and-version-history)).
 - Full-text search across pastes, comments, forks, collaboration.
 - Files larger than 1 MB through the normal API (a separate direct-upload path is sketched only).
 - Building the content-moderation classifier itself.
@@ -53,10 +53,10 @@ Out of scope:
 
 | Item | Assumption |
 |---|---|
-| Creates | Peak 1,000/s, average ~100/s → ~8.6 M pastes/day, ~3 B per year |
+| Creates | Peak 1,000/s, average ~100/s → ~8.6 M pastes/day, ~3 billion per year |
 | Reads | Peak 10,000/s at origin, average ~1,000/s; viral public pastes go through a CDN |
 | Size | Max 1 MB on the normal path; median 10 KB, mean ~20 KB (skewed by a few large pastes) |
-| Storage growth | 3 B/year × 20 KB ≈ 60 TB/year of content; metadata ~300 B each → ~1 TB/year |
+| Storage growth | 3 billion pastes/year × 20 KB ≈ 60 TB/year of content; metadata ~300 B each → ~1 TB/year |
 | Retention | ~70 % of pastes carry an expiry ≤ 1 month; the rest are kept → long-term growth ~20 TB/year of content |
 | Read latency | Public read P99 < 200 ms end to end; metadata lookup P99 < 20 ms |
 | Durability | Confirmed content: RPO < 1 min, RTO < 1 h; object-store durability is the content source of truth |
@@ -67,23 +67,24 @@ Out of scope:
 
 | Concept | Meaning |
 |---|---|
-| Paste ID | 8 Base62 characters (62^8 ≈ 2.2 × 10^14), unguessable because unlisted pastes rely on it |
-| Metadata | id, owner, visibility, created_at, expires_at, status (`ACTIVE`, `DELETED`, `TAKEN_DOWN`), burn flag, content key, size, checksum, encrypted flag |
+| Paste ID | 8 Base62 characters ($62^8 \approx 2.2 \times 10^{14}$), randomly assigned; not a substitute for authorization |
+| Metadata | id, owner, visibility, created_at, expires_at, status (`PENDING`, `ACTIVE`, `DELETED`, `TAKEN_DOWN`), burn flag, content key, size, checksum, encrypted flag |
 | Content blob | Immutable object at key `content/<id>/<random-suffix>`, written once |
-| Visibility | `PUBLIC` (listed, cacheable), `UNLISTED` (anyone with the link, cacheable only privately), `PRIVATE` (owner / allowed users only) |
+| Visibility | `PUBLIC` (listed, cacheable), `UNLISTED` (anyone with the link, no response caching), `PRIVATE` (owner / allowed users only) |
 
 Metadata is the source of truth for whether content may be shown; the blob is only bytes.
 
 ## 5. Target architecture map
 
 ```mermaid
-flowchart LR
+flowchart TD
     Writer --> API[Paste API + Rate Limit]
     API --> Meta[(Metadata Store)]
     API --> Obj[(Object Storage)]
     API -.scan.-> Mod[Moderation Queue]
 
-    Reader --> CDN[CDN for public pastes]
+    Reader -->|Public| CDN[CDN for public pastes]
+    Reader -->|Other reads| Read
     CDN --> Read[Read Service]
     Read --> Cache[(Metadata + small content cache)]
     Read --> Meta
@@ -95,28 +96,21 @@ flowchart LR
     Sweeper -.purge.-> CDN
 ```
 
-Pressure chain:
+What justifies each part of the design?
 
-```text
-One table with a TEXT column
-→ 60 TB/year of blobs bloat the database
-→ Metadata / content separation + object storage
-→ Two stores, one logical version
-→ Write ordering: blob first, metadata commits visibility
-→ Reads at 10 k/s and viral pastes
-→ Cache metadata, CDN only for PUBLIC
-→ Private and unlisted access
-→ Fail-closed auth, unguessable IDs, no public cache
-→ Expiry, delete, take-down within 5 min
-→ Read-time check + sweeper + purge
-→ Anonymous abuse
-→ Rate limit + async moderation
-```
+| Pressure | Mechanism |
+|---|---|
+| 60 TB/year of blobs bloat the database | Metadata / content separation + object storage |
+| Two stores, one logical version | Write ordering: blob first, metadata commits visibility |
+| Reads at 10 k/s and viral pastes | Cache metadata, CDN only for PUBLIC |
+| Private and unlisted access | Check private ACLs, randomize unlisted IDs and avoid shared caching |
+| Expiry, delete, take-down within 5 min | Read-time check + sweeper + purge |
+| Anonymous abuse | Rate limit + async moderation |
 
 ## 6. Core invariants
 
 1. Metadata is the only authority for visibility, expiry and deletion; the read path checks it before returning bytes.
-2. A paste becomes visible only after both the blob and the metadata are durable; a failed create leaves at most an orphan blob, never a visible half-paste.
+2. A paste becomes visible only after both the blob and the metadata are durable; an incomplete create can leave pending metadata or an orphan blob, never a visible half-paste.
 3. Blobs are immutable; a key is never overwritten, so caches of content can never be "wrong", only unauthorized or expired.
 4. Private content is never stored in a shared cache tier that skips the authorization check, and never on the CDN.
 5. Expired, deleted or taken-down pastes stop being served within 5 min; physical deletion of bytes may lag.
@@ -141,15 +135,6 @@ Without the documents you can:
 - Implement "burn after reading" without letting two readers both see it.
 - Explain what client-side encryption protects and what the server still learns.
 
-## 9. Directory
+## Further practice
 
-```text
-README.md
-01-pastebin-the-main-line-of-progressive-design.md
-02-pastebin-review-and-practice.md
-optional/
-  optional-write-ordering-and-orphan-cleanup.md
-  optional-expiry-delete-and-burn-after-reading.md
-PARKING-LOT.md
-REVIEW.md
-```
+[Expiry, delete and burn after reading](optional/optional-expiry-delete-and-burn-after-reading.md), [Write ordering and orphan cleanup](optional/optional-write-ordering-and-orphan-cleanup.md). See also the [case review](REVIEW.md) and [deferred design questions](PARKING-LOT.md).

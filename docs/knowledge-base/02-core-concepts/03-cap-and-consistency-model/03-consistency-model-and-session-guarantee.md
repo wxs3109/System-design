@@ -1,117 +1,117 @@
-# Consistency Model and Session Guarantee
+# Consistency Models and Session Guarantees
 
-The Consistency Model specifies what read and write history is allowed under concurrency and failures. The name of the model must correspond to the behavior that users can observe, otherwise "strong" and "weak" are just adjectives.
+A consistency model specifies which read and write histories are allowed under concurrency and failure. Describe the behavior a client can observe rather than promising “strong” or “weak” consistency.
 
-## Intuition of common models
+## What each consistency model promises
 
-| Model | Main Commitments | What Users Might See | Common Scenarios |
+| Model | Guarantee | What a reader may see | Examples |
 |---|---|---|---|
-| Linearizability | Each operation occurs atomically at a certain point between the call and the return, and respects the real time sequence | Completed writes will not be ignored by subsequent reads | Lock, Leader Election, inventory ownership, account status |
-| Sequential Consistency | All clients agree on the same operation sequence, but it is not required to match the real time | The newly completed write may be queued to the back in the global order | A few coordination scenarios, parallel computing |
-| Causal Consistency | Causal operations are visible in causal order, unrelated concurrent operations can be out of order | Replies will not appear before the messages they reference; unrelated Post orders can be different | Social, collaborative documents, messaging systems |
-| Consistent Prefix | What is read is the prefix of a legal history, and intermediate states will not be skipped | Can fall behind, but "step 3 is missing but step 2 is missing" | Asynchronous copy of ordered log |
-| Eventual Consistency | After new writing is stopped and communication is restored, the replica finally converges | The old value is temporarily read, and the values ​​​​are different in different replicas | Derived View of Cache, Search Index, count, and Feed |
+| Linearizability | Operations appear atomic and respect real-time order. | A completed write is visible to a later read unless superseded. | Locks, leader election, inventory ownership |
+| Sequential consistency | One total order preserves each client’s program order, not necessarily real-time order. | A different client may read the old value after a write completes. | Shared state without real-time requirements |
+| Causal consistency | Causally related operations become visible in order. | Replies follow their parent posts; unrelated posts can appear in different orders. | Collaboration and messaging |
+| Consistent prefix | Reads reflect a prefix of an ordered history. | A reader may lag but cannot see step 3 without step 2. | Replicated logs |
+| Eventual consistency | After writes stop and communication and repair resume, replicas converge. | Readers can temporarily see different versions. | Search indexes, counts and feed views |
 
-Different database documents may use these terms slightly differently. When designing, you must also write clearly: what guarantee the client actually gets, and what implementation prerequisites this guarantee depends on.
+Specify what clients can observe and which configuration and read path provide that guarantee. Different products can use the same label for different behavior.
 
-## Linearizability: suitable for coordinating "facts"
+## Linearizability for coordination
 
-Assume that user A's `set(x=1)` has returned successfully, and then user B initiates `get(x)`. Linearizability requires that B cannot read the previous `x=0`. It makes a distributed object look like a single, live copy.
+Suppose `set(x=1)` completes before another client invokes `get(x)`. With no intervening writes, that read must return 1. The object behaves as if it had one current copy.
 
-Suitable for operations that "must use the latest status to determine legality":
+This guarantee is useful when a decision depends on the latest state:
 
-- `compare-and-set` preempts tasks;
-- Leader Election and Fencing Token;
+- Claiming a task with compare-and-set;
+- Electing a leader and allocating fencing tokens;
 - Ownership of unique resources;
-- Inventory is deducted from 1 to 0;
-- Authoritative verification after changing password or revoking permissions.
+- Claiming the final inventory unit;
+- Checking current permissions after a revocation.
 
-The costs include: Leader/Quorum coordination, cross-region RTT, rejection of requests during Partition, and throughput cap on hotspot keys. In addition, if the Read Replica allows lag, it cannot claim that all reads are Linearizable - usually you have to read the Leader, use the Read Quorum, or use the Read Index confirmed by consensus.
+Coordination adds latency and can make some operations unavailable during partitions. A lagging follower cannot serve arbitrary linearizable reads. Even a leader must establish current authority and apply committed changes before answering.
 
-## Sequential Consistency is not equal to Linearizability
+## Sequential consistency versus linearizability
 
-Sequential Consistency only requires that all nodes see the same order, but does not respect the order of wall clock time. In other words, even if a write has returned in the real world, a read initiated later may still be queued before the write in the global order.
+Sequential consistency requires one total order that respects each client’s program order. It need not preserve real-time order across clients. A read on another device can appear before an already completed write.
 
-So when the user says "the save has been successful, another device must be able to see it when reading again", what he wants is Linearizability, or more specifically Session Guarantee, which cannot be achieved by Sequential Consistency alone.
+For immediate visibility on every device, require linearizable reads. A shared minimum-version token can provide the narrower read-your-writes guarantee across devices that carry it.
 
-## Causal Consistency: Maintain meaningful sequence relationships
+## Causal consistency across related events
 
-If action B occurs after A is observed, we say A **happens-before** B. For example:
+If a process observes A and then performs B, A happens before B. The relation also includes local program order and transitive dependencies. Examples:
 
 - Send a post first, then reply to this post;
 - Join the group chat first, then send messages in the group;
 - Upload the file version first, then comment on this version.
 
-Causal Consistency requires: Other observers cannot only see B but not A (for example, seeing a lonely reply, but the original post has not yet appeared). There is no causal relationship between Posts sent by two unrelated users at the same time and can appear in different orders in different regions - this saves the cost of global coordination.
+A reader who observes a reply must also be able to observe its parent in the causal history. Unrelated posts need not appear in the same order everywhere. Preserving those dependencies does not require one global sequence.
 
-A common implementation is to make the request carry Logical Clock, Version Vector or dependency Token, and the reader will wait until the dependencies are satisfied before returning. The price is metadata volume, cross-shard dependencies, and complexity caused by offline clients.
+Carry a dependency token or version vector and delay a dependent read until the required versions are available. This adds metadata and can introduce waits across shards or after offline work.
 
-## Eventual Consistency must complete four things
+## Eventual consistency and convergence
 
-It is not enough to say "eventually they will be consistent". It also needs to be stated:
+Specify four things beyond the model name:
 
-1. **Convergence Prerequisites**: There are no new writes, communication has been restored, and the Consumer continues to work;
-2. **Target window**: For example, 99.9% of feed distribution is completed within 5 seconds - not an indefinite "final";
-3. **Conflict rules**: Select by version, merge by business rules, use CRDT, or switch to manual;
-4. **Anti-Entropy and Repair**: Event Replay, Merkle Tree, Full Backfill, Validation Job or Dead-Letter Queue.
+1. **Convergence conditions:** writes stop, communication resumes and all updates are eventually delivered and resolved.
+2. **Freshness target:** for example, 99% of eligible feed entries for ordinary authors appear within ten seconds and 99.9% within 60 seconds. This is an additional SLO, not a consequence of eventual consistency.
+3. **Conflict rules:** choose a version, merge operations, use a conflict-free replicated data type (CRDT) or escalate to manual review.
+4. **Repair:** compare replicas, replay missed events or rebuild from a snapshot. Verify the result and investigate dead letters.
 
-Also make it clear what temporary exceptions may occur during the transition period—old values ​​being read, duplicates appearing, order changes, deleted objects briefly reappearing—which of these are acceptable and which must be filtered out on reads.
+Decide which temporary anomalies are acceptable. A count can lag; a deleted private post must stay hidden even if a stale index still returns it.
 
-## Session Guarantee: Fix user experience at lower cost
+## Session guarantees
 
-Global Linearizability is often too strong. What many products really need is "no obvious regression within the same user and the same Session."
+A user may need progress within one session without requiring all clients to observe every write immediately.
 
 ### Read-Your-Writes
 
-After the user writes successfully, his subsequent reads will definitely see this write. For example, after changing the avatar and refreshing the page, you cannot change back to the old avatar.
+After updating their avatar, a user must see that version or a later one on subsequent reads in the same session.
 
 Implementation options:
 
-- Within a short period of time after writing, the user's read is routed to the Primary;
-- Bring back the Commit Position or Version Token in the response, and wait for Replica to catch up with this version before responding;
-- When Replica has not caught up, choose to wait, change to Primary, or merge a layer of Session Cache;
-- Pin users to the same region - but still have version requirements after Failover.
+- Read from the current authoritative primary until the replica has caught up;
+- Return the commit position and require the next read to meet that minimum;
+- If the local replica lags, wait, route to an authoritative copy or use a session overlay that includes the write;
+- Use affinity for locality, but verify the version after rerouting or failover.
 
 ### Monotonic Reads
 
-Once a session sees version 10, it cannot subsequently go back to version 8. This one is most easily broken when the Load Balancer switches back and forth between Replicas with varying levels of lag. The method is that the client brings `min_version=10`, and the server picks a Replica that has reached version 10, otherwise it reads the Primary.
+Once a session sees version 10, it cannot go back to version 8. Carry `min_version=10` to the next replica. If it has not caught up, wait or read from a copy that meets the minimum.
 
 ### Monotonic Writes
 
-Writes in the same Session will take effect in the order they are initiated to avoid the second modification being implemented first and the new status being overwritten after the first modification. You can partition them into the same ordered queue by user/session, or use incrementing sequence numbers to directly reject late old writes.
+Apply a session’s writes in their specified order. Use an ordered queue or sequence numbers. If a later delta depends on a missing earlier write, wait for the gap to close rather than dropping the prerequisite.
 
-### Writes-Follow-Reads (writes follow reads)
+### Writes-follow-reads
 
-Writes initiated based on read status cannot fall to an older version. A user leaves a comment after reading version 12 of the document. This comment cannot be written on a copy that has not yet obtained version 12 - otherwise, "the comment points to non-existent content" will appear. Requests should carry dependency versions and wait for satisfaction, or be routed directly to the authoritative node.
+A comment based on document version 12 must follow that version in the update history. Carry version 12 as a dependency and route the write to a replica that can enforce it.
 
 ## Example: Cross-region profiles
 
-The user changed his nickname in Vancouver, wrote the main region generated version `v42`, and included `consistency_token=v42` in the response. The page then requests personal data:
+A user changes their nickname. The home region commits version `v42` and returns `consistency_token=v42`. The next profile read includes this token:
 
 1. If the local copy has reached `v42`, read the local copy directly;
-2. If it hasn’t arrived yet, you can wait for a small time budget;
-3. If the budget is exceeded, do an Authoritative Read for the main region instead of returning `v41`;
-4. For other users without Token, the local copy allows short-term Stale.
+2. Otherwise, wait briefly within the remaining budget;
+3. If the budget expires, read from the home region or fail explicitly rather than returning `v41`;
+4. Other readers without the token may use a stale copy if the contract permits it.
 
-This not only realizes the author's Read-Your-Writes, but also avoids having to read across regions once for each visitor.
+This gives the author read-your-writes without routing every visitor across regions.
 
-## "Negative status" such as deletion and permissions are more sensitive
+## Deletions and permission revocations
 
-The most dangerous anomaly under Eventual Consistency is often not "new content appears late", but "things that have been deleted or revoked appear again." Common lines of defense:
+Delayed publication is often tolerable. Exposing a deleted object or a revoked permission may not be. Protect reads during propagation:
 
-- Authoritative Tombstone with monotonic version, retention time to cover the largest replication/offline window;
-- The read path is above the Derived View, and the visibility or revoked version is checked again;
-- Permission verification Fail Closed, Cache TTL is set short, and active Invalidation is supported;
-- Deletion events are propagated idempotently, and background scans verify all derived copies;
-- Tombstones must never be overwritten with old values, otherwise the object will be resurrected.
+- Retain a versioned tombstone until delayed replication, offline clients and replay can no longer restore the deleted value;
+- Check authoritative visibility and revocation state before returning derived data;
+- Fail closed when authorization cannot be verified. Combine active invalidation with a short cache lifetime;
+- Propagate deletions idempotently and scan for stale copies;
+- Reject updates older than the tombstone, even during repair.
 
-The News Feed case [Deletion and Consistency](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/07-post-deletion-and-consistency.md) illustrates why deletion requires a stricter read defense than ordinary addition.
+The News Feed case [Deletion and Consistency](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/07-post-deletion-and-consistency.md#delete-process) shows why a stale result after deletion can be more serious than a delayed new post.
 
-## How to choose
+## Choosing a consistency guarantee
 
-- Needs sole ownership, needs coordination, needs to use the latest status to judge legality: consider Linearizability + Conditional Write.
-- Only related events are required to be in the correct order, concurrent events can be out of order: consider Causal Consistency.
-- The main problem is just "current user cannot see interface regression": consider Session Guarantee first, usually enough and much cheaper.
-- Data is a rebuildable Derived View, ephemeral old values ​​are accepted: Eventual Consistency, but time window and repair path must be declared.
+- For exclusive ownership, combine a linearizable decision with a conditional write.
+- For dependent events that need no shared order across unrelated actions, consider causal consistency.
+- To prevent regression for one user, consider session guarantees.
+- For a rebuildable view that tolerates lag, use eventual consistency with measurable freshness and repair.
 
-These choices ultimately fall on the success semantics of each API and each read path, rather than just "we used such and such a database."
+Specify the guarantee separately for each operation and read path.

@@ -1,133 +1,86 @@
 # End-to-end data pipeline
 
-This chapter only takes one link to connect all abstract objects.
+## Set up the sales report
 
-## 1. User goals
+Contoso wants a daily report of sales by date, store and product. Its Sales Analytics Workspace uses a shared Capacity of 64 CU.
 
-Contoso's sales team wants to read order data, generate sales summaries, and view reports on a daily basis.
+- An engineer configures the Orders Database Connection and creates the Orders Pipeline, Sales Data Store and Transform Notebook.
+- An analyst defines the Sales Semantic Model and Daily Sales Report.
+- A business user can view the Report, not edit it or read arbitrary source tables.
 
-## 2. Create resources
-
-```text
-Tenant: Contoso
-Capacity: Analytics-Capacity (64 CU)
-Workspace: Sales Analytics
-Connection: Orders Database Connection
-
-Items:
-  Orders Pipeline
-  Sales Data Store
-  Transform Notebook
-  Sales Semantic Model
-  Daily Sales Report
-```
-
-Workspace binding `Analytics-Capacity`. The user roles are:
-
-- Data Engineer: Contributor, can create and run Pipeline/Notebook.
-- Analyst: Contributor, can create Semantic Model/Report.
-- Business User: Viewer, can only read Report.
-
-## 3. Background data processing link
+## Background processing
 
 ```mermaid
-flowchart LR
-    S[(Order Database)] --> P[Pipeline Item]
-    P --> R1[Pipeline Operation]
-    R1 --> RAW[(Raw Order Table)]
-    RAW --> N[Notebook Item]
-    N --> R2[Notebook Operation]
-    R2 --> GOLD[(Daily Sales Table)]
-    GOLD --> SM[Semantic Model Item]
-    SM --> REP[Report Item]
+flowchart TB
+    S[(Orders)] --> P[Pipeline run] --> R[(Raw orders)]
+    R --> N[Notebook run] --> D[(Daily sales)]
 ```
 
-### Pipeline
+### Ingest orders
 
-Scheduled trigger submission Pipeline Operation:
+1. Submit the scheduled run with `item_id + trigger_id + scheduled_time`. A late retry keeps the original time and returns the [same Operation](08-from-item-to-operation-define-how-to-become-a-run.md#triggers-and-submission-keys).
+2. After admission, the scheduler queues the job and leases an Attempt to a worker.
+3. The Connection service verifies access and issues short-lived credentials. The worker reads the order database directly.
+4. The worker commits the raw orders partition once for this Operation. The meter records actual usage in CU-seconds.
 
-1. The Operation Service uses `item_id + trigger_id + scheduled_time` for this tenant's scheduled run. A late retry keeps the original scheduled time and returns the same [Operation](08-from-item-to-operation-define-how-to-become-a-run.md).
-2. Once Capacity Manager admits the run, the scheduler places it in the Background Queue.
-3. Connection Service verifies Operation permissions and issues short-term credentials for the order database.
-4. Pipeline Worker reads the order database directly using short-lived credentials.
-5. Write to the Raw Order Table idempotently using the partition date and Operation ID.
-6. Usage Meter records CU.
+### Aggregate and refresh
 
-### Notebook
+After the raw snapshot commits, submit a Notebook Operation. The worker reads that snapshot, groups orders by date, store and product, then stages a new daily sales table.
 
-Submit the Notebook Operation after the Pipeline is successful:
+The data plane commits the daily sales snapshot and its outbox entry together. The relay publishes `TableSnapshotCommitted`. If a model refresh depends on this event, use `item_id + trigger_id + event_id` to deduplicate redelivery.
 
-1. Notebook Worker reads the Raw Order Table.
-2. Aggregate sales by date.
-3. The data plane commits a new Daily Sales Table snapshot and its outbox entry in one transaction.
-4. The outbox relay publishes `TableSnapshotCommitted`. If the model has a refresh trigger, the scheduler uses `item_id + trigger_id + event_id` so redelivery does not start another refresh.
+The Semantic Model defines relationships, measures such as Total Sales and data permissions. The Report references the model rather than copying the source tables.
 
-### Semantic Model
+## Opening the Report
 
-Semantic Model Save:
-
-- table reference;
-- Date, Store, Product and other dimensional relationships;
-- `Total Sales` and other indicators;
-- Data permissions for Business User.
-
-It does not require a copy of the Report layout, nor is it equal to the original table itself.
-
-## 4. The user opens the Report
+The gateway authenticates the viewer. The catalog checks tenant and Item access and returns the authorized Report and model versions. Opening a Report does not by itself authorize a query.
 
 ```mermaid
 sequenceDiagram
-    participant U as Business User
-    participant G as API Gateway
-    participant A as Authorization
-    participant M as Item Service
-    participant C as Capacity Manager
-    participant B as BI Workload
-    participant D as Data Storage
-
-    U->>G: Open Daily Sales Report
-    G->>A: Check Tenant, Workspace and Item access
-    A-->>G: Viewer can read report
-    G->>M: Load Report and Semantic Model definitions
-    M-->>G: Versioned definitions
-    G->>C: Submit interactive query
-    C->>B: Admit using Capacity budget
-    B->>D: Read required sales columns
-    D-->>B: Authorized data
-    B-->>U: Visual query results
+    participant U as Viewer
+    participant O as Operation service
+    participant C as Capacity
+    participant B as BI runtime
+    participant D as Data plane
+    U->>O: Request interactive query
+    O->>O: Check query rights and pin versions
+    O->>C: Request admission
+    C-->>O: ADMIT with reservation
+    O->>B: Dispatch admitted Attempt
+    B->>D: Read authorized sales columns
+    D-->>B: Committed data
+    B-->>U: Stream query result
+    B-->>O: Report Attempt outcome
 ```
 
-A page may have multiple charts, so the BI Workload needs to limit the concurrent query of a single page, merge the same query, and pass the cancellation signal to the data layer.
+This is the admitted path. Bound concurrent queries per page, merge equivalent requests only within the same authorization scope and propagate cancellation to the data plane.
 
-## 5. How to handle failure
+## Failure handling
 
-| Failure | Processing |
+| Failure | Visible result and recovery |
 |---|---|
-| Pipeline triggers repeatedly | Idempotency Key returns the same Operation |
-| Worker crashes midway | New Attempt reruns after Lease expires |
-| Raw data repeated writing | Partition + Operation commit marker deduplication |
-| Half of the Notebook is generated | The new table version is not submitted, and readers continue to see the old version |
-| Capacity overload | Background task queuing; interactive queries have priority but there are limits |
-| BI Workload failure | Report query failed, other Workloads continue |
-| User has been revoked | Policy version changes, permissions and result cache invalidation |
-| Search delay | You can still access by directly pressing the Item ID |
+| Duplicate trigger | Return the existing Operation for the same submission key. |
+| Worker crash or lost reply | Check the commit record. If no result exists, fence the expired Attempt and recheck before retrying. |
+| Partial Notebook output | Readers keep seeing the previous snapshot until a complete one commits. |
+| Overload | Enforce class budgets and [admission decisions](09-capacity-and-computing-units.md#admission-and-dispatch). |
+| BI failure | Live queries fail, but ingestion can continue. |
+| Access revoked | Invalidate policy and result caches and recheck permissions before serving data. |
+| Search lag | Retrieve an authorized Item by ID from the catalog. |
 
-## 6. Where are the data and control information?
+## Where the records live
 
-| Content | Storage |
+| Content | Store |
 |---|---|
-| Workspace, Item name and status | Metadata DB |
-| Pipeline, Notebook, Model, Report definition | Definition Store |
-| Data source Endpoint and Secret reference | Connection Metadata DB |
-| Data source password or key | Secret Store |
-| Raw Order, Daily Sales table | Shared Data Storage |
-| Pipeline/Notebook/Query Status | Operation Store |
-| CU consumption | Usage Ledger |
-| Item Search and Upstream and Downstream | Search / Lineage Store |
-| User Actions | Audit Store |
+| Workspace, Item name and status | Metadata database |
+| Pipeline, Notebook, model and Report definitions | Definition store |
+| Source endpoint and secret reference | Connection metadata |
+| Password or key | Secret store |
+| Raw orders and daily sales | Shared data storage |
+| Run status and Attempt history | Operation store |
+| CU-seconds consumed | Usage ledger |
+| Search index and lineage | Derived views |
+| User actions | Audit store |
 
-## 7. Interview summary
+## Interview summary
 
-You can end with the following sentences:
-
-> This is a large-scale multi-tenant data platform. Tenant provides enterprise isolation, Workspace provides collaboration boundaries, Item is a unified platform object, Workload provides different processing capabilities, Operation is an actual run, and Capacity determines how much computing it can use. The platform stores metadata, definitions, data and running status separately, and uses persistent Queue, Idempotent Write and Lease-based Worker to ensure the reliability of background tasks.
+The Tenant isolates the customer. The Workspace groups assets. Each Operation pins an Item version, a Workload and a Capacity. A durable queue allows retries, while a fenced commit prevents a late Attempt from overwriting published data. To diagnose a stale report, compare the source watermark, committed snapshot, model refresh and query cache version.

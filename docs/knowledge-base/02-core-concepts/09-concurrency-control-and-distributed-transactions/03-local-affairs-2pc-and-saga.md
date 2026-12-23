@@ -1,129 +1,104 @@
-# Local affairs, 2PC and Saga
+# Local Transactions, Two-Phase Commit and Sagas
 
-## 1. First reduce the transaction boundary
+## Keep the atomic boundary small
 
-The most reliable Transaction is usually a Local Transaction within a single Source-of-Truth Database:
-
-```text
-Write Business Facts + Write Outbox
-COMMIT
-```
-
-Search, cache, notification, and analytics data are then updated asynchronously. This not only maintains the atomicity of business facts and event intentions, but also prevents remote systems from participating in long transactions.
+When one database owns the invariant, commit the business change and its outbox row together. Update search indexes, caches and analytics asynchronously. A failed subscriber can retry without extending a database lock across a network call.
 
 Case: [News Feed Outbox](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/02-outbox-events-and-derived-indexes.md).
 
-## 2. Why can’t one ordinary transaction wrap multiple services?
+## Why a local rollback cannot undo a remote charge
 
-Database transactions only control this database. The following pseudocode is not atomic:
+Consider this unsafe **pseudocode**:
 
-```text
-BEGIN local transaction
-  reserve seat
-  call payment provider
-  create ticket
-COMMIT
+```pseudocode
+begin local transaction
+    reserve_seat()
+    call_payment_provider()
+    create_ticket()
+commit
 ```
 
-The payment institution will not reverse the deduction with local rollback; network timeout may also make the call result unknown. Putting RPC in a transaction will only hold the lock for a long time and cannot create cross-system atomicity.
+A timeout can hide a successful charge. Rolling back the seat reservation will not refund it. Holding the lock through the call increases contention without adding cross-service atomicity.
 
-## 3. What is 2PC?
+## Two-phase commit
 
-Two-phase commit uses a Coordinator to coordinate multiple Participants that support the transaction protocol:
+1. **Prepare:** each participant votes. A participant that votes yes must durably record its prepared state and retain the resources needed to commit.
+2. **Decide:** the coordinator can commit only if every participant votes yes. It records the decision durably and notifies participants. A no vote requires abort.
 
-```text
-Phase 1 Prepare: All participants persist "can commit" and lock resources
-Phase 2 Commit/Abort: Coordinator tells unified commit or rollback
+A prepared participant that loses contact cannot safely guess the outcome. It can block while it recovers the decision. Consider 2PC for short transactions when all participants support the protocol and atomicity justifies the extra round trips, lock time and recovery costs. Do not assume that a payment provider or email service can participate.
+
+## A Saga coordinates local transactions
+
+Each step commits independently. For example:
+
+```mermaid
+flowchart LR
+    A[Create order] --> B[Hold seat] --> C[Charge payment]
+    C --> D[Confirm seat] --> E[Issue ticket]
 ```
 
-A few suitable scenarios:
+If ticket issuance definitively fails after a charge, the workflow can refund the payment, cancel its own reservation and close the order. If issuance merely times out, first determine whether a ticket exists.
 
-- Participants are all controlled by the same organization;
-- Native support for database or transaction middleware;
-- Transactions are short;
-- Strong atomicity is more important than availability and latency.
+A Saga does not provide isolation across steps. Expose intermediate states such as `PAYMENT_PENDING` and `REFUND_PENDING`, and guard transitions against stale commands.
 
-cost:
-
-- Resources are locked after Prepare;
-- Coordinator or network failure may cause participants to wait for resolution;
-- Large cross-region delay;
-- External payments, emails, object storage, etc. usually cannot participate;
-- Complex operations, recovery and observability.
-
-So you can't end a system design interview question with "Go to 2PC", you have to prove that the participant and usability goals allow this.
-
-## 4. Saga: a string of local transactions
-
-Saga splits a long business process into multiple steps that can be submitted independently. After each step succeeds, the status is advanced; compensation is performed when subsequent failures occur:
-
-```text
-Create order
--> Lock seat
--> Initiate payment
--> Confirm ticket issuance
-```
-
-Possible compensation:
-
-```text
-Ticket issuance failed -> Initiate refund -> Release seats -> Close order
-```
-
-Saga does not provide isolation. While the process is in progress, other requests may see `PAYMENT_PENDING` or `REFUND_PENDING`. Intermediate states must therefore be expressed using explicit state machines, rather than disguised as transient atomic transactions.
-
-## 5. Orchestration and collaboration
+## Orchestration versus choreography
 
 ### Orchestration
 
-The central Workflow/Order Service decides the next step:
+The order service persists progress and decides which participant to call next. On the success path, every result goes back to it:
 
-```text
-Order Service -> Seat Service -> Payment Service -> Ticket Service
+```mermaid
+sequenceDiagram
+    participant O as Order Service
+    participant S as Seat Service
+    participant P as Payment Service
+    participant T as Ticket Service
+    O->>S: Reserve seat
+    S-->>O: Hold ID and expiry
+    O->>P: Charge payment
+    P-->>O: Payment confirmed
+    O->>S: Confirm matching unexpired hold
+    S-->>O: Reservation confirmed
+    O->>T: Issue ticket for reservation
+    T-->>O: Ticket ID
 ```
 
-Advantages: The process and status are clear, and it is easy to answer "Where are you stuck now?" Disadvantages: The orchestrator bears more business coupling.
+One service can report where an order is stuck and initiate compensation. It must understand the workflow and recover its own durable state after a crash.
 
 ### Choreography
 
-Each service is advanced through events:
+Each service subscribes to events and publishes a new fact after its own commit. The arrows represent events, not synchronous calls:
 
-```text
-OrderCreated -> SeatHeld -> PaymentSucceeded -> TicketIssued
+```mermaid
+flowchart TD
+    O[Orders] -->|OrderCreated| S[Seats]
+    S -->|SeatHeld| P[Payments]
+    P -->|PaymentSucceeded| S
+    S -->|ReservationConfirmed| T[Tickets]
+    T -->|TicketIssued| O
 ```
 
-Advantages: Publisher and consumer are decoupled. Disadvantages: Process fragmentation, circular dependencies, and event storms are harder to observe.
+Independent subscribers are easy to add, but failures, dependency cycles and compensation are harder to trace. Prefer an explicit orchestrator when one owner must manage deadlines and recovery.
 
-Critical transactional processes are generally suitable for explicit orchestrators; large numbers of independently derived processes are suitable for event orchestration.
+## Compensation is not rollback
 
-## 6. Compensation is not database rollback
+A refund is a new, auditable action. It may incur fees, fail or require manual review. Give it its own stable idempotency key and track it until confirmed. The goal is to restore business invariants, not erase history.
 
-Refunds do not allow users to "never be charged", and sent emails cannot be atomically retrieved from the inbox. Compensation is a new business action:
+## Booking and payment recovery
 
-- May fail and need to try again;
-- Must be idempotent;
-- Fees may apply;
-- Audit required;
-- Certain situations can only be handled manually.
+Compare [Ticket Booking](../../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#7-pressure-payment-is-remote-slow-and-sometimes-unknown) and [Payment System](../../06-case-design/02-specific-application-system/09-payment-processing/README.md#trace-a-timeout-without-charging-twice):
 
-So the goal of Saga is to ultimately restore business invariants, rather than pretending that all external side effects never happened.
+1. Reserve a seat in the inventory database with a hold ID and expiry.
+2. Create a payment intent and reuse its operation key across attempts.
+3. On timeout, record `PAYMENT_UNKNOWN`. Resolve the outcome by status query or callback instead of making a new charge.
+4. Confirm the booking only if the hold is still valid and belongs to this order. If payment succeeded after expiry, refund or escalate; never take another customer's seat.
+5. Reconcile orders, holds and provider records to find missed events.
 
-## 7. Case: Booking + Payment
+## Choosing a transaction mechanism
 
-Reference [Ticket Booking](../../06-case-design/02-specific-application-system/08-ticket-booking/README.md) and [Payment System](../../06-case-design/02-specific-application-system/09-payment-processing/README.md):
-
-1. Create `Hold` with a local transaction in the inventory database.
-2. Create `Payment Intent` and use business idempotent keys.
-3. When the external payment returns timeout, it will enter `PAYMENT_UNKNOWN` and cannot directly deduct money again.
-4. Confirm the payment result through query or asynchronous callback.
-5. If the payment is successful but the hold has expired, enter the refund/manual processing strategy instead of covering other people's seats.
-6. Regular reconciliation revealed message loss and status inconsistency.
-
-## 8. Selection principles
-
-```text
-Can be put into local transactions of the same database -> Prioritize local transactions
-Need fact and event atoms -> local transaction + Outbox
-Short transactions and supported natively by all participants -> 2PC is evaluated only
-Long process across services or including external systems -> state machine + Saga + reconciliation
-```
+| Requirement | Mechanism |
+|---|---|
+| One database owns the invariant | Local transaction |
+| Atomic business write and event intent | Local transaction with an outbox |
+| Short atomic commit across compatible participants | Evaluate 2PC and its blocking behavior |
+| Long workflow or external side effects | Saga with durable state, compensation and reconciliation |

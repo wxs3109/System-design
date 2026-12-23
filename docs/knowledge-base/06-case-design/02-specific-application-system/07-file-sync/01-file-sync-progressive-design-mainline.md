@@ -1,9 +1,5 @@
 # File Sync: Progressive Design Mainline
 
-This article is the only must-read knowledge path of this case. Each evolution answers:
-
-> Pressure or failure → Why the current solution fails → Minimum new mechanism → Guarantee obtained → Cost and boundary
-
 ## 1. Requirements and scope
 
 Clarify first:
@@ -62,13 +58,16 @@ sequenceDiagram
     C->>B: PUT h2, PUT h7 (parallel, resumable)
     B-->>C: stored (verifies hash)
     C->>M: CommitFile(path, base_rev, [h1..hn]) again
-    M->>M: verify all blocks exist, CAS on base_rev, append journal
+    M->>B: verify and pin all block generations
+    B-->>M: pinned
+    M->>M: CAS on base_rev, persist version references and append journal
+    M->>B: release pins after durable commit
     M-->>C: OK(new_rev)
 ```
 
 - Content bypasses the API fleet (signed URLs to object storage), so 23 GB/s of ingress scales with the object store, not with app servers.
 - A failed transfer retries only the missing blocks; a 100 GB file is 25,600 blocks, each retried independently.
-- **Invariant 1**: the commit checks that every block exists before writing metadata. Orphan blocks after an abandoned upload are possible and harmless (GC later); a version pointing at a missing block is impossible.
+- **Invariant 1**: the commit verifies and pins each block against garbage collection until the version references are durable. Orphan blocks after an abandoned upload are possible and harmless (GC later); a version pointing at a missing block is impossible.
 - Block storage verifies the hash on write so a client cannot store bytes under someone else's hash.
 - The existence check is scoped: a block counts as present only if it is in the caller's dedup scope (its namespace) or was uploaded by this commit's signed URLs. Otherwise anyone who learned a hash (for example from a leaked block list) could commit it into their own namespace and then download the content.
 
@@ -96,7 +95,7 @@ Listing 3,000 files every 30 s from 100M devices is ~10B row reads per second. A
 
 ### Mechanism: per-namespace journal and cursor
 
-Every commit, delete, move or permission change in a namespace appends one entry with a monotonically increasing `journal_id` (invariant 3), **in the same transaction** as the file-table update. That transaction is local because the namespace lives on one shard (section 9).
+Every commit, delete, move or permission change in a namespace appends one entry with a monotonically increasing `journal_id` (invariant 3), **in the same transaction** as the file-table update. That transaction is local because the namespace lives on one shard ([section 9](01-file-sync-progressive-design-mainline.md#9-pressure-metadata-scale-and-hot-namespaces)).
 
 ```text
 journal(namespace_id, journal_id, path, op, file_id, rev, block_list_hash, timestamp)
@@ -162,7 +161,7 @@ See [Optimistic Lock, Pessimistic Lock and Lease](../../../02-core-concepts/09-c
 
 - All rows of one namespace (files, versions, journal) live on one shard. Commit + journal append is a single-shard transaction; ordering is per shard, which is all devices need.
 - ~4.5T rows across thousands of shards (for example a sharded MySQL fleet or a distributed SQL store). A lookup service maps namespace → shard.
-- A cross-namespace move (from personal folder into a shared folder) is a copy into the target namespace plus a delete in the source, with an idempotency key so a retry does not duplicate; it is not atomic, and the brief window where both or neither are visible is acceptable and documented.
+- A cross-namespace move (from personal folder into a shared folder) is a copy into the target namespace plus a delete in the source, with an idempotency key so a retry does not duplicate; it is not atomic, and a temporary duplicate is acceptable, but never delete the source before the target commit is durable.
 
 ### Hot namespaces
 
@@ -188,7 +187,7 @@ A shared folder is a namespace with an ACL (members and roles). Every metadata c
 ### Deletion, trash and version history
 
 - Delete is a journal entry and a tombstone; the file stays in trash for 30 days, versions for 30 days.
-- **Block GC** deletes a block only when no live version, trash entry or in-progress upload references it (invariant 4). Because references live on thousands of shards, GC uses mark-and-sweep with a grace period (for example a block must be unreferenced for 7 days) to tolerate a commit racing with the sweep. Deleting a referenced block is unrecoverable, so GC is deliberately slow and conservative. Details in [Chunking, Dedup and Block GC](optional/optional-chunking-dedup-and-block-gc.md).
+- **Block GC** deletes a block only when no live version, trash entry or in-progress upload references it (invariant 4). Because references live on thousands of shards, GC uses mark-and-sweep with a grace period (for example a block must be unreferenced for 7 days) to reduce false positives. An atomic check against active pins and generation changes prevents a racing commit from losing its blocks. Deleting a referenced block is unrecoverable, so GC is deliberately slow and conservative. Details in [Chunking, Dedup and Block GC](optional/optional-chunking-dedup-and-block-gc.md).
 
 ### Malicious files
 

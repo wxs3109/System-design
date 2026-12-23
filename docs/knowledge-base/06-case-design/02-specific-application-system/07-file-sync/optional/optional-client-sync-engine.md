@@ -1,6 +1,6 @@
 # Optional: Client Sync Engine
 
-Deepens sections 6 and 8 of the [Progressive Design Mainline](../01-file-sync-progressive-design-mainline.md). The server can be correct and users still lose data if the client is wrong.
+Review [the change journal](../01-file-sync-progressive-design-mainline.md#6-pressure-devices-need-to-know-what-changed), [offline conflicts](../01-file-sync-progressive-design-mainline.md#8-pressure-concurrent-offline-edits) before this exercise.
 
 ## 1. Three trees
 

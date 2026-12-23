@@ -2,54 +2,48 @@
 
 This set of concepts solves two different problems:
 
-```text
-Concurrency control: Multiple requests modify the same fact at the same time. How to avoid overwriting, overselling or state regression?
-Distributed transactions: A business action spans multiple services or storage, how to deal with only part of it being completed?
-```
+- **Concurrency control:** when requests change the same fact, what prevents a lost update, double sale or state regression?
+- **Distributed transactions:** when an action spans services, what happens if only some steps commit?
 
-Don't apply distributed locks or two-phase commit as soon as you see multiple services. First find out the business invariants that really must be established atomically, and then narrow the strong consistency boundary.
+Start with the smallest set of changes that must commit together. Do not assume every participating service needs a distributed lock or an atomic commit protocol.
 
-## When must be considered
+## When coordination matters
 
-- The same seat, inventory, balance or unique username will be modified concurrently;
-- Another request may be inserted between "read first then write";
-- One action across orders, payments, inventory and notifications;
-- After the client times out, it is not known whether the writing has been successful;
-- Business requirements cannot be oversold, repeated deductions cannot be made, and the status cannot be reversed.
+Look for competing claims on a seat, balance, username or inventory item. A read followed by an unconditional write is vulnerable to intervening changes. Cross-service workflows also need to distinguish failure from an unknown outcome.
 
-If you're just updating a rebuildable like count, search index, or recommendation feature, it's usually not worth using strongly distributed transactions.
+Rebuildable counts, indexes and recommendations can often lag behind the authoritative write.
 
 ## Learning sequence
 
-1. [Concurrent updates and isolation level](01-concurrent-update-and-isolation-level.md)
-2. [Optimistic Lock, Pessimistic Lock and Lease](02-optimistic-lock-pessimistic-lock-and-lease.md)
-3. [Local Affairs, 2PC and Saga](03-local-affairs-2pc-and-saga.md)
+1. [Concurrent Updates and Transaction Isolation](01-concurrent-update-and-isolation-level.md)
+2. [Optimistic Locking, Pessimistic Locking and Leases](02-optimistic-lock-pessimistic-lock-and-lease.md)
+3. [Local Transactions, Two-Phase Commit and Sagas](03-local-affairs-2pc-and-saga.md)
 4. [State Machine, Compensation and Reconciliation](04-state-machine-compensation-and-reconciliation.md)
 
 ## Quick selection
 
-| Problem | Priority | Reason |
+| Problem | Mechanism | Reason |
 |---|---|---|
-| Updating multiple rows in the same database | Local ACID transactions | Minimal boundaries and strongest semantics |
+| Updating related rows in one database | Local transaction with suitable isolation | Commit together without coordinating multiple services |
 | Low-conflict object editing | Version / ETag / CAS | No need to hold long-term locks |
 | Hot seat or inventory contention | Conditional updates or short transaction row locks | Atomic decisions at authoritative inventory |
-| Long-term exclusive resource | Limited Lease + fencing token | Avoid permanent locks and old holder writes |
-| Cross-service orchestration | State machine + Saga + Outbox | Allow long transactions and handle partial failures explicitly |
-| Few internal resources that must be synchronized for atomic commits | Evaluate 2PC carefully | Strong semantics but high availability and operation and maintenance costs |
-| External payment status is unknown | Idempotent query, callback, reconciliation | Unable to include external institutions into local affairs |
+| Long-running exclusive ownership | Renewable lease and fencing token | Permit takeover and reject writes by former holders |
+| Cross-service orchestration | State machine + Saga + Outbox | Coordinate local commits and recover partial failures |
+| Atomic commit across compatible internal resources | Evaluate 2PC | Prepared participants may block during failure recovery. |
+| External payment status is unknown | Idempotent query, callback, reconciliation | A local transaction cannot include a provider charge |
 
 ## Case mapping
 
-- [Ticket Reservation](../../06-case-design/02-specific-application-system/08-ticket-booking/README.md): Lock seat, timeout release, anti-oversold.
-- [Payment System](../../06-case-design/02-specific-application-system/09-payment-processing/README.md): Unknown status, idempotent deduction, compensation and reconciliation.
-- [News Feed Basic Writing](../../06-case-design/02-specific-application-system/03-news-feed/01-basic-news-feed/03-write-operations-and-sql.md): Unique constraints and idempotent keys.
-- [Multi-tenant platform save Item](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/07-workload-and-item.md): ETag, anti-overwrite and immutable version.
+- [Ticket Reservation](../../06-case-design/02-specific-application-system/08-ticket-booking/README.md): Seat holds, expiry and protection against overselling.
+- [Payment System](../../06-case-design/02-specific-application-system/09-payment-processing/README.md): Unknown outcomes, idempotent charges, compensation and reconciliation.
+- [News Feed Basic Writing](../../06-case-design/02-specific-application-system/03-news-feed/01-basic-news-feed/03-write-operations-and-sql.md): Unique constraints and idempotency keys.
+- [Saving an item definition](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/07-workload-and-item.md#saving-a-definition): ETags, lost-update prevention and immutable versions.
 
-## Be clear during the interview
+## Interview checklist
 
-1. What are the invariants, such as "a seat can have at most one valid order".
-2. Which store is the authoritative source of that fact.
-3. Where conflict occurs and how high the conflict rate is expected to be.
-4. What data are covered by atomic boundaries and which steps allow eventual consistency.
-5. How to determine success, failure or unknown after timeout.
-6. Whether the compensation can really be restored to the original status, and if not, how to reconcile and handle it manually.
+1. Which state must never occur, such as two confirmed orders for one seat?
+2. Which store owns the fact?
+3. Where can writes conflict and how often?
+4. Which changes must commit atomically, and which can converge later?
+5. How does the caller resolve an unknown result after a timeout?
+6. Can compensation restore the invariant? If not, who reconciles the discrepancy?

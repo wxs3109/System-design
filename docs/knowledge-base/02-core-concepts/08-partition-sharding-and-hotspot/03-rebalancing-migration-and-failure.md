@@ -1,59 +1,53 @@
-# Rebalancing, Migration and Failure
+# Rebalancing Shards and Recovering Interrupted Migrations
 
-The difficulty of the sharding solution is not the initial distribution, but how to change ownership when nodes are added or removed, hotspots are moved, or machine fails. Live migration must answer what happens when writes occur before, during, and at the switchover instant of a replicated snapshot.
+## Why a snapshot alone loses writes
 
-## 1. Why does a simple copy lose writes?
+1. The source captures a snapshot.
+2. A client commits an update at the source.
+3. The target loads the earlier snapshot.
+4. Routing moves to the target without replaying the update.
 
-```text
-t1 copies the snapshot from the source Shard
-t2 user writes a new version in the source
-t3 target loads old snapshot
-t4 route switches to the target
-```
+The acknowledged update is missing. Allowing two writers instead can create conflicting histories.
 
-Without the incremental log, the write of `t2` is lost. If both the source and target accept writes during migration, and there is no single commit order, conflicts or duplicate side effects may occur.
+## Online migration protocol
 
-## 2. Common online migration protocols
+1. **Prepare:** create a target replica and persist the migration ID and epoch.
+2. **Snapshot:** copy a consistent snapshot with its exact log position.
+3. **Catch up:** replay later committed changes idempotently, including deletions.
+4. **Validate:** compare row counts, checksums, invariants and sample queries at a common watermark.
+5. **Cut over:** fence source writes, capture the final commit position and replay through it. Verify the target before granting the new epoch and publishing the route.
+6. **Redirect:** reject stale writes and return updated routing information to old clients.
+7. **Clean up:** keep the source read-only through the validation and rollback window.
 
-```text
-1. PREPARE: Create a target copy and record the migration epoch
-2. SNAPSHOT: Copy the Snapshot before a certain Log Offset
-3. CATCH_UP: Continue to chase the Incremental Log from this Offset
-4. VALIDATE: Compare the number of rows, checksums, business invariants and sampling queries
-5. CUTOVER: Freeze briefly or use consensus to switch the only writer to increase route epoch
-6. FORWARD: short-term forwarding/returning of old routes MOVED
-7. CLEANUP: Observe the window before deleting the source copy
-```
+A brief write pause simplifies ownership transfer. Independent dual writes need explicit ordering, deduplication, conflict resolution and rollback rules. After the target accepts writes, failback requires resynchronizing the old source and transferring authority again.
 
-Switching can choose to temporarily stop writing, which has simple semantics but causes visible delays; or Dual Write, which has better entrance availability but requires Idempotency, Ordering, Conflict and Rollback Protocol. Most Source-of-Truth Data Migration is more suitable for "Source Single Write + Log Catch-up + Short Cutover".
+## Correctness during migration
 
-## 3. Correctness during migration
+- **Routing:** version both cached routes and the authoritative placement map;
+- **Single writer:** accept commits only from the owner of the current epoch;
+- **Replay:** make log application idempotent;
+- **Deletion:** migrate tombstones so replay cannot restore deleted records;
+- **Verification:** check invariants and key indexes as well as counts;
+- **Rollback:** keep the former source read-only until it catches up and regains authority;
+- **Rate limits:** reserve network and I/O capacity for live traffic.
 
-- **Routing version**: Both client cache and server mapping have versions;
-- **Single writer**: Only the current epoch can be submitted at any time;
-- **Idempotent Replication**: Log replay can be repeated safely;
-- **Tombstone**: Deletion must also be migrated, and old target data cannot be resurrected;
-- **Verification**: Not only compare the total number of rows, but also compare the business invariants and key indexes;
-- **Rollback**: The source read-only copy is retained after the switch, but the old source cannot be allowed to receive new writes again;
-- **Rate Limit**: Migration and backfill must not eat up the online IO and network budget.
+## Recovering an interrupted migration
 
-## 4. What to do during migration during failure
-
-The migration state itself needs to be persistent and reentrant:
+Persist each phase and its checkpoint so a restart can safely repeat incomplete steps:
 
 | Failure moment | Recovery actions |
 |---|---|
-| Snapshot interruption | Continue from checkpoint or idempotent copy |
-| Catch-up Interrupt | Continue from Confirmed Log Offset |
-| Cutover previous source failure | Election based on replication submission point; if insufficient, stop writing |
-| Target failure after Cutover | Only cut to the copy with the current epoch and committed data |
-| Control plane unavailable | Use signed/versioned last routing snapshot, limit changes |
+| Snapshot interruption | Resume at a verified checkpoint or restart the copy idempotently. |
+| Catch-up interruption | Resume from the last durable offset. |
+| Source failure before cutover | Elect only a replica with the required committed state. Otherwise pause writes. |
+| Target failure after cutover | Fence the failed owner and promote only a replica with the required committed data under a new epoch. |
+| Control plane unavailable | Freeze ownership changes. Use cached routes only while the destination can verify its authority. |
 
-Target Write cannot be enabled at the same time just because the Source "looks like Timeout"; this turns a normal Failure into a Split Brain.
+A timeout is not proof that the source stopped writing. Verify fencing before enabling the target.
 
-## 5. Rebalancing Strategy
+## Rebalancing Strategy
 
-An even distribution of the number of partitions is usually not enough and should be weighted according to multiple dimensions:
+Equal partition counts do not imply equal load. Weigh these factors before moving data:
 
 - Storage bytes and growth rate;
 - Read and write QPS, CPU and IOPS;
@@ -63,10 +57,8 @@ An even distribution of the number of partitions is usually not enough and shoul
 
 Avoid frequent moves back and forth: set a hysteresis threshold, minimum dwell time, and maximum migration amount per round. Automatic balancing requires a pause switch and audit records.
 
-## 6. Verify migration is complete
+## Verify migration is complete
 
-At a minimum observe: source/destination log gaps zeroed, routed old version requests decayed, double read differences zero or within threshold, business count/unique constraints hold, P99 and error rate not crossing SLO. The longest client route cache and retry window should elapse before deleting the origin.
+Verify that the target contains every committed change through the cutover watermark. Check sampled reads, counts, uniqueness constraints, p99 and errors. Wait out stale route caches and retry windows before retiring the source.
 
 Please refer to [News Feed: Online Migration and Consistency Verification](../../06-case-design/02-specific-application-system/03-news-feed/07-sharding-extension-news-feed/04-online-migration-and-consistency-verification.md).
-
-[Previous section: Sharding keys and routing](./02-shard-key-and-routing-strategy.md) · [Return to the entrance of this chapter](README.md) · [Next section: Hotspots and cross-shard operations](./04-hotspot-and-cross-shard-operation.md)

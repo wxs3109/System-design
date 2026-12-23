@@ -1,13 +1,17 @@
 # Mock interview review log
 
-Copy the items below for each exercise.
+Use one entry per exercise. Record evidence from the discussion rather than rewriting an ideal answer.
 
-## Date — Case
+## Session details
 
-- Time spent:
-- Completion scope:
-- Made clear:
-- Missing requirements or failure scenarios:
-- Unreliable capacity estimates:
-- Component selection without basis:
-- Only one thing to improve next time:
+- Date and prompt:
+- Time limit and minutes spent per phase:
+- Scope covered:
+- [Scorecard](../00-interview-method/05-common-mistakes-and-scoring-criteria.md#mock-interview-scorecard) total: __/24
+
+## Evidence and next step
+
+- Decision explained most clearly:
+- Missing requirement, failure scenario or critical error:
+- Estimate or component choice that lacked evidence:
+- One improvement to test next time:

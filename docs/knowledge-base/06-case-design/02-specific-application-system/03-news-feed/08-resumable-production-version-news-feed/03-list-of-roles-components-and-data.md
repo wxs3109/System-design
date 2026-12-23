@@ -1,20 +1,33 @@
-# List of roles, components and data
+# News Feed architecture: components and data ownership
 
-## Purpose of this chapter
+## Architecture and ownership
 
-This chapter determines which boxes should appear in the architecture diagram, and what each box is responsible for, reading, and writing.
+```mermaid
+flowchart TD
+    G["Authenticated requests"] --> P["Post service"]
+    G --> F["Follow service"]
+    G --> Q["Feed query"]
+    P --> K["Idempotency store by author ID"]
+    P --> E["Post store and outbox relay"]
+    F --> H["Follow store and outbox relay"]
+    H --> I["Following and Followers indexes"]
+    E --> T["Timeline worker"]
+    E -->|WRITE only| J["Fan-out coordinator"]
+    I --> J
+    J --> W["Batch workers"]
+    W --> D["FeedItems"]
+    T --> A["Author timelines"]
+    Q -->|WRITE candidates| D
+    Q -->|READ candidates| A
+```
 
-Component boundaries confirmed. The Draw.io diagram below strictly maps nodes and connections according to this list; when the architecture is subsequently modified, the diagram and this list need to be updated simultaneously.
-
-## Editable architecture diagram
-
-[Click the link to open the thumbnail: post, follow, read the homepage, and close](assets/flows/README.md)
+The query service validates candidates against current Post and Follow state. The two post consumers run independently. [Editable request flows](assets/flows/README.md)
 
 [Open the full Draw.io overview](assets/news-feed-large-architecture.drawio)
 
-The figure includes four pages: component overview, writing and asynchronous distribution, home page reading path, fault recovery and Reconciliation (difference checking and repair).
+The figure includes four pages: component overview, writing and asynchronous distribution, home page reading path, fault recovery and Reconciliation.
 
-## 1. User role
+## 1. User roles
 
 The same user can play different roles in different requests. Here we break it down by behavior to see the system path clearly.
 
@@ -25,15 +38,15 @@ The same user can play different roles in different requests. Here we break it d
 | Follower | Follow or unfollow the author | `POST /follows/{id}`, `DELETE /follows/{id}` |
 | Operator | View alarms, Replay DLQ, start Reconciliation | Internal operation and maintenance portal |
 
-## 2. Synchronization Service
+## 2. Synchronous services
 
-The Sync Service handles client requests directly. They should remain stateless, with state written to the backend database or cache.
+Synchronous services handle client requests. Keep instances stateless and store durable state in the appropriate database.
 
 ### 1. API Gateway / Auth
 
 Responsibilities:
 
-- TLS termination, authentication, flow limiting and request routing;
+- TLS termination, authentication, rate limiting and request routing;
 - Get `current_user_id` from token;
 - Pass request_id, trace_id and `Idempotency-Key`;
 - News Feed business data is not saved.
@@ -42,29 +55,30 @@ Call downstream: Post Service, Follow Service, Feed Query Service.
 
 ### 2. Post Service
 
-deal with:
+Operations:
 
-- `POST /posts`；
-- `DELETE /posts/{id}`。
+- `POST /posts`;
+- `DELETE /posts/{id}`.
 
 Read:
 
 - Author Mode Cache / Store, obtain the author's current `distribution_mode` and `mode_version`;
-- Post Store, handles idempotent retries and permission checks.
+- Post Store for ownership checks;
+- Idempotency Store (sharded by `author_id`) for the [idempotency reservation](../07-sharding-extension-news-feed/02-how-to-fragment-various-types-of-data.md#cross-shard-idempotence-and-unique-constraints) for retries.
 
 Write:
 
-- Post Store；
-- Post Outbox in the same transaction as Post.
+- Idempotency Store: reserve a `post_id` for `(author_id, idempotency_key)` before creating a post. Mark the reservation `COMMITTED` after the Post Store transaction succeeds;
+- Post Store: commit the post and its outbox record in one local transaction.
 
-Key Rule: Solidify `rank_time`, `distribution_mode` and `mode_version` when Post is created. Subsequent Workers will not re-judge the author's current mode.
+Record `rank_time`, `distribution_mode` and `mode_version` at publication. A worker never chooses a new mode on retry.
 
 ### 3. Follow Service
 
-deal with:
+Operations:
 
-- focus on;
-- Take off;
+- Start a follow interval;
+- End a follow interval;
 - Query necessary relationship status.
 
 Read:
@@ -74,10 +88,10 @@ Read:
 
 Write:
 
-- Follow cycle in Follow Store;
+- Follow interval and the follower's next `follow_version` in the Follow Store;
 - Follow Outbox in the same transaction as Follow.
 
-Focus on creating new `follow_id`. Unlock and write `unfollowed_at` without deleting historical facts.
+Following creates a new `follow_id`. Unfollowing sets `unfollowed_at` without deleting the interval.
 
 ### 4. Feed Query Service
 
@@ -95,27 +109,27 @@ Read:
 Internal processing:
 
 1. Select candidates from two types of sources.
-2. Press `(rank_time, post_id)` to merge.
-3. Press post_id to remove duplicates.
+2. Merge candidates in descending `(rank_time, post_id)` order.
+3. Deduplicate by `post_id`.
 4. Filter deleted Posts and invalid follow_id.
 5. Continue to select candidates until 20 items are returned or the scanning limit is reached.
 
-Writing: usually no business facts are written, only access indicators are recorded, and the cache is Backfilled (historical data supplementation) when a cache miss occurs.
+Writing: usually no business facts are written, only access indicators are recorded, and the cache is Backfilled when a cache miss occurs.
 
 ### 5. Distribution Policy Service
 
-This is an internal control plane and is not on the synchronization critical path for each feed request.
+This is an internal control plane and is not on the synchronous critical path for each feed request.
 
 Responsibilities:
 
-- Calculate the author mode based on the number of fans, posting frequency, active fan ratio and queue backlog;
+- Calculate the author mode based on the number of followers, posting frequency, active follower ratio and queue backlog;
 - Maintain `WRITE / READ` current mode and mode history;
 - Add `mode_version` when the mode changes;
 - Post the AuthorModeChanged event to update the cache.
 
 The Post Service reads the current mode when creating a Post. Feed Query Service reads author mode history in batches and determines which Author Timelines need to be pulled.
 
-## 3. Asynchronous Worker
+## 3. Asynchronous workers
 
 ### 1. Post Outbox Relay
 
@@ -142,7 +156,7 @@ Consume PostEvents.
 - Update persistence `timeline_version`;
 - Post TimelineChanged.
 
-All Posts enter the Author Timeline, not just Celebrity Account Posts. When the feed is read, press `distribution_mode` to select READ Post.
+Every post enters the author timeline. Feed reads pull only entries marked `distribution_mode = READ`.
 
 ### 4. Follow Index Worker
 
@@ -151,7 +165,7 @@ Consume FollowEvents.
 - Update Following Index;
 - Update Followers Index;
 - Carry original `follow_id`;
-- Update `follow_version`;
+- Advance the Following index's applied `follow_version` for that follower;
 - Post FollowingChanged / FollowersChanged.
 
 When the index write fails, it is rebuilt from the Follow Store. The two indexes cannot determine the facts of each other.
@@ -174,10 +188,9 @@ Consume FanoutBatch Queue.
 Only write one target FeedItem shard per batch:
 
 - Write to `user_id`, `post_id`, `author_id`, `follow_id`, `rank_time`, `inserted_at` and `mode_version`;
-- Rely on `(user_id, post_id)` to only guarantee idempotence;
-- Update Fan-out Job/Batch status;
-- Update the user's persistence `feed_version`;
-- Publish FeedChanged.
+- Use `(user_id, post_id)` as the idempotency key for FeedItem writes;
+- Commit the candidate, the incremented `feed_version` and the `FeedChanged` outbox record together. A duplicate changes none of them;
+- Record batch progress only after those writes are durable. Acknowledge the queue message last.
 
 ### 7. Cache Invalidation Worker
 
@@ -199,14 +212,14 @@ Responsible for physical cleanup that does not affect immediate visibility:
 - Clean up FeedItems that have exceeded the retention period;
 - Clean up expired Outbox, Job and tombstone.
 
-Cleanup failures should not make deleted or disabled content visible again, as the read path is still filtered by the fact.
+A cleanup failure must not restore deleted posts or ended follow intervals. Validate both when serving the feed.
 
 ### 9. Reconciliation Worker
 
 Perform Reconciliation on a regular basis or by incident scope:
 
-- Post → Author Timeline；
-- Follow → Following / Followers；
+- Post → Author Timeline;
+- Follow → Following / Followers;
 - WRITE Post + currently valid Follow → FeedItem;
 - Persistent Version → Cache Version.
 
@@ -216,36 +229,37 @@ Reconciliation must be rate-limited, idempotent, and executed according to time 
 
 Started by the Operator after root cause remediation.
 
-Using the original event_id, job_id and batch_id Rate-limited Replay, new business identities cannot be generated. Targeted Reconciliation is executed after Replay.
+Replay at a bounded rate using the original event, job and batch IDs. Do not mint new IDs for retries. Reconcile the affected range after replay.
 
 ## 4. Messages and queues
 
-### Why is there both Topic and Queue?
+### Why use both topics and queues?
 
 - Topic is used for an event to be processed independently by multiple consumers, such as PostCreated driving Timeline and Fan-out at the same time.
 - Task Queue is used for a job to be collected by a Worker in the Worker pool, such as a Fan-out batch.
 
 | Name | Type | Producer | Consumer | Main content |
 |---|---|---|---|---|
-| PostEvents | Kafka/Pulsar topic | Post Outbox Relay | Timeline Worker、Fan-out Coordinator、Cleanup Worker | PostCreated、PostDeleted |
-| FollowEvents | Kafka/Pulsar topic | Follow Outbox Relay | Follow Index Worker、Cleanup Worker | FollowStarted、FollowEnded |
+| PostEvents | Kafka/Pulsar topic | Post Outbox Relay | Timeline Worker, Fan-out Coordinator, Cleanup Worker | PostCreated, PostDeleted |
+| FollowEvents | Kafka/Pulsar topic | Follow Outbox Relay | Follow Index Worker, Cleanup Worker | FollowStarted, FollowEnded |
 | AuthorModeEvents | Kafka/Pulsar topic | Policy Service | Cache Invalidation Worker | AuthorModeChanged |
 | FanoutBatch Queue | SQS/RabbitMQ/Kafka task topic | Fan-out Coordinator | Fan-out Worker Pool | A batch for a target shard |
-| DerivedChangeEvents | topic | Timeline / Follow Index / Fan-out Worker | Cache Invalidation Worker | TimelineChanged、FollowingChanged、FeedChanged |
+| DerivedChangeEvents | topic | Timeline / Follow Index / Fan-out Worker | Cache Invalidation Worker | TimelineChanged, FollowingChanged, FeedChanged |
 | Retry Queue | Delay Queue | Each Consumer | Original Consumer | Temporarily Failed Task |
 | DLQ | DLQ | Retry System | Operator / Replay Worker | Tasks exceeding automatic retry budget |
 
-The reference implementation can all use Kafka/Pulsar, but the logic still needs to distinguish between "broadcast events" and "tasks that can only be completed by one Worker".
+A single messaging platform may support both patterns. Independent event consumers each need a copy; competing workers share batches, which can still be redelivered.
 
-## 5. Factual data and database
+## 5. Authoritative stores
 
 Factual data requires correctness, idempotent constraints, and outbox atomic commits. The reference implementation prefers distributed SQL such as Google Spanner, CockroachDB, or routed MySQL/PostgreSQL shards.
 
 | Database | Type | Primary Key / Sharding Key | Primary Data | Why |
 |---|---|---|---|---|
-| User Store | Distributed SQL or sharded relational library | `user_id` | Basic user information | Unique username and account transactions |
-| Post Store | Distributed SQL | `post_id` | Post, deletion status, distribution mode, Post Outbox | Post and Outbox require local transactions; support idempotent unique keys |
-| Follow Store | Distributed SQL | `follower_id` | Follow cycle, Follow Outbox | Follow and follow need to update facts and events consistently |
+| User Store | Distributed SQL or sharded relational database | `user_id` | Basic user information | Unique username and account transactions |
+| Post Store | Distributed SQL | `post_id` | Post, deletion status, distribution mode, Post Outbox | Commit the post and outbox record together under the reserved `post_id` |
+| Idempotency Store | Strongly consistent KV or distributed SQL | `author_id` | `(author_id, idempotency_key)` maps to `post_id`, request hash and status | Enforce one reservation per key across Post shards |
+| Follow Store | Distributed SQL | `follower_id` | Follow intervals, `follow_version` and outbox | Commit follow and unfollow events with the relationship change |
 | Mode Store | Strongly Consistent KV or Distributed SQL | `author_id`, `mode_version` | Current mode and Mode History | Post creation requires a certain version |
 
 ### Post record
@@ -270,7 +284,7 @@ Factual data requires correctness, idempotent constraints, and outbox atomic com
 | followed_at | 15:00 |
 | unfollowed_at | null |
 
-## 6. Derived index and database
+## 6. Derived indexes
 
 Derived indexes emphasize high-throughput reading and writing by partition key and time sorting. The reference implementation uses Cassandra, ScyllaDB, DynamoDB, or Bigtable.
 
@@ -279,7 +293,7 @@ Derived indexes emphasize high-throughput reading and writing by partition key a
 | Author Timeline Store | Wide Column/KV | `author_id` | `rank_time DESC, post_id DESC` | mode, mode_version |
 | FeedItem Store | Wide column/KV | `user_id`, add time bucket if necessary | `rank_time DESC, post_id DESC` | author_id, follow_id, inserted_at, mode_version |
 | Following Index | Wide Column/KV | `follower_id` | `followee_id` | follow_id, followed_at |
-| Followers Index | Wide Column/KV | `followee_id` | `follower_id` | follow_id, followed_at |
+| Followers Index | Wide-column or key-value store | `followee_id` and bucket for large lists | `follower_id` | follow_id, followed_at |
 | Fan-out Job Store | Distributed SQL or persistent KV | `job_id` | `batch_id` | Target shards, status, retries |
 
 ### Where to put the persistent version?
@@ -290,7 +304,7 @@ Version metadata should be placed in the same logical partition as the correspon
 |---|---|
 | `feed_version(Bob)` | Bob’s FeedItem partition metadata |
 | `timeline_version(Alice)` | Alice's Author Timeline partition metadata |
-| `follow_version(Bob)` | Bob's Following partition metadata |
+| `follow_version(Bob)` | Bob's Follow Store partition; the Following index tracks the version it has applied |
 | `post_version(post-123)` | Post Store |
 
 The Version Cache in Redis is just a fast copy of these persistent versions.
@@ -302,8 +316,8 @@ The Version Cache in Redis is just a fast copy of these persistent versions.
 | Key | Value |
 |---|---|
 | `post:post-123` | Post text, deleted, post_version |
-| `feed:Bob:head` | Recent candidate ID, rank_time, feed_version |
-| `following:Bob` | author_id、follow_id、followed_at、follow_version |
+| `feed:Bob:head` | Recent `(post_id, rank_time, follow_id)` entries and the head's `feed_version` |
+| `following:Bob` | author_id, follow_id, followed_at, follow_version |
 | `author:Alice:timeline` | Recent Timeline item, timeline_version |
 | `mode:Alice` | Current mode and limited history window |
 
@@ -311,7 +325,7 @@ The Version Cache in Redis is just a fast copy of these persistent versions.
 
 Only put extremely hot, small, short TTL data such as Author Mode, Post tombstone, and routing information.
 
-Local cache invalidation is more difficult to synchronize than Redis, so it cannot be used to independently determine the visibility after deletion or removal.
+Local cache invalidation is more difficult to synchronize than Redis, so it cannot be used to independently determine the visibility after deletion or unfollowing.
 
 ## 8. Observability storage
 
@@ -319,7 +333,7 @@ Local cache invalidation is more difficult to synchronize than Redis, so it cann
 |---|---|---|
 | Metrics | Time series database | Prometheus, Mimir, Azure Monitor |
 | Logs | Log index + object storage | Elasticsearch/OpenSearch, Loki |
-| Traces | Trace Store | Tempo、Jaeger、Application Insights |
+| Traces | Trace Store | Tempo, Jaeger, Application Insights |
 | Long-term auditing and incident data | Object storage | S3, Azure Blob, GCS |
 
 Business databases should not be responsible for high-cardinality Log and Trace queries.
@@ -328,82 +342,47 @@ Business databases should not be responsible for high-cardinality Log and Trace 
 
 | Component | Read | Write/Publish |
 |---|---|---|
-| Post Service | Mode Cache、Post Store | Post Store + Post Outbox |
-| Follow Service | User Store、Follow Store | Follow Store + Follow Outbox |
+| Post Service | Mode Cache, Post Store, Idempotency Store | Idempotency Store, Post Store + Post Outbox |
+| Follow Service | User Store, Follow Store | Follow Store + Follow Outbox |
 | Feed Query Service | Redis, FeedItem, Following, Mode, Timeline, Post, Follow if necessary | Cache Backfill, Metrics |
-| Timeline Worker | PostEvents | Author Timeline、timeline_version、TimelineChanged |
-| Follow Index Worker | FollowEvents、Follow Store | Following、Followers、follow_version |
-| Fan-out Coordinator | PostEvents、Followers Index | Job Store、FanoutBatch Queue |
+| Timeline Worker | PostEvents | Author Timeline, timeline_version, TimelineChanged |
+| Follow Index Worker | FollowEvents, Follow Store | Following, Followers, follow_version |
+| Fan-out Coordinator | PostEvents, Followers Index | Job Store, FanoutBatch Queue |
 | Fan-out Worker | FanoutBatch Queue, Follow Store if necessary | FeedItem, Job status, feed_version, FeedChanged |
-| Cache Invalidation Worker | DerivedChangeEvents | Redis、Version Cache |
+| Cache Invalidation Worker | DerivedChangeEvents | Redis, Version Cache |
 | Reconciliation Worker | Fact Store and Derived Store | Missing derived data, repair tasks |
 
 ## 10. Core process list
 
-### Post WRITE Post
+### Publish a WRITE post
 
-`Client → Gateway → Post Service → Post Store + Outbox → PostEvents → Timeline Worker + Fan-out Coordinator → FanoutBatch Queue → Fan-out Worker → FeedItem Store → FeedChanged → Cache Invalidator`
+1. The gateway authenticates the caller. Post Service reserves or reuses a `post_id`, commits the post, its mode and the outbox record together, then marks the reservation committed and acknowledges the request.
+2. The relay publishes `PostCreated`. Independently, the timeline worker updates the author timeline and the coordinator creates a durable fan-out job.
+3. For each new FeedItem, workers commit the candidate, version increment and `FeedChanged` outbox record together before recording batch completion. The event invalidates cached feed heads.
 
-### Publish READ Post
+### Publish a READ post
 
-`Client → Gateway → Post Service → Post Store + Outbox → PostEvents → Timeline Worker → Author Timeline → TimelineChanged → Cache Invalidator`
+1. Use the same reservation and commit protocol with `distribution_mode = READ`.
+2. The timeline worker updates the author timeline and publishes `TimelineChanged`. The coordinator skips fan-out. No FeedItem is required.
 
-Fan-out Coordinator ends after seeing READ mode without creating a batch.
+### Read a feed
 
-### Read Feed
-
-`Client → Gateway → Feed Query Service → Following + Mode History → Feed Head + Author Timeline → merge/dedupe → Post Cache/Store → Follow validation → response`
+1. Load current follows and author mode history for the retention window.
+2. Merge WRITE candidates from feed heads with READ candidates from timelines. Deduplicate by post ID.
+3. Fetch posts in batches and validate deletion status and current follow intervals before returning the page.
 
 ### Follow or unfollow
 
-`Client → Gateway → Follow Service → Follow Store + Outbox → FollowEvents → Follow Index Worker → Following + Followers → FollowChanged → Cache Invalidator`
+1. Commit the interval change, the follower's next `follow_version` and the follow outbox event together.
+2. The follow index worker updates both directions using the original interval ID and relationship version. Invalidate affected caches.
 
-### Delete Post
+### Delete a post
 
-`Client → Gateway → Post Service → Post soft delete + Outbox → PostDeleted → Post cache tombstone + Timeline/Feed cleanup`
+1. Mark the post deleted and commit a `PostDeleted` event to the outbox.
+2. Reject the post during visibility checks. Publish a cache tombstone and clean up timeline and feed candidates asynchronously.
 
-## 11. Nodes that must appear in the future architecture diagram
+## Which data wins when copies disagree?
 
-### Online request
+The Post and Follow stores are authoritative. Author timelines, follow indexes and FeedItems can be rebuilt. Redis accelerates reads but never establishes visibility. An outbox records work to publish; it is not evidence that consumers have finished.
 
-- Client；
-- API Gateway / Auth；
-- Post Service；
-- Follow Service；
-- Feed Query Service；
-- Distribution Policy Service。
-
-### Asynchronous processing surface
-
-- Post / Follow Outbox Relay；
-- PostEvents / FollowEvents；
-- Timeline Worker；
-- Follow Index Worker；
-- Fan-out Coordinator；
-- FanoutBatch Queue；
-- Fan-out Worker Pool；
-- Cache Invalidation Worker；
-- Cleanup / Reconciliation / Replay Worker。
-
-### Data surface
-
-- Post Store + Outbox；
-- Follow Store + Outbox；
-- Mode Store；
-- Author Timeline Store；
-- Following / Followers Index；
-- FeedItem Store；
-- Fan-out Job Store；
-- Redis Cluster + Version Cache；
-- Metrics / Logs / Traces。
-
-## 12. Don’t draw things as independent sources of fact
-
-- FeedItem is not a Post Store.
-- Following / Followers are not two independent business facts.
-- Redis is not a persistent database.
-- Outbox is not a message queue, it is a record to be published in the fact database.
-- Author Timeline does not only belong to Celebrity Account; all Posts are written, and Feed only pulls READ Posts.
-- `distribution_mode` cannot only be drawn on the author node, it is also solidified on each Post.
-
-[Return to the eighth edition directory](README.md)
+[Back to the version guide](README.md)

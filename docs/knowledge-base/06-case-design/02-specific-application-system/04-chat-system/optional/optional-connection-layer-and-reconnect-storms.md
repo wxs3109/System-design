@@ -1,6 +1,6 @@
 # Optional: Connection layer and reconnect storms
 
-Deepens section 5 and the failure table of the [main line](../01-chat-system-the-main-line-of-progressive-design.md).
+Review [connection routing](../01-chat-system-the-main-line-of-progressive-design.md#5-pressure-1--real-time-delivery-long-lived-connections-and-routing), [connection failures](../01-chat-system-the-main-line-of-progressive-design.md#11-pressure-7--failures) before this exercise.
 
 ## 1. What limits connections per gateway
 

@@ -1,6 +1,6 @@
-# Key-Value Store: the main line of progressive design
+# Key-Value Store: progressive design
 
-This article is the only must-read knowledge line of the case. Each step answers:
+For each change, explain:
 
 > Pressure or failure → Why the current design fails → Minimal new mechanism → Guarantee obtained → Cost and boundary
 
@@ -15,13 +15,13 @@ delete(key, context, consistency)       → OK | ERROR
 ```
 
 - `context` is an opaque version token (a Vector Clock in the default design). The client passes back the context it read, so the store knows which versions this write supersedes.
-- `get` can return more than one value (siblings) when concurrent writes were not resolved. Under the LWW policy it always returns one value.
-- `ERROR` after a timeout does **not** mean "not written": the write may have reached fewer than $W$ replicas and can still become visible later. This Unknown Outcome is part of the contract; clients retry with the same context, which is safe because a write is a versioned overwrite, not an increment (under Vector Clocks a retry through another coordinator can leave a second sibling with the same value, which the next merge collapses). See [Idempotency, retry and deduplication](../../../02-core-concepts/06-idempotency-retry-and-deduplication/).
+- `get` can return more than one value (siblings) when concurrent writes were not resolved. Under last-writer-wins (LWW), a successful lookup returns at most one live value.
+- `ERROR` after a timeout does **not** mean "not written": the write may have reached fewer than $W$ replicas and can still become visible later. This Unknown Outcome is part of the contract; reuse the original value and context on retry. A new coordinator may still generate a sibling. For strict deduplication, retain a stable operation ID and its result. See [Idempotency, retry and deduplication](../../../02-core-concepts/06-idempotency-retry-and-deduplication/).
 
 Three decisions are made before drawing anything:
 
 1. **Values are opaque.** No partial update, no counters; that would need read-modify-write consistency we are not promising.
-2. **Availability over linearizability for writes.** A shopping-cart-style or session-style workload prefers "always accept the write, reconcile later" (the original Amazon Dynamo trade-off). If the interviewer wants linearizable keys, switch to the leader-per-range model in section 6.
+2. **Availability over linearizability for writes.** For a shopping cart, favor accepting writes when enough replicas respond and resolve conflicts later. If the interviewer wants linearizable keys, switch to the [leader-per-range model](01-key-value-store-the-main-line-of-progressive-design.md#alternative-a-leader-per-range-consensus).
 3. **Consistency is per request.** The caller pays latency for stronger reads; the store does not pick one level for everyone.
 
 ## 2. Estimates that change decisions
@@ -44,7 +44,7 @@ A larger data set can reverse the conclusion. At 100 TB raw and three copies, 3 
 
 A single process with an in-memory hash map plus an append-only log for durability. It is correct and linearizable because there is one copy and one serial order.
 
-It fails on every pressure that follows: 1.1 TB does not fit in one memory, 400,000 client ops/s exceeds one node, and one crash means total unavailability. Stop here only if the data fits and downtime is acceptable.
+It fails on every pressure that follows: 1.1 TB exceeds the assumed memory budget, 400,000 client ops/s exceeds one node, and one crash means total unavailability. Stop here only if the data fits and downtime is acceptable.
 
 ## 4. Pressure: data and QPS exceed one node → partition by key
 
@@ -78,9 +78,9 @@ Alternatives and costs:
 
 Choose consistent hashing with vnodes for a point-lookup store; mention range partitioning if scans are required. The general trade-off is in [Shard key and routing strategy](../../../02-core-concepts/08-partition-sharding-and-hotspot/02-shard-key-and-routing-strategy.md) and [Rebalancing, migration and failure](../../../02-core-concepts/08-partition-sharding-and-hotspot/03-rebalancing-migration-and-failure.md).
 
-Request routing: the client library or any node can compute the owner from the ring. A client that knows the ring saves one hop; a "any node is coordinator" model keeps clients simple. Both are fine; the ring itself is spread by gossip (section 8).
+Request routing: the client library or any node can compute the owner from the ring. A client that knows the ring saves one hop; an "any node can coordinate" model keeps clients simple. Both are fine; the ring itself is spread by gossip (see [membership and repair](01-key-value-store-the-main-line-of-progressive-design.md#8-pressure-replicas-drift-during-failures--membership-detection-and-repair)).
 
-Invariant protected: one preference list per key per ring version (invariant 1). Boundary: two nodes with different ring views can briefly disagree on ownership; do not assume overlap across ring versions. Repair differences after the move.
+Invariant protected: one preference list per key per ring version ([invariant 1](README.md#core-invariants)). Boundary: two nodes with different ring views can briefly disagree on ownership; do not assume overlap across ring versions. Repair differences after the move.
 
 ## 5. Pressure: a node dies and its keys vanish → replication
 
@@ -100,7 +100,7 @@ Correct but brittle: latency equals the slowest replica, and one dead replica bl
 
 The coordinator sends the request to all $N$ replicas and returns once:
 
-- writes: $W$ replicas have appended to their commit log;
+- writes: $W$ distinct replicas have durably flushed the write to their commit logs;
 - reads: $R$ replicas have answered; the coordinator returns the newest version(s).
 
 ```mermaid
@@ -129,32 +129,32 @@ With a fixed set of $N$ replicas, $R + W > N$ means a read must contact at least
 | 3 | 1 | Fast reads, any replica loss blocks writes |
 | 1 | 1 | Eventual consistency, lowest latency; caches, metrics |
 
-Waiting for the fastest 2 of 3 also cuts tail latency: one slow replica (GC pause, compaction) does not show up in the client's p99. See [Tail latency and fan-out](../../../02-core-concepts/02-latency-throughput-and-tail-latency/04-tail-latency-and-fan-out.md).
+Waiting for the fastest 2 of 3 also cuts tail latency: one slow replica need not delay the response if the other two respond promptly. See [Tail latency and fan-out](../../../02-core-concepts/02-latency-throughput-and-tail-latency/04-tail-latency-and-fan-out.md).
 
 ### What $R+W>N$ does not promise
 
 Overlap is not the same as a single global order:
 
-1. **Sloppy quorum breaks overlap** (section 8): the $W$ acks may come from stand-in nodes outside the preference list.
+1. **Sloppy quorum breaks overlap** (see [membership and repair](01-key-value-store-the-main-line-of-progressive-design.md#8-pressure-replicas-drift-during-failures--membership-detection-and-repair)): the $W$ acks may come from stand-in nodes outside the preference list.
 2. **Failed writes are not rolled back.** A write that reached 1 of 3 and timed out stays there; a later read may or may not return it.
-3. **Concurrent read during a write** can see new on one read and old on the next (no linearizability) unless readers do synchronous read repair.
+3. **Concurrent read during a write** can see new on one read and old on the next (no linearizability) and read repair alone is not a general linearizability guarantee.
 4. **LWW with clock skew** can let an older write win.
 5. **Membership change** shifts the preference list; old and new sets may not overlap during the move.
 
-So the leaderless store gives "read-your-quorum-writes most of the time", not linearizability. The theory lives in [Replication, Quorum and conflict handling](../../../02-core-concepts/03-cap-and-consistency-model/04-replication-quorum-and-conflict-handling.md) and [CAP, partition and PACELC](../../../02-core-concepts/03-cap-and-consistency-model/02-cap-partition-and-pacelc.md).
+Quorum intersection alone guarantees neither session-level read-your-writes across routing changes nor linearizability. The theory lives in [Replication, Quorum and conflict handling](../../../02-core-concepts/03-cap-and-consistency-model/04-replication-quorum-and-conflict-handling.md) and [CAP, partition and PACELC](../../../02-core-concepts/03-cap-and-consistency-model/02-cap-partition-and-pacelc.md).
 
-### Alternative: a leader per range (consensus)
+## Alternative: a leader per range (consensus)
 
-Each range has a Raft or Paxos group of 3; writes go to the leader, are committed by majority and applied in log order. Reads from the leader with a lease are linearizable. Used by etcd, TiKV, CockroachDB, Spanner (with TrueTime).
+Use a consensus group per range. A leader orders writes and commits them through a majority. For a linearizable read, confirm leadership with a quorum and wait until the committed read position is applied, or use a proven lease protocol with its timing assumptions.
 
-| | Leaderless quorum (Dynamo, Cassandra, Riak) | Leader per range (Raft) |
+| Dimension | Leaderless quorum | Leader per range (Raft) |
 |---|---|---|
-| Write availability under partition | Minority side can still write with sloppy quorum | Only the side holding the majority writes |
+| Write availability under partition | Only if enough eligible replicas or stand-ins respond | Only the side holding the majority writes |
 | Consistency | Eventual / tunable, conflicts possible | Linearizable per key, no siblings |
-| Latency | Any replica coordinates, 1 RTT | Leader hop + majority RTT; leader failover pause (seconds) |
+| Latency | Coordinator waits for the required responses | Leader routing and majority replication; election delay on failure |
 | Complexity | Conflict resolution and repair | Consensus, leader election, range splits |
 
-Decision for this case: leaderless, because write availability is first priority. If the requirement is compare-and-set or "never show stale", choose Raft per range and drop sections 7–8's conflict machinery.
+Decision for this case: leaderless, because write availability is first priority. If the requirement is compare-and-set or "never show stale", choose Raft per range and replace [sibling conflict resolution](01-key-value-store-the-main-line-of-progressive-design.md#7-pressure-concurrent-writes-and-partitions--versions-and-conflict-policy) with a committed order. You still need [membership and repair](01-key-value-store-the-main-line-of-progressive-design.md#8-pressure-replicas-drift-during-failures--membership-detection-and-repair).
 
 ## 7. Pressure: concurrent writes and partitions → versions and conflict policy
 
@@ -162,7 +162,7 @@ With multiple coordinators and no leader, two clients can write the same key at 
 
 ### Option A: Last-Writer-Wins (LWW)
 
-Attach a timestamp; the highest wins on every replica. Simple, one value, used by Cassandra by default.
+Order versions by timestamp with a deterministic tie-breaker. Each replica selects the maximum under that order.
 
 Cost: concurrent writes lose data silently. Cart example: client 1 adds "book", client 2 adds "pen" from the same base; LWW keeps only one. Clock skew of a few ms can also let the earlier write win. Acceptable for immutable or overwrite-only values (session blobs, latest profile picture), not for merges.
 
@@ -175,16 +175,17 @@ v1 [A:1]          ← client 1 writes via A
 v2 [A:2]          ← client 1 updates via A          (v2 supersedes v1)
 v3 [A:2, B:1]     ← client 2 writes via B, read v2  (supersedes v2)
 v4 [A:3]          ← client 1 writes via A, read v2  (concurrent with v3 → siblings)
-merge: a reader that saw both (context [A:3, B:1]) writes back via A → v5 [A:4, B:1], which supersedes v3 and v4
 ```
 
-Cost: the client must know how to merge; vectors grow with the number of coordinators and are truncated (losing some causality) past a bound. Details and alternatives (CRDTs, dotted version vectors) are in [optional: Versioning and conflict resolution](optional/optional-versioning-and-conflict-resolution.md).
+A reader merges both siblings using their combined context `[A:3, B:1]`. Writing the merged value through A produces `v5 [A:4, B:1]`, which supersedes both `v3` and `v4`.
 
-Interview default: offer LWW for simple overwrites and Vector Clocks when updates are merges; ask which the product needs. This keeps invariant 4 honest: either siblings preserve the write, or the doc states that LWW drops it.
+Cost: the client must know how to merge; vectors grow with the number of coordinators. Blind truncation can break causal comparisons, so this design keeps full context. Details and alternatives (CRDTs, dotted version vectors) are in [optional: Versioning and conflict resolution](optional/optional-versioning-and-conflict-resolution.md).
+
+Interview default: offer LWW for simple overwrites and Vector Clocks when updates are merges; ask which the product needs. This keeps [invariant 4](README.md#core-invariants) honest: either siblings preserve the write, or the doc states that LWW drops it.
 
 ### Deletes
 
-A delete writes a tombstone with a version. If the tombstone were removed immediately, a replica that missed the delete would later "repair" the old value back (resurrection). Keep tombstones at least as long as the longest repair interval (Cassandra's default grace period is 10 days) — invariant 5.
+A delete writes a tombstone with a version. If the tombstone were removed immediately, a replica that missed the delete would later "repair" the old value back (resurrection). Keep tombstones until all replicas that might return stale data have repaired or been rebuilt. A grace period alone is not proof of repair — [invariant 5](README.md#core-invariants).
 
 ## 8. Pressure: replicas drift during failures → membership, detection and repair
 
@@ -200,10 +201,10 @@ Seed nodes and the ring configuration need a small strongly consistent store in 
 
 ### Temporary failure: sloppy quorum + hinted handoff
 
-If replica C is down, the coordinator writes C's copy to the next healthy node D on the ring with a hint "belongs to C". The write still reaches $W$ acks. When gossip shows C is back, D streams the hinted writes to C and deletes them.
+If replica C is down, the coordinator writes C's copy to the next healthy node D on the ring with a hint "belongs to C". A write succeeds only if $W$ eligible nodes actually acknowledge. When gossip shows C is back, D replays the hints and removes them after C confirms persistence.
 
 - Gain: writes stay available during short outages.
-- Cost: the quorum is no longer the preference list, so $R+W>N$ overlap is not guaranteed in that window. Hints have a bound (e.g. 3 hours); beyond it, rely on anti-entropy.
+- Cost: the quorum is no longer the preference list, so $R+W>N$ overlap is not guaranteed in that window. Limit hint accumulation and trigger repair when a node stays down. Do not discard the last durable copy of an acknowledged write; anti-entropy cannot recreate absent data.
 - Strict mode: callers who need overlap can disable sloppy quorum and accept `ERROR`.
 
 ### Repairs: three mechanisms for three windows
@@ -233,21 +234,21 @@ Permanent node loss: the operator removes the node; its ranges go to the next no
 Each node absorbs about 300,000 / 36 ≈ 8,300 replica writes/s on average, ~12,500/s with a rack down, plus compaction rewriting the same bytes several times. In-place B-Tree updates mean random page writes and write-ahead log writes; an LSM Tree turns them into sequential I/O.
 
 ```mermaid
-flowchart LR
-    W[write] --> Log[Commit Log, fsync / group commit]
-    Log --> MT[Memtable, sorted in memory]
-    MT -->|full, e.g. 64 MB| Flush[Flush to immutable SSTable]
-    Flush --> L0[(L0 SSTables)]
-    L0 -->|compaction| L1[(L1 ... Ln sorted runs)]
-    Rd[read] --> MT
+flowchart TB
+    W["write"] --> Log["Commit Log, fsync / group commit"]
+    Log --> MT["Memtable, sorted in memory"]
+    MT -->|full, e.g. 64 MB| Flush["Flush to immutable SSTable"]
+    Flush --> L0[("L0 SSTables")]
+    L0 -->|compaction| L1[("L1 ... Ln sorted runs")]
+    Rd["read"] --> MT
     Rd --> BF{Bloom Filter per SSTable}
     BF -->|maybe| L0
     BF -->|maybe| L1
 ```
 
-- Write path: append to the commit log, insert into the memtable, ack. Durability comes from the log; group commit batches fsyncs (e.g. every 1–10 ms) and holds the acks until the batch is synced, trading a little latency for throughput. Stores that ack before fsync (periodic sync, Cassandra's default) do not meet the README's "on disk on $W$ replicas" assumption; they rely on replicas not losing power together.
+- Write path: append to the commit log, insert into the memtable, ack. Durability comes from the log; group commit batches fsyncs (e.g. every 1–10 ms) and holds the acks until the batch is synced, trading a little latency for throughput. Acknowledging before the flush would violate the [durable quorum contract](README.md#core-invariants).
 - Read path: memtable, then SSTables newest to oldest; a Bloom Filter per SSTable (~1% false-positive rate at ~10 bits/key) skips files that do not contain the key, and a sparse index plus block cache finds the block.
-- Compaction merges SSTables, drops overwritten versions and expired tombstones. Leveled compaction lowers read and space amplification at higher write amplification; size-tiered does the opposite.
+- Compaction merges SSTables and reclaims overwritten versions. Drop tombstones only after checking both repair coverage and older files. Leveled compaction lowers read and space amplification at higher write amplification; size-tiered does the opposite.
 
 Why not a B-Tree engine: it is a fine choice for read-heavy, update-in-place workloads (InnoDB, WiredTiger). For this write-heavy, small-value workload the LSM's sequential writes win, at the cost of compaction I/O that can hurt tail latency if not throttled. Details: [optional: LSM storage engine](optional/optional-lsm-storage-engine.md) and [Storage type and selection](../../../03-data-and-storage/03-storage-type-and-selection/README.md).
 
@@ -263,12 +264,12 @@ Consistent hashing balances key **counts**, not key **popularity**. One viral ke
 
 | Event | User-visible result | Recovery |
 |---|---|---|
-| One replica down | None at `QUORUM`; hints accumulate | Hinted handoff on return |
-| One rack down | None at `QUORUM` (one replica per rack); 1.5× load on survivors | Same, plus anti-entropy |
-| Coordinator crashes mid-write | Client timeout → Unknown Outcome; write may exist on 1–2 replicas | Client retries with same context; read repair converges |
-| Network partition 2+1 racks | Both sides accept writes (sloppy); siblings or LWW resolution later | Anti-entropy after heal |
+| One replica down | Quorum can still succeed; hints accumulate | Hinted handoff on return |
+| One rack down | Quorum can still succeed with one replica per rack and spare capacity | Same, plus anti-entropy |
+| Coordinator crashes mid-write | Unknown outcome: any subset of replicas may have the write | Retry with the original context; reconcile siblings and repair replicas |
+| Network partition 2+1 racks | Each side needs enough reachable nodes for its write threshold; sloppy quorums may diverge | Anti-entropy after heal |
 | Disk lost | Node rebuilds from replicas | Streaming from vnode peers |
-| Tombstone GC'd before repair | Deleted value resurrects | Prevent: grace period > repair interval |
+| Tombstone GC'd before repair | Deleted value resurrects | Verify repair or rebuild before reclamation |
 | Compaction backlog | Read p99 rises (more SSTables per read) | Throttle writes, add nodes, tune compaction |
 
 ## 12. Where to stop

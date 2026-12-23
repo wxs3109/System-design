@@ -3,7 +3,7 @@
 ## Image processing pipeline
 
 1. Verify magic bytes, file size, total pixel count, and decoding budget.
-2. Scan for malicious files and remove unnecessary EXIF ​​and privacy metadata.
+2. Scan for malicious files and remove unnecessary EXIF and privacy metadata.
 3. Automatically rotate and generate a standard color space version.
 4. Generate thumbnail, small, medium, large and other sizes.
 5. Generate JPEG/WebP/AVIF and other formats according to client capabilities.
@@ -56,8 +56,8 @@ Public, long TTL, irrevocable URLs are the cheapest, but have the weakest permis
 
 - Limit decompressed pixels to prevent decompression bomb.
 - Decode untrusted formats in isolated workers.
-- Record checksums for the original file and the derived graph separately.
+- Record checksums for the original file and the derived image separately.
 - Content security model and manual review results are written into moderation_state.
 - Users actively flag sensitive media and the feed is blurred or hidden based on viewer settings.
 
-[Return to the ninth edition directory](README.md)
+[Back to the version guide](README.md)

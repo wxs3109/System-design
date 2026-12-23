@@ -2,7 +2,7 @@
 
 ## Why do we need another level?
 
-07 Horizontal sharding is already possible, but "having copies, Queue, and Redis" does not mean that the system is recoverable. Also missing are unified data versions, silent miss detection, Replay boundaries and cross-region recovery targets.
+Sharding improves capacity, not recoverability. To detect missing writes and recover after failures, define versions, replay boundaries, reconciliation and regional recovery targets.
 
 ## Migration steps
 
@@ -10,10 +10,10 @@
 
 Add a monotonic version for each logical partition:
 
-- `feed_version(user_id)`；
-- `timeline_version(author_id)`；
-- `follow_version(follower_id)`；
-- `post_version(post_id)`。
+- `feed_version(user_id)`;
+- `timeline_version(author_id)`;
+- `follow_version(follower_id)`;
+- `post_version(post_id)`.
 
 The version and corresponding derived data are updated in the same logical transaction or conditional write. First, only record and do not force cache verification.
 
@@ -21,12 +21,12 @@ The version and corresponding derived data are updated in the same logical trans
 
 Feed Query records both cached and persisted version differences, but is still returned with the old logic. After confirming that there is no misjudgment, enable "Query the Authoritative Store if the cached version is lagging behind".
 
-### 3. Online Reconciliation (difference checking and repair)
+### 3. Online Reconciliation
 
 Run a read-only audit first:
 
-- Post → Author Timeline；
-- Follow → Following / Followers；
+- Post → Author Timeline;
+- Follow → Following / Followers;
 - WRITE Post + Valid Follow → FeedItem;
 - Persistent Version → Cache Version.
 
@@ -40,25 +40,25 @@ All tasks save the original event_id, job_id, batch_id and shard epoch. Replay m
 
 | Data | RPO | RTO | Methodology |
 |---|---:|---:|---|
-| Post / Follow Facts | ≤ 5 minutes, less for critical deployments | < 1 hour | Cross-zone replication + WAL/log backup |
-| Derived Index | Relaxable | < Hours | Snapshot + Event Replay + Reconciliation |
-| Queue / Job | Don't lose confirmed jobs | < 1 hour | Cross-zone copy or rebuild from Outbox/Job |
+| Post and Follow records | ≤ 5 minutes | < 1 hour | Cross-region replication and off-region log backups |
+| Derived indexes | Rebuild from surviving facts | Within hours | Snapshot, replay and reconciliation |
+| Queues and jobs | Rebuild for surviving commits | < 1 hour | Cross-region replication or replay from outbox and job records |
 | Redis | No commitment to durability | < 30 minutes recovery hotspot | Rebuild from persistent storage |
 
 Fact data is restored first; derived indexes can be rebuilt lazily. During disaster recovery, you cannot restore Redis first and then guess the business facts.
 
-## Area switching sequence
+## Regional failover sequence
 
-1. Fencing writes to the original area to avoid dual masters.
-2. Confirm the fact base replication site and acceptable data loss window.
-3. Improve the fact base of the target area.
+1. Fence writes in the original region to prevent split brain.
+2. Check the recovery region’s replication position against the accepted data loss window.
+3. Promote the target region’s authoritative database.
 4. Restore API read/write capabilities.
 5. Restore Outbox Relay, Queue and Worker, and limit the consumption rate.
 6. Rebuild the hotspot cache.
 7. Run the fault window Targeted Reconciliation.
 8. Finally resume non-critical cleanup and batch processing.
 
-## 08 Acceptance
+## Recovery acceptance criteria
 
 - Inject Relay, Worker, Redis and single-shard failure, the user semantics are still correct;
 - Ability to locate which event/job/batch/shard a Post stops at;
@@ -67,4 +67,4 @@ Fact data is restored first; derived indexes can be rebuilt lazily. During disas
 - The backup can be actually restored, and the RPO/RTO has drill evidence;
 - Like is still not present in the API, Store, and graphs of 01–08.
 
-[Return to the eighth edition directory](README.md)
+[Back to the version guide](README.md)

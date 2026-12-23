@@ -1,172 +1,172 @@
-# Case study and design checklist
+# Performance Case Studies and Design Checklist
 
-This section does not start from components, but derives solutions from SLOs, work amplification, and bottlenecks. Figures are assumptions used to demonstrate methods and actual designs should be replaced with measured values.
+These cases use illustrative numbers to connect SLOs, work amplification and measured bottlenecks. Replace the assumptions with observations for a real service.
 
-## Case 1: Why did API Gateway’s P99 suddenly deteriorate?
+## API Gateway: why did p99 rise despite low CPU?
 
-### Scenario and goal
+### Gateway latency targets
 
-Assuming the ingress peak is 20,000 QPS, after Gateway adds authentication, Rate Limiting, and routing, its own P99 target is 30 ms; the end-to-end API P99 is 500 ms. During a certain downstream failure, the Gateway CPU was only at 45%, but the end-to-end P99 increased to 4 seconds.
+At 20,000 requests/s, the gateway has a 30 ms p99 budget for authentication, rate limiting and routing. End-to-end p99 should stay below 500 ms. During a backend slowdown it reaches four seconds, even though gateway CPU is only 45% busy.
 
-### Do not add an instance first
+### Diagnose connection saturation
 
-Trace shows that the Gateway itself takes only 8 ms to calculate, and a large number of requests are waiting for the Upstream connection. Normal average response is 100 ms, average in transit is approximately:
+Traces show only 8 ms of gateway computation, but many requests wait for backend connections. At a steady 20,000 requests/s with a mean response time of 100 ms, mean concurrency is:
 
 $$
 20{,}000\times0.1=2{,}000
 $$
 
-After slowing down to 2 s downstream, the same arrival rate results in about 40,000 requests in transit. They fill up the connection pool and memory, and then healthy routes start to be queued. Low CPU does not mean that the system has margin. Connections and waiting queues are saturated resources.
+At two seconds of mean latency, sustaining the same throughput would require 40,000 in-flight requests. Connections and memory can run out before CPU saturates, forcing even healthy routes to wait.
 
-### design
+### Protect healthy routes
 
-1. Gateway 500 ms Deadline propagates downward, and Upstream Timeout leaves a margin for error return, such as no more than 400 ms.
-2. Set the connection pool and concurrent bulkhead according to the backend. Slow backends cannot occupy all entry resources.
-3. The queue only retains requests that can be started within the deadline, and will quickly return `503` if the limit is exceeded.
-4. Only perform limited retries at a single layer for idempotent requests that still have budget, and set a Retry Budget.
-5. Non-critical enrichment will be skipped if it times out; the results of authentication and payment callbacks cannot be guessed.
-6. Long export returns `202 + job_id`, which does not account for the number of ordinary API connections.
+1. Propagate a 500 ms deadline. Cap backend calls at 400 ms or the remaining budget after reserving response time, whichever is smaller.
+2. Isolate each backend with its own connection pool and concurrency limit so a slow route cannot consume every connection.
+3. Reject requests with `503` when the queue is full or the expected wait leaves too little time to finish.
+4. Retry only safe operations at one layer, within both the remaining deadline and a shared retry budget.
+5. Skip optional enrichment on timeout. Never guess an authentication decision or a payment outcome.
+6. Return `202` and a job ID for a durable export request. Release the API connection while the job runs.
 
-### Trade-off
+### Fast rejection versus waiting
 
-Fast rejection will make the error rate immediately visible, but protect other routing and recovery capabilities; unbounded waiting may seem to return fewer errors, but will actually cause the request to timeout on the client and amplify the site-wide failure. Shorter Timeout reduces resource usage and may accidentally kill healthy slow requests, so it must be calibrated by routing SLO and dependency distribution.
+Fast rejection makes errors visible but protects unrelated routes. Unbounded waits can simply move failures to the client. Calibrate timeouts against each route's SLO and dependency latency distribution.
 
-### verify
+### Verify route isolation
 
-- Inject a 2 s delay into one backend to confirm that other backends P99 are still within the target;
+- Delay one backend by two seconds and verify that unrelated routes still meet their p99 targets;
 - Confirm that downstream work and connections are released as soon as possible after upstream cancellation;
 - Compare the number of external requests and the number of internal attempts to check retry amplification;
-- Monitor Gateway own time, Upstream time, pool wait, queue wait, and per-route rejection rate.
+- Measure gateway processing time, backend latency, pool wait, queue wait and rejection rate per route.
 
-See [API Gateway: Timeout Retry and Failure Degradation](../../06-case-design/01-common-basic-system/02-api-gateway/04-timeout-retry-and-fault-degradation.md).
+See [API Gateway: overload protection](../../06-case-design/01-common-basic-system/02-api-gateway/04-timeout-retry-and-fault-degradation.md#overload-protection-sequence).
 
-## Case 2: Fan-out on Read and Fan-out on Write of News Feed
+## News Feed: fan-out on read versus fan-out on write
 
-### Scenario and goal
+### Feed load and latency targets
 
-The homepage peak is about 200,000 QPS, and the P99 target is 500 ms. The average user follows 200 people, but a few users follow tens of thousands; while an average author has hundreds of followers, Celebrity Author may have hundreds of millions of followers.
+Assume 200,000 home feed requests/s at peak and a 500 ms p99 target. The average reader follows 200 authors, but some follow tens of thousands. A popular author can have millions of followers.
 
-### Fan-out on Read Questions
+### Fan-out on read
 
-Every time you open the home page, many author timelines are read in real time, and then merged, sorted, and completed. The benefits are that posting is cheap and the results are fresh; the cost is that the workload of the homepage increases with the number of followers, and the Scatter-Gather amplifies the tail delay. Caching can reduce duplicate reads, but misses and superuser still decide P99.
+Read and merge author timelines when a viewer opens the feed. Posting is cheap, but read work grows with the number of accounts the viewer **follows**. Cache misses and a slow shard can dominate the tail.
 
-Applicable stage: The traffic is small, the number of followers is limited, or the product updates frequently and the pre-calculated hit value is low. The upgrade signal is not "there are many users", but cache miss P99, scan volume, and the slowest shard can no longer hold the SLO.
+Start here if follow lists are short or precomputed results would rarely be reused. Reconsider when cache-miss latency, scan volume or the slowest shard causes SLO violations.
 
-### Fan-out on Write problem
+### Fan-out on write
 
-After posting, FeedItem is written asynchronously for fans, and the homepage becomes read in the order of user partitions, with stable read latency; the cost is Write Amplification, storage and freshness delays. Assume that there are 100 million Posts per day and each ordinary Post is distributed to an average of 200 people:
+Write a feed entry asynchronously for each follower. Reads become predictable but writes, storage and freshness lag increase. Assume 100 million ordinary posts per day with 200 recipients each:
 
 $$
 10^8\times200=2\times10^{10}\text{ FeedItem/day}
 $$
 
-The average is about 230,000 logic writes/s, with peaks higher. If Fan-out on Write is also implemented for Celebrity Author with hundreds of millions of fans, a single Post will cause huge spikes and long tail backlogs.
+That averages about 230,000 logical writes/s before peak traffic. One high-follower account can cause a burst large enough to delay ordinary posts.
 
 ### Hybrid design
 
-- Ordinary authors use Fan-out on Write to batch write to user Shard through Queue;
-- Celebrity Author retains the Author Timeline and performs Fan-out on Read;
-- Parallel reading of pre-generated feeds and a small number of large timelines on the home page, and bounded merging;
-- Feed Head cache ID, do not copy the text in each user cache;
-- Select a small number of candidates. If a certain text fails to be completed, it will be skipped and replaced; permissions and deletion status must still be verified.
+- Batch ordinary authors' entries by recipient shard and send them through a queue.
+- Keep high-follower accounts on author timelines and merge those posts at read time.
+- Fetch precomputed entries and selected timelines in parallel with bounded concurrency.
+- Cache IDs for the first page rather than copying full posts into each viewer's cache.
+- Replace unavailable candidates where allowed. Always check permissions and deletion state.
 
-### Trade-off
+### Cost of maintaining two feed paths
 
-The hybrid mode simultaneously assumes two sets of paths and switching semantics, but limits extreme Write Amplification to a few authors and wide-read Fan-out to a small number of Celebrity Accounts. The threshold should be derived from the expected workload per post, queue freshness SLO and Read Amplification, not just the fixed number of fans.
+Maintaining two paths requires a safe transition between them. Choose the threshold from work per post, queue freshness and read amplification, not follower count alone.
 
-### verify
+### Verify freshness and tail latency
 
-- Separately observe P99 of cache hit/miss, ordinary/super author and attention bucket;
-- Monitor the end-to-end P95/P99 visible from Post to FeedItem, instead of just looking at the Queue length;
+- Compare p99 by cache outcome, author audience size and viewer follow count;
+- Measure p95 and p99 time from post commit to feed visibility, not just queue depth;
 - Simulate posts by popular authors to confirm that they will not crowd out all ordinary author tasks;
-- Slow down a timeline shard, verify deadline, partial fill and degrade status.
+- Slow down one timeline shard and verify the deadline, number of returned items and degradation flag.
 
-See [News Feed Evolution and Upgrade Signals](../../06-case-design/02-specific-application-system/03-news-feed/README.md).
+See [News Feed Evolution and Upgrade Signals](../../06-case-design/02-specific-application-system/03-news-feed/README.md#upgrade-threshold-example).
 
-## Case 3: When tickets go on sale, can the queue prevent oversold?
+## Ticket booking: can a queue prevent overselling?
 
-### Scenario and goal
+### Sale traffic and admission targets
 
-At the moment of sale, there were 100,000 requests/s for lock seats, and the inventory service stably processed 15,000/s. Business requirements are never oversold, and users should know within 2 seconds whether they are "qualified for processing, sold out, or the system is busy"; payment must be completed within 5 minutes after locking the seat.
+At launch, 100,000 seat requests/s arrive but inventory can sustain only 15,000/s. Within two seconds, users should know whether they were admitted, tickets sold out or the system is busy. A successful hold expires after five minutes. No seat may be sold twice.
 
-### Wrong solution: Put all into the unbounded queue
+### Why an unbounded queue fails
 
 That’s a net increase of 85,000 requests in the first second. Even if the spike subsequently ends, users at the back of the queue may wait until seats are sold out before receiving a failure. Queues do not create inventory or processing capacity and do not replace conditional writes on the same seat.
 
-### Hierarchical Admission and fact submission
+### Separate admission from seat reservation
 
-1. Edge limits traffic by account, device and activity to block robots and duplicate submissions.
-2. Admission Service issues bounded queuing qualifications based on the activity processing budget; requests that exceed the redeemable window are rejected as early as possible.
-3. Implement a single authoritative condition write for a specific seat or inventory bucket, and only it determines whether to lock or not; the queue order itself does not equal overbooking prevention.
-4. After success, the hold ID and expiration time are returned, and the payment goes through an idempotent state machine.
-5. Notification, analysis and candidate advancement are asynchronous and do not belong to the synchronization boundary of successful locking.
-6. Set independent quotas for different activities and seating areas to prevent one popular activity from occupying all Workers.
+1. Rate-limit duplicate submissions at the edge by account, device and event.
+2. Admit only as much work as the inventory service can process within the wait budget.
+3. Use a conditional write at the authoritative inventory shard to grant a hold. Queue position alone does not prevent overselling.
+4. Return the hold ID and expiry. Process payment through an idempotent state machine.
+5. Notify the customer after the hold commits. Advance the waitlist only when a seat becomes available again.
+6. Set quotas by event and seating area so one sale cannot occupy every worker.
 
-If a virtual waiting room is used, it must be made clear that "entering the queue" only means that you have obtained a queue position, not that your seat has been locked. Client polling should jitter or use push, otherwise status query will cause a second traffic peak.
+A waiting room grants a position, not a seat. Use jittered polling or push notifications so status checks do not create a second spike.
 
-### Trade-off
+### Admission and fairness
 
-Admission will reject some real users, but make it more likely that the admitted ones will get a definite result within the promised time, and protect the inventory authority. Strict FIFO seems fair, but disconnection recovery, bots, multiple accounts, and requests with different costs make it not inherently fair; it requires signed queuing credentials, rate limiting, and clear expiration semantics.
+Admission control rejects some legitimate users so admitted requests can finish on time. FIFO alone does not prevent one buyer from taking many positions. Bind a signed queue token to each admitted session, rate-limit joins and define expiry and reconnect behavior.
 
-### verify
+### Verify admission and inventory correctness
 
-- Using the open model to generate a burst of 100,000/s, confirm that the queue is still bounded after completing the throughput platform;
-- Verify that at most one concurrent request for the same seat is successful, and the query can restore the determined state after Timeout;
-- Record admission rejects, expected/actual waits, locking condition conflicts, and per-activity fairness;
-- After the pressure is over, measure the recovery and clearing backlog time to confirm that retrying does not create a second wave of peaks.
+- Check that the queue stays bounded when arrivals exceed sustained throughput;
+- Verify that only one concurrent request can hold a seat and that a status query resolves a lost response;
+- Record rejections, estimated and actual waits, conditional write conflicts and fairness by event;
+- Measure recovery and backlog drain time after the spike. Check that retries do not create a second peak.
 
-See [Ticket Booking](../../06-case-design/02-specific-application-system/08-ticket-booking/README.md).
+See [Ticket Booking](../../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#5-pressure-concurrent-buyers-on-the-same-seat).
 
-## Case 4: Why can’t YouTube just watch QPS?
+## Video streaming: why QPS alone misses the bottleneck
 
-QPS for video platform control plane upload completion, metadata, and playback authorization may be much lower than media distribution requests, but capacity is often dominated by byte throughput, concurrent playback, and egress costs.
+Upload completion, metadata and playback authorization calls belong to the control plane. Sizing the media delivery path requires concurrent viewer counts, bitrate and egress cost, not just API QPS.
 
-If 1 million people watch simultaneously at 5 Mbit/s, the media outlet is approximately:
+With one million simultaneous viewers at 5 Mbit/s each, aggregate media egress is approximately:
 
 $$
 10^6\times5\text{ Mbit/s}=5\text{ Tbit/s}
 $$
 
-A normal API Gateway should not proxy all media bytes. The client obtains shards from CDN, and Origin is hosted by object storage; Gateway is only responsible for authorization and Signed URL. Popular content uses CDN hits to reduce Origin bandwidth, while cold content and cache invalidation must be protected by Origin.
+Have clients fetch media segments from a CDN backed by object storage. Keep playback authorization at the gateway. Size and protect the origin for cold content and synchronized cache misses.
 
-The performance target is not just API P99: the first frame time, freezing rate, bitrate switching and playback failure are closer to the user experience. High bit rate improves image quality, but increases bandwidth, weak network lag, and cost; ABR uses fragmented download throughput and buffer to dynamically choose between these goals.
+Measure time to first frame, rebuffering, bitrate changes and playback failures. Adaptive bitrate selection uses segment throughput and buffer occupancy to balance quality against stalls and bandwidth cost.
 
-See [YouTube](../../06-case-design/02-specific-application-system/05-video-streaming/README.md).
+See [Video Streaming](../../06-case-design/02-specific-application-system/05-video-streaming/README.md#video-streaming-architecture).
 
-## Design template
+## Performance design worksheet
 
-```text
+Copy these prompts for a performance review:
+
+```markdown
 Scenarios and users:
 End-to-end measurement boundaries:
 SLO: Availability / P50 / P95 / P99 / Freshness
 Average and peak arrival rates:
 Request and response size distribution:
-Read-write ratio and single-request work amplification:
-Hot spots, big objects and big tenants:
-Serial Critical Path vs. Parallel Fan-out:
+Read/write ratio and work per request:
+Hotspots, large objects and large tenants:
+Serial critical path and parallel fan-out:
 Deadline and budget for each stage:
-CPU / IOPS / Bandwidth / Connection / Memory Dominance:
-Single node safety capacity and failure margin:
+Limiting resource: CPU, IOPS, bandwidth, connections or memory:
+Safe capacity per node and failure margin:
 Queue ceiling and maximum acceptable wait:
-Admission, current limit, fairness and downgrade order:
-Cache Hit/Miss semantics and Origin Protection:
+Admission, rate limiting, fairness and degradation order:
+Cache hit and miss behavior and origin protection:
 Stress testing model, fault injection and upgrade signals:
 ```
 
-## Review questions
+## Performance design checklist
 
 - Where do the metrics start and end, and are timeouts and errors counted?
-- Why the P95/P99 target and which user action does it correspond to?
-- How are average, peak and activity spikes converted, and what is the internal working amplification?
+- Which user action justifies the p95 and p99 targets?
+- How do average and peak arrivals translate into internal operations?
 - Does the single-machine benchmark use real TLS, object sizes, hotspots, and cache hit rates?
 - Which resources become saturated first, and will adding application instances just overwhelm shared dependencies?
-- P99 Is the slowness caused by queuing, calculation, IO, locks, GC, connections or a certain shard?
-- How wide is the synchronous fan-out and do I have to wait for all branches?
-- Is the deadline propagated? Can the downstream be canceled after the caller gives up?
-- How long can the queue absorb the peak value, and how long does it take to catch up to the latest Queue Offset after the peak? What is the oldest task age target?
-- Who should be rejected first and who should be retained when overload occurs? How can tenants be fair?
-- How much internal traffic will be amplified by Retry, Hedge, Reconnect and Cache Database Fallback?
-- What SLOs can be maintained against single zone failures, cache full invalidations, and backfill operations?
-- When do you need to evolve from read-time computation to precomputation, sharding or asynchronous?
-
-[Previous section: Queuing and overload](05-queueing-backpressure-and-overload-protection.md) · [Return to the entrance of this chapter](README.md)
+- What dominates p99 latency: queueing, computation, I/O, locks, garbage collection, pool waits or one shard?
+- How wide is synchronous fan-out, and must every branch finish?
+- Is the deadline propagated? Can callers cancel downstream work they no longer need?
+- How long can the queue absorb a spike, and how quickly can it drain while serving new traffic?
+- Which work gets rejected first, and how is capacity shared fairly across tenants?
+- How much extra traffic comes from retries, hedging, reconnects and cache misses?
+- Which SLOs still hold after a zone failure, during full cache invalidation or while a backfill runs?
+- What measurements justify precomputation, sharding or asynchronous processing?

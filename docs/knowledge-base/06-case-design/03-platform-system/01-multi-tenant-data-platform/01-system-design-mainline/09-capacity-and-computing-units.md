@@ -1,139 +1,81 @@
-# Capacity and computing units
+# Capacity and compute units
 
-## 1. What problem does Capacity solve?
+Capacity defines a logical compute budget shared by Workspaces. It is neither a CPU core nor a dedicated cluster. The Capacity manager reserves budget for an Operation. The runtime allocates physical CPU, memory and I/O to each Attempt.
 
-Many tenants and workloads share a physical compute cluster. The platform needs to answer:
+## Comparing compute usage across Workloads
 
-- How much computing power did this customer purchase?
-- Can the current Query or Job be run immediately?
-- How do multiple Workspaces share resources fairly?
-- Who consumes how many resources?
-- Who is delayed and who is rejected when overload occurs?
+Use a versioned metering rule for each Workload. Convert measured resources into compute unit seconds (CU-seconds) rather than adding unrelated units directly.
 
-Capacity is the resource and measurement boundary for these problems.
+| Workload | Example inputs to the rule |
+|---|---|
+| Pipeline | CPU time, memory duration and I/O |
+| SQL query | CPU time, memory duration and bytes scanned |
+| Notebook | Worker size and elapsed time |
+| BI query | CPU time, memory duration and query time |
 
-## 2. What is Compute Unit?
+## Capacity and Workspace assignment
 
-Compute Unit is a unified unit of measurement. Different Workloads can convert their own raw resources to CU:
+- **Capacity A: 64 CU shared among three Workspaces**
+  - Sales runs interactive reports.
+  - Finance refreshes a model.
+  - Marketing ingests files.
 
-```text
-Pipeline activity -> CPU time + memory + IO -> CU
-SQL query         -> CPU + memory + scanned bytes -> CU
-Notebook job      -> worker size × running time -> CU
-BI query          -> CPU + memory + query time -> CU
-```
+All three draw on a total of 64 CU, not 64 CU each. Reassignment affects new runs, not stored data or already pinned Operations.
 
-CU is not a CPU Core, nor is it a machine. It is an abstract unit for unified budgeting and billing usage of the platform.
+## Separate scheduling classes
 
-## 3. Capacity is not a computing cluster
-
-Three layers need to be distinguished:
-
-```text
-Capacity: How much computing budget is available to the customer
-Admission/Reservation: How much budget is temporarily allowed to be used by a certain operation
-Worker Resources: CPU, memory, GPU, IO allocated during actual execution
-```
-
-Multiple Capacities can be mapped to the same physical Worker Pool; large customers can also use dedicated Pools. Capacity Manager manages the logical budget, and Workload Scheduler converts Operation into specific Worker resources.
-
-## 4. Capacity and Workspace
-
-```text
-Capacity A: 64 CU
-├── Sales Workspace
-├── Finance Workspace
-└── Marketing Workspace
-```
-
-Operations in Workspace consume the Capacity to which they are bound by default. Item data still belongs to Workspace/Tenant, not Capacity. Replacing Capacity changes the subsequent calculation budget, not moving all data.
-
-## 5. Operation classification
-
-| Type | Example | User expectations |
+| Class | Example | Scheduling objective |
 |---|---|---|
-| Interactive | SQL Query, open Report | Return as soon as possible |
-| Background | Pipeline, Notebook, Refresh | Can be queued, but eventually completed |
-| System | Task cancellation, recovery, and permission revocation | Resources must be reserved |
+| Interactive | SQL query or Report | Decide quickly and honor the deadline. |
+| Background | Pipeline, Notebook or refresh | Queue durably and prevent starvation. |
+| System | Cancellation, recovery and revocation | Reserve enough resources to make progress under overload. |
 
-They cannot be put into a FIFO queue. When the ten-hour Pipeline is ranked first, users should not be blocked from opening the Report.
+A single FIFO queue can leave report viewers waiting behind hours of batch work.
 
-## 6. Scheduling process
+## Admission and dispatch
+
+Deduplicate the submission and resolve dependencies first. Check Capacity status, recent usage, debt, per-class budget, concurrency, request size and deadline.
 
 ```mermaid
-flowchart LR
-    S[Submit Operation] --> D[Deduplicate]
-    D --> A[Capacity Admission]
-A -->|Have budget| Q[Priority Queue]
-A -->|Temporary overload| W[Delay]
-A -->|Severe overload| R[Reject/Throttle]
-    Q --> X[Workload Worker]
-    X --> U[Usage Meter]
-    U --> L[(Usage Ledger)]
+flowchart TB
+    A{Admission} -->|ADMIT| Q[Reserve and enqueue]
+    A -->|DELAY| W[Wait with backoff]
+    W -->|before deadline| A
+    A -->|THROTTLE| T[Lower concurrency or rate]
+    T -->|reassess| A
+    A -->|REJECT| R[Fail with reason]
 ```
 
-Capacity Admission check:
+`DELAY` postpones a request without changing its resource profile. `THROTTLE` imposes a lower rate or concurrency limit. In this design the scheduler reapplies for admission under that limit before dispatch. Stop waiting at the deadline. `REJECT` is terminal for the current request, for example when Capacity is disabled.
 
-- Whether Capacity is enabled;
-- Current and recent consumption;
-- Interactive / Background budget;
-- Workload and Workspace concurrency;
-- Resource limit for a single Operation.
+Workers report actual usage to the meter. A bad estimate may create debt or trigger a hard limit; it must not replace the measured ledger entry.
 
-Admission uses estimates to prevent obvious overload, and workers report actual usage during operation. The real measurement cannot be tampered with when estimating errors: the platform can reduce subsequent concurrency, form Debt, or terminate operations that exceed the hard upper limit.
+## Budget over time
 
-## 7. Simplify the budget model
-
-If Capacity provides $C$ CUs, $C$ CU-second can be obtained per second. The budget within time window $T$ is:
+For a Capacity of $C$ compute units over $T$ seconds, the budget in CU-seconds is:
 
 $$
 Budget = C \times T
 $$
 
-For example 64 CU provides in 60 seconds:
+For example, 64 CU over 60 seconds provides:
 
 $$
 64 \times 60 = 3840 \text{ CU-seconds}
 $$
 
-The platform can allow a short burst, but excessive consumption forms a debt; when the debt is too high, new operations are delayed or rejected.
+A short burst can consume future budget. Track that debt and reduce subsequent concurrency until it is repaid.
 
-## 8. Fairness
+## Fair scheduling and retries
 
-It is recommended to use tiered fair queue:
+1. Reserve system capacity. Divide the rest between interactive and background work, allowing idle shares to be borrowed.
+2. Schedule fairly by Workload and Workspace within each class. Limit memory and scanned bytes per query.
+3. On dispatch the scheduler issues a lease for one Attempt. On expiry, fence the old writer, check for a prior commit and request a fresh reservation if needed.
+4. Retry only within the deadline and retry budget. Make effects idempotent or use a transactional commit.
 
-```text
-Capacity
-  -> Interactive / Background
-    -> Workload
-      -> Workspace
-        -> Operation
-```
+## Signals to monitor
 
-- Idle resources can be borrowed by other queues.
-- When Interactive arrives, Background stops seizing new resources.
-- A single Workspace cannot occupy all Workers.
-- There are memory and scan limits for a single large Query.
-- System cancellation and restore operations reserve a small amount of resources.
-
-## 9. Worker retry
-
-Worker uses Lease to receive Job:
-
-```text
-(operation_id, attempt_id, lease_until, fencing_token)
-```
-
-After the Worker crashes, the Lease expires and a new Worker creates a new Attempt. Even if the old Worker is restored, it cannot submit results using the old Fencing Token.
-
-Scheduling only guarantees at least one run, so the Workload still needs to be idempotent or use transactional commit when writing data.
-
-## 10. Must-see indicators
-
-- Capacity CU utilization and Debt;
-- Interactive/Background consumption;
-- Queue length and oldest waiting time;
-- admitted, delayed, rejected quantity;
-- Top consumers by Tenant, Workspace, Workload;
-- Worker retry and lease expiry;
-- Query P99 and background job completion delays.
+- CU utilization and debt, broken down by class.
+- Queue depth, oldest waiting age and counts for all four admission decisions.
+- Top consumers from tenant-scoped usage records.
+- Lease expirations, retries, interactive p99 latency and background completion delay.

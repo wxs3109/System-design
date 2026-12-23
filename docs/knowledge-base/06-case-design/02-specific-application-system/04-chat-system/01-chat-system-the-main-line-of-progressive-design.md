@@ -1,6 +1,4 @@
-# Chat System: The main line of progressive design
-
-> Pressure or failure → Why the current solution fails → Minimum new mechanism → Guarantee obtained → Cost and boundary
+# Chat System: progressive design
 
 Numbers come from the [README](README.md#3-non-functional-assumptions): 10 M concurrent connections, peak 1 M messages/s, ~5 deliveries per message, online P99 < 500 ms, ack only after cross-zone durability, groups ≤ 1,000.
 
@@ -26,7 +24,7 @@ State definitions — the most common interview follow-up:
 | Delivered | At least one recipient device reported `RECEIVED` with `up_to_seq ≥ seq` | Recipient device cursor |
 | Read | Recipient user reported `READ` with `up_to_seq ≥ seq` | Recipient read cursor |
 
-Timeout without `ACK`: the client does not know. It retries with the same `client_msg_id`; the server returns the original `seq` if the first attempt was stored.
+Timeout without `ACK`: the outcome is unknown. Within the deduplication window the client retries with the same `client_msg_id`; the server returns the original `seq` if the first attempt was stored.
 
 ## 2. Estimates that change decisions
 
@@ -44,15 +42,16 @@ Timeout without `ACK`: the client does not know. It retries with the same `clien
 ```text
 messages     partition key: conversation_id   clustering: seq
              (seq, sender_device, client_msg_id, server_ts, body | attachment_ref)
-conversations (conversation_id, type, member_count, last_seq)
-members      (conversation_id, user_id, role, joined_seq, left_seq?)  + index user_id → conversations
+conversations (conversation_id, type, member_count, owner_epoch, last_seq)
+members      (conversation_id, user_id, role, joined_seq, left_seq?)
+             index: user_id → conversations
 user_inbox   (user_id, conversation_id, last_seq, last_preview)  -- for the chat list
 cursors      (user_id, device_id, conversation_id, received_seq, device_read_seq)
 user_reads   (user_id, conversation_id, read_seq)  -- max reported read across devices
-dedup        (conversation_id, sender_device, client_msg_id) → seq, TTL 24 h
+dedup        (conversation_id, sender_device, client_msg_id) → (seq, payload_hash), TTL 24 h
 ```
 
-The log is stored **once per conversation**, not once per recipient. A wide-column store such as Cassandra / ScyllaDB or HBase fits the "append to partition, read range by seq" pattern; the trade-off is weaker transactions, which the single-writer design in section 6 compensates for. See [Data model, primary key and schema](../../../03-data-and-storage/02-data-model-primary-key-and-schema/README.md).
+Store the log **once per conversation**, not once per recipient. A wide-column store such as Cassandra, ScyllaDB or HBase fits the pattern of appending to a partition and reading ranges by sequence. Transaction support can be limited. Verify that the chosen layout supports a [fenced append](01-chat-system-the-main-line-of-progressive-design.md#6-pressure-2--ordering-inside-a-conversation): check the epoch and `last_seq`, append the message, advance `last_seq` and save the deduplication record in one atomic operation. See [Data model, primary key and schema](../../../03-data-and-storage/02-data-model-primary-key-and-schema/README.md).
 
 `joined_seq` limits what a new group member may read (no history before joining, if that is the product rule).
 
@@ -80,7 +79,7 @@ Guarantee: online delivery without polling. Boundary: the registry may be briefl
 
 Two members send at the same moment from different gateways. If each Chat Service instance stamps its local clock, members can see different orders, and clock skew can place a reply before its question.
 
-**Mechanism:** each conversation has **one sequencer** at a time: conversations are partitioned (hash of `conversation_id`) across Chat Service shards, and the owner of a partition assigns `seq = last_seq + 1` and appends to the log. Ownership is held by a lease from a coordination service so that, after failover, a new owner starts from the stored `last_seq`. Alternatively, the store's conditional write (`INSERT ... IF NOT EXISTS` on `(conversation_id, seq)`) can make two writers safe, at the cost of retries on contention.
+**Mechanism:** each conversation has one sequencer. Hash the conversation ID to an owner shard. On failover, install a higher ownership epoch in the log store before accepting sends. Each append must match the active epoch and previous `last_seq`. A unique sequence key alone cannot reject a paused owner writing an unused number.
 
 ```mermaid
 sequenceDiagram
@@ -91,19 +90,19 @@ sequenceDiagram
     participant F as Fan-out
     A->>G: SEND client_msg_id=42
     G->>C: forward
-    C->>C: dedup check, membership check, seq = last_seq + 1
-    C->>L: append (conv, seq) replicated to 2+ zones
-    L-->>C: durable
+    C->>C: check membership and dedup key, propose last_seq + 1 on a miss
+    C->>L: if epoch and last_seq match, atomically append, advance last_seq and store dedup record
+    L-->>C: committed seq, durable in 2+ zones
     C-->>G: ACK seq
     G-->>A: ACK seq
     C->>F: deliver (conv, seq)
 ```
 
 - Ordering is per conversation only; nothing orders messages across conversations, which is exactly what keeps the sequencer shardable.
-- A hot group (1,000 members all typing) is still a single partition; at 1 KB messages one owner handles thousands of messages/s, far above any human group. Truly hot broadcast channels are a [Parking Lot](PARKING-LOT.md) topic.
+- A hot group (1,000 members all typing) is still a single partition; at 1 KB messages one owner handles thousands of messages/s, far above any human group. Truly hot broadcast channels are a [Parking Lot](PARKING-LOT.md#1-very-large-groups-and-broadcast-channels) topic.
 - Clients display by `seq`; if a device sees `seq` 41 then 43, it knows 42 is missing and fetches it. Gaps are detectable because the sequence is dense.
 
-Details, including what "gap-free" means when an append fails after `seq` is assigned: [Ordering and delivery states](optional/optional-ordering-and-delivery-states.md). Background: [Event ordering and logical clock](../../../02-core-concepts/10-time-ordering-and-unique-id/02-event-ordering-and-logical-clock.md).
+Details, including how to resolve a timed-out append without creating a gap: [Ordering and delivery states](optional/optional-ordering-and-delivery-states.md). Background: [Event ordering and logical clock](../../../02-core-concepts/10-time-ordering-and-unique-id/02-event-ordering-and-logical-clock.md).
 
 ## 7. Pressure 3 — retries and the durable ack
 
@@ -112,11 +111,11 @@ Mobile networks drop. The client sent, the server stored, the ACK was lost; the 
 **Mechanism:**
 
 - Client generates `client_msg_id` once per message and keeps it across retries (and app restarts — it is stored in the local outbox).
-- The sequencer checks `dedup(conversation_id, sender_device, client_msg_id)`. Hit → return the stored `seq` without appending. Since the sequencer is the single writer for the conversation, the check and the append are not racing another writer.
+- Check `(conversation_id, sender_device, client_msg_id)`. On a hit, verify the payload and return the stored `seq`. On a miss, atomically append, advance the sequence and record the deduplication result. Bound automatic retries to less than the 24-hour deduplication window.
 - ACK is sent only after the store confirms replication to at least two zones. Sending ACK earlier (after the gateway received the frame, or after writing to a local queue) would let a crash lose a message the user saw as "sent" — the invariant forbids it.
 - Client UI: one tick for "sending" (local), "sent" only on ACK.
 
-The latency cost: a cross-zone replicated write is a few ms, well inside the 500 ms budget. See [Message idempotency, deduplication and out-of-order](../../../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md).
+For sizing, allow a few milliseconds for a cross-zone write as an initial estimate. Measure replication latency under load against the 500 ms delivery budget. See [Message idempotency, deduplication and out-of-order](../../../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md).
 
 ## 8. Pressure 4 — offline devices, multi-device and catch-up
 
@@ -147,7 +146,7 @@ A message to a 1,000-member group means up to 1,000 inbox updates and up to ~3,0
 
 **Decision:** store once; Fan-out workers, partitioned by conversation, read the member list (cached), update `user_inbox.last_seq` (can be batched / coalesced), and push to online devices grouped by gateway. Fan-out runs after the ACK, asynchronously, through a durable queue keyed by conversation so a worker crash resumes delivery. The owner can crash between the ACK and the enqueue, so the queue must not be the only record: the owner keeps a per-conversation `fanned_out_seq`, and a new owner (or a periodic sweep) re-enqueues `(fanned_out_seq, last_seq]` from the log. Duplicates are harmless because devices dedup by `(conv, seq)`. Average Fan-out 5 → 5 M device deliveries/s; a 1,000-member group burst is bounded by the group limit.
 
-Beyond 1,000 members the inbox update cost and push storms change the design (pull model, sampled read receipts, no per-member "delivered" tracking): [Parking Lot](PARKING-LOT.md). See [Fan-out and aggregation](../../../05-general-design-patterns/05-fan-out-and-aggregation/README.md).
+Beyond 1,000 members the inbox update cost and push storms change the design (pull model, sampled read receipts, no per-member "delivered" tracking): [Parking Lot](PARKING-LOT.md#1-very-large-groups-and-broadcast-channels). See [Fan-out and aggregation](../../../05-general-design-patterns/05-fan-out-and-aggregation/README.md).
 
 Read receipts in groups: store per-user read cursors; show "read by N" computed on demand, not a per-message, per-member matrix.
 
@@ -166,7 +165,7 @@ For users with huge contact lists, presence Fan-out is capped (only mutual conta
 | Failure | User-visible result | Recovery |
 |---|---|---|
 | Gateway crash (50 k connections) | Those devices disconnect; messages sent to them in flight are not pushed | Clients reconnect with jitter to other gateways, SYNC by cursor; registry entries expire by TTL |
-| Chat shard owner crash | Sends for its conversations fail or time out for seconds | Lease expires, new owner reads `last_seq` from the store, clients retry with the same `client_msg_id` |
+| Chat shard owner crash | Sends for its conversations fail or time out for seconds | After the lease expires, the new owner installs a higher epoch in the store, then reads the committed `last_seq`. Clients retry with the same `client_msg_id`. |
 | Message store zone down | Writes continue if the store's replication quorum still spans 2 zones; otherwise sends return ERROR (never a false ACK) | Zone recovery and repair |
 | Fan-out backlog | Online delivery slows beyond 500 ms; nothing lost | Queue absorbs, workers scale; clients still get messages on SYNC |
 | Push service delay | Offline users notified late | Best effort; app sync on open |
@@ -180,7 +179,7 @@ The ordering of guarantees under failure is the priority in the portrait: latenc
 - Membership is checked on send (by the sequencer) and on history read; removed members stop receiving at their `left_seq`.
 - Attachments: uploaded directly to object storage with pre-signed URLs; downloads are pre-signed and short-lived; malware scanning before recipients can fetch.
 - Spam: per-device send rate limits, new-account limits for messaging strangers, report flow.
-- Encryption: TLS on every hop by default. With end-to-end encryption the server stores ciphertext and the design above is unchanged for ordering and delivery, but server-side search, moderation and multi-device history need per-device key distribution — a [Parking Lot](PARKING-LOT.md) topic.
+- Encryption: TLS on every hop by default. With end-to-end encryption the server stores ciphertext and the design above is unchanged for ordering and delivery, but server-side search, moderation and multi-device history need per-device key distribution — a [Parking Lot](PARKING-LOT.md#2-end-to-end-encryption-protocol) topic.
 
 ## 13. Where to stop
 

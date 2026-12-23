@@ -1,6 +1,6 @@
-# Optional: calibration, repair and durability certification
+# Optional: Data integrity, repair and durability verification
 
-This article is only read when you need to change "How durable is the data" from a slogan to a risk model, and is not a requirement for first completion.
+How can a storage service detect corruption and verify that repair finishes before redundancy runs out?
 
 ## 1. Durability is not Availability
 
@@ -11,18 +11,17 @@ The system can reject PUT because the Metadata Quorum is unavailable, and Availa
 
 Goals, indicators, and failure tests must be given separately.
 
-## 2. End-to-end integrity chain
+## 2. End-to-end integrity checks
 
 Checksum should cover the entire data journey:
 
-```text
-Client/Gateway receives bytes
-→ Chunk segmentation
-→ Encode/Copy
-→ Network transmission
-→ Media drop
-→ Background Migration/Repair
-→ GET reorganization and return
+```mermaid
+flowchart TB
+    A["Receive and checksum"] --> B["Split and encode"]
+    B --> C["Transfer and verify"] --> D["Persist to storage media"]
+    D --> E["Verify and reassemble on GET"]
+    D --> F["Scrub and repair"]
+    F -->|verified replacement| D
 ```
 
 Relying only on the disk's own ECC or transport layer verification, it cannot detect application bugs, incorrect chunk splicing, incorrect location reads or writes, or damage being copied into "new truth."
@@ -44,15 +43,15 @@ If only GET is used for verification, the corruption discovery time of cold obje
 Scrub must at least prove:
 
 - All Fragments are actually read and verified within the target cycle, instead of just scanning Metadata.
-- Missions are not permanently starved by hot spots, cold tiers or slow nodes.
+- Scrubbing tasks are not permanently starved by hot spots, cold tiers or slow nodes.
 - Produce persistent Repair Work after damage is found, instead of just logging.
-- Scrub itself is subject to bandwidth budget constraints and does not slow down front-end reading and writing.
+- Limit scrub bandwidth to protect foreground reads and writes.
 
 Key indicators include `scrub_coverage_age`, checksum byte rate, Checksum Failure, uncovered Bytes and failed retries.
 
 ## 4. Repair safety process
 
-Safe Repair does not cover "bad-looking" locations in-place:
+Safe repair never overwrites a suspect location in place:
 
 1. Read the current Manifest Generation.
 2. Rebuild from sufficient, verified fragments.
@@ -73,7 +72,7 @@ $$
 
 This formula simply outputs a lower bound. EC Repair also reads at least $k$ pieces of information, and network and disk reads may be multiple times the output. The production budget also needs to consider:
 
-- Front desk peak and tenant traffic.
+- Peak foreground load and tenant traffic.
 - Scrub, Rebalance and Migration occurring simultaneously.
 - Slow/bad nodes, retries and cross-AZ links.
 - Repair Worker, Metadata and Encoding CPU.
@@ -81,7 +80,7 @@ This formula simply outputs a lower bound. EC Repair also reads at least $k$ pie
 
 The key metric is not "Repair Job finally completed", but whether the Age of Degraded Bytes / Object converges before the next related failure.
 
-## 6. What inputs are required for "Multiple 9s"
+## 6. Modeling annual data loss
 
 The annual loss probability model relies on at least:
 
@@ -89,7 +88,7 @@ The annual loss probability model relies on at least:
 - Failure Detection, Scrub Coverage and Repair Time distribution.
 - Replica / EC Layout and Placement Compliance.
 - Metadata loss, software bugs, accidental deletions and operational errors.
-- Repair whether there is still Headroom when the capacity is almost full and the network is congested.
+- Repair headroom when disks are nearly full and the network is congested.
 - Whether write acknowledgment semantics are degraded during failures.
 
 Simple independent fault multiplication is often overly optimistic because power, firmware, deployment bugs, credential or operational errors can create dependent faults. Models should be calibrated through historical data, fault injection, and recovery exercises.
@@ -100,11 +99,11 @@ Simple independent fault multiplication is often overly optimistic because power
 |---|---|
 | Single Fragment Bit Flip | Read / Scrub found, does not return silent error bytes |
 | Single Disk / Node is lost | Degraded Read is successful, Repair enters the target window |
-| Single AZ is lost | The remaining layout can be restored, Repair does not overwhelm the front desk |
+| Single AZ is lost | The remaining fragments suffice for reconstruction. Repair does not overwhelm foreground traffic. |
 | Repair crashes midway | Manifest still points to full old or full new Generation |
 | Metadata Replica failure | Confirmed that Manifest is not lost; reject PUT when writing cannot be done safely |
 | Capacity approaching Watermark | Repair / GC has reserved space, normal writes are controlled and restricted |
-| Error deployment produces bad chunks in batches | Canary / batch release limits the impact and retains known good Generation; Checksum only finds byte inconsistencies relative to trusted expected values ​​and cannot block all common pattern semantic errors |
+| Error deployment produces bad chunks in batches | Canary / batch release limits the impact and retains known good Generation; Checksum only finds byte inconsistencies relative to trusted expected values and cannot block all common pattern semantic errors |
 
 ## 8. Versioning protects another type of risk
 
@@ -119,12 +118,12 @@ Therefore, Physical Durability, Logical Recovery, and compliance immutability ar
 
 ## 9. When to stop
 
-Stop after you can explain the following questions:
+Check your understanding:
 
-- What do Checksum, Redundancy, Scrub and Repair protect respectively.
-- Why cold objects need to be actively verified.
-- Repair How to avoid overwriting the last good data.
-- How to convert Repair Window into capacity budget.
-- Why the number of copies does not independently prove "11 nines".
+- What do checksums, redundancy, scrubbing and repair each protect?
+- Why must the service actively check cold objects?
+- How does repair avoid overwriting the last good copy?
+- How does the repair window determine the bandwidth budget?
+- Why can’t a replica count alone establish a durability target?
 
 Without true failure rates and operating data, precise annual loss probabilities to the decimal point cannot be produced.

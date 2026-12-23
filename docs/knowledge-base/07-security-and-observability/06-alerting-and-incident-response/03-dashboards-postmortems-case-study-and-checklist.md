@@ -4,12 +4,10 @@
 
 Dashboards should answer a sequence of questions, not display every metric. A useful hierarchy:
 
-```mermaid
-flowchart TB
-  L1[Level 1: Service overview<br/>journey SLIs + budget, by region<br/>recent changes annotated] --> L2[Level 2: Service RED<br/>per route, version, region, tenant tier]
-  L2 --> L3[Level 3: Dependencies<br/>calls out: latency/errors per dependency<br/>USE for pools, queues, DB, cache]
-  L3 --> L4[Level 4: Explore<br/>traces, logs, profiles by trace_id / attribute]
-```
+1. **Overview:** compare journey SLIs and remaining budget by region against recent changes.
+2. **Service:** break down rate, errors and duration by route, version and tenant tier.
+3. **Dependencies:** inspect outgoing calls, pools, queues, databases and caches for saturation.
+4. **Investigation:** follow a trace to related logs and profiles.
 
 Design rules:
 
@@ -33,17 +31,15 @@ A postmortem is written for every SEV1/SEV2, every incident consuming a large sh
 
 **Blameless** means the analysis assumes people acted reasonably given what they knew; the question is how the **system** (tools, processes, signals, defaults) allowed the failure, not who to punish. Blame leads to hidden information and repeat incidents.
 
-Template:
+Use these prompts:
 
-```text
-Title, severity, dates, authors, status
-Summary: what happened, impact in user terms (who, how many, how long, budget consumed)
-Timeline (UTC): detection, key decisions, mitigation, recovery
-Detection: how was it detected? How long from start to page? Could a user-symptom alert have caught it earlier?
-Root cause and contributing factors (multiple — avoid single "root cause" tunnel vision)
-What went well / what went poorly / where we got lucky
-Action items: each with owner, priority, due date, ticket link, category (prevent / detect / mitigate / process)
-```
+- **Header:** title, severity, dates, authors and review status.
+- **Impact:** who was affected, for how long and how much budget was consumed?
+- **Timeline (UTC):** record detection, decisions, mitigation and verified recovery.
+- **Detection:** how long did it take to page? Which symptom could have warned earlier?
+- **Contributing factors:** what conditions combined to produce the failure?
+- **Response:** what worked, what failed and where did luck help?
+- **Actions:** assign an owner, priority, due date, tracking link and category to each prevention, detection, mitigation or process change.
 
 Techniques: "5 whys" carefully (it tends to find one linear chain), contributing-factor analysis, and looking at the gap between **work as imagined and work as done**.
 
@@ -66,9 +62,18 @@ System: [Notification system](../../06-case-design/01-common-basic-system/07-not
 1. 14:02 a config change lowers the push worker's provider timeout from 10 s to 1 s.
 2. Provider p99 is 1.5 s; ~5% of sends time out and are retried, retries amplify load, provider starts throttling.
 3. Consumer lag grows; the delivery freshness SLI ("delivered within 60 s": SLO 99%) drops to 70%.
-4. 14:33 fast-burn alert pages (freshness SLO, 1 h and 5 min windows, burn rate 14.4 = 14.4% bad): at ~30% bad from ~14:04, the 5 min window crosses at once but the 1 h average needs ~29 minutes to pass 14.4%. CPU and pod health dashboards were all green.
-5. 14:36 IC declared SEV2; dashboard level 1 shows the drop with a config-change annotation at 14:02.
-6. 14:39 config rolled back; retries subside; lag drains by 15:05; SLI recovered by 15:07 — the incident is closed only after lag is zero and a duplicate-delivery check is clean.
+4. At 14:33 the [fast-burn alert](../05-sli-slo-and-sla/03-burn-rate-alerts-case-study-and-checklist.md#3-multi-window-multi-burn-rate-alerts) pages. CPU and pod health still look normal.
+5. At 14:36 the incident commander declares SEV2. The overview dashboard shows the drop alongside the configuration change.
+6. At 14:39 responders roll back the change. Retries subside, the backlog drains by 15:05 and the current delivery rate recovers by 15:07. Responders check for duplicate deliveries before closing the incident.
+
+### Why the page took almost half an hour
+
+The 99% freshness objective permits 1% bad events. A 14.4x burn means 14.4% bad events. Assume constant traffic, no earlier misses and a step to 30% bad events at 14:04. Healthy traffic remains in each rolling window until enough time passes. The threshold is reached after $14.4 / 30 = 0.48$ of each window:
+
+- **Five minutes:** $5 \times 0.48 = 2.4$ minutes, about 14:06:24.
+- **One hour:** $60 \times 0.48 = 28.8$ minutes, about 14:32:48.
+
+Both ratios must exceed the threshold. With minute-by-minute evaluation and no extra hold, the first qualifying check is 14:33. A separate oldest-message-age alert can warn sooner.
 
 ### Postmortem actions
 
@@ -80,11 +85,11 @@ System: [Notification system](../../06-case-design/01-common-basic-system/07-not
 | Provider timeout derived from measured provider p99.9 with headroom, documented | Prevent |
 | Runbook step "check recent config changes" first | Process |
 
-Lessons: the symptom alert (freshness SLO) caught a failure that no cause alert predicted, but the 1 h long window delayed the page by ~30 min for a 30% error ratio — hence the extra oldest-message-age alert; change annotations shortened diagnosis; rollback was the mitigation, not a fix to the provider.
+Lessons: the freshness SLO alert caught a failure that CPU and pod health checks missed. The one-hour window delayed the page until about 29 minutes after freshness dropped, so the team added an alert on the age of the oldest unsent message in each channel. Change annotations shortened diagnosis. Rolling back the timeout change mitigated the incident without changing the provider.
 
 ## 5. Common mistakes
 
-| Presentation | Missing question | Should be added |
+| Claim | Missing question | What to add |
 |---|---|---|
 | "We alert on CPU and memory" | Do users suffer? | Symptom/SLO alerts; causes on dashboards |
 | "On-call will figure it out" | With what runbook and access? | Linked runbooks, tested access |
@@ -95,7 +100,7 @@ Lessons: the symptom alert (freshness SLO) caught a failure that no cause alert 
 
 ## 6. Design checklist
 
-Alerting
+### Alerting
 
 - [ ] Pages only for urgent, real, actionable, user-impacting conditions; SLO burn-rate alerts as the backbone.
 - [ ] Cause conditions on dashboards or tickets; durability/security exceptions justified.
@@ -104,7 +109,7 @@ Alerting
 - [ ] Alert quality reviewed weekly; pages-per-shift and actionable ratio tracked.
 - [ ] Monitoring of monitoring: absence-of-data alerts, external probes, dead man's switch.
 
-Incident response
+### Incident response
 
 - [ ] On-call rotation, escalation policy, handoff, sustainable load.
 - [ ] Severity definitions by user impact; roles (IC, comms, scribe); one channel per incident.
@@ -112,7 +117,7 @@ Incident response
 - [ ] Recovery verification through SLIs, backlogs and data reconciliation.
 - [ ] Status page and customer communication cadence.
 
-Learning
+### Learning
 
 - [ ] Dashboards hierarchical, annotated with changes, linked to traces and logs.
 - [ ] Blameless postmortem template and triggers.
@@ -124,5 +129,3 @@ Learning
 - What is the fastest mitigation for your service, and when was it last exercised?
 - If the person who knows the payment integration is on holiday, how does on-call handle a PSP incident?
 - Which postmortem action items from last quarter are still open, and why?
-
-[Previous section: On-call, Incident Response and Runbooks](02-on-call-incident-response-and-runbooks.md) · [Return to the entrance of this chapter](README.md)

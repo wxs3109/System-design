@@ -1,10 +1,6 @@
-# URL Shortener: The main line of progressive design
+# URL Shortener: progressive design
 
-This article is the only knowledge main line of this case. Each evolution answers:
-
-> Pressure or failure → Why the current solution fails → Minimum new mechanism → Guarantee obtained → Cost and boundary
-
-Scope: one Region of record, global readers. Numbers come from the [README](README.md#3-non-functional-assumptions): peak 1,000,000 redirects/s, 10,000 creates/s, up to ~150 B links over 5 years, end-to-end redirect P99 < 100 ms, disable effective within 60 s.
+Scope: one Region of record, global readers. Numbers come from the [README](README.md#3-non-functional-assumptions): peak 1,000,000 redirects/s, 10,000 creates/s, roughly 150 billion links over 5 years, end-to-end redirect P99 < 100 ms, disable effective within 60 s.
 
 ## 1. Requirements and the external contract
 
@@ -22,12 +18,12 @@ Plus owner / admin operations: `DELETE /links/{code}` and `POST /links/{code}:di
 
 What success and failure mean:
 
-- `201`: the mapping is durable on the Link Store. Retrying with the same Idempotency-Key returns the same code, never a second one.
+- `201`: the mapping is durable on the Link Store. Within 24 hours, retrying with the same caller, payload and Idempotency-Key returns the same code, never a second one.
 - Create timeout: the client does not know whether the link exists; it retries with the same key. The server must make that safe.
 - Redirect `302`: the target was valid at a moment no more than 5 minutes ago (60 s for disables).
 - Redirect `404`: the code is unknown, or disabled / expired. A redirect never returns another link's target.
 
-The mapping is **immutable**: a code never changes target. This one decision makes caching nearly free, and it is the reason "edit target" stays in the [Parking Lot](PARKING-LOT.md).
+The mapping is **immutable**: a code never changes target. This one decision makes caching nearly free, and it is the reason "edit target" stays in the [Parking Lot](PARKING-LOT.md#1-mutable-links).
 
 ## 2. Back-of-the-envelope estimates that change decisions
 
@@ -35,13 +31,13 @@ The mapping is **immutable**: a code never changes target. This one decision mak
 |---|---|---|
 | Read:write | 1 M / 10 k = 100:1 | Optimize the read path; writes can afford a durable synchronous insert |
 | Origin redirects | 1 M/s × (1 − 0.9 edge hit) = 100 k/s | Even with a CDN, the origin needs a cache tier, not only a database |
-| Records | 1 k/s avg × 86,400 × 365 × 5 ≈ 158 B → ~150 B | Too large for one database node; shard from day one of the "at scale" design |
-| Storage | 150 B × 500 B ≈ 75 TB; × 3 replicas ≈ 225 TB | Sharded key-value / wide-column store, not one relational instance |
-| Hot set | If 20 % of daily active links take 80 % of clicks, and ~100 M links are active per day → hot 20 M × 500 B ≈ 10 GB | The hot set fits in memory of a small cache cluster |
-| Code space | 62^7 ≈ 3.5 × 10^12 vs 1.5 × 10^11 needed | 7 characters suffice with ~23× headroom; 6 characters (5.7 × 10^10) do not |
-| Create bandwidth | 10 k/s × 500 B = 5 MB/s | Writes are not a bandwidth problem; ID allocation and uniqueness are the issue |
+| Records | 1 k/s avg × 86,400 × 365 × 5 ≈ 158 billion (use 150 billion for sizing) | Too large for one database node; shard from day one of the "at scale" design |
+| Storage | 150 billion records × 500 bytes per record ≈ 75 TB; × 3 copies ≈ 225 TB | Sharded key-value / wide-column store, not one relational instance |
+| Hot set | If 20 % of daily active links take 80 % of clicks, and ~100 M links are active per day → hot 20 M × 500 bytes ≈ 10 GB | The hot set fits in memory of a small cache cluster |
+| Code space | $62^7 \approx 3.5 \times 10^{12}$ vs $1.5 \times 10^{11}$ needed | 7 characters suffice with ~23× headroom; 6 characters ($5.7 \times 10^{10}$) do not |
+| Create bandwidth | 10 k/s × 500 bytes = 5 MB/s | Writes are not a bandwidth problem; ID allocation and uniqueness are the issue |
 
-Two numbers are traps: the 100 k/s origin load is per Region of record only if all edges forward to it, and the hot-set estimate assumes Zipf popularity; a single viral link can still concentrate 100 k/s onto one key (section 6).
+Two numbers are traps: the 100 k/s origin load is per Region of record only if all edges forward to it, and the hot-set estimate assumes Zipf popularity; a single viral link can still concentrate 100 k/s onto one key ([section 6](01-url-shortener-the-main-line-of-progressive-design.md#6-pressure-2--read-scale-and-hot-keys)).
 
 ## 3. Data model
 
@@ -55,7 +51,7 @@ links (
   status      enum(ACTIVE, DISABLED, DELETED)
   status_ver  int
 )
-idempotency (owner_or_ip, idem_key) → code, ttl 24 h
+idempotency (caller_id, idem_key) → code, ttl 24 h
 ```
 
 The only hot access pattern is "get by code". Secondary needs — "list my links" — use a secondary index on `owner_id`, read rarely. Do not add "find existing code for this long URL" as a global unique index unless the product requires deduplication; it doubles write cost and leaks whether someone else shortened the URL. See [Primary key, unique key and reference](../../../03-data-and-storage/02-data-model-primary-key-and-schema/02-primary-key-unique-key-and-reference.md).
@@ -86,8 +82,8 @@ Invariant protected: one code, one target, forever.
 
 | Option | How it works | Failure / cost |
 |---|---|---|
-| Hash and truncate | Base62(first 42 bits of SHA-256(url)) | Different URLs collide; collisions need a retry with a salt; same URL from two users shares a code, which breaks per-owner delete and stats |
-| Random with conditional insert | 7 random Base62 chars, `INSERT IF NOT EXISTS`, retry on conflict | Collision probability is tiny when the space is sparse (150 B / 3.5 T ≈ 4 % at the end of 5 years, so ~4 % of inserts need one retry); no coordination; codes unguessable |
+| Hash and truncate | Map a digest into the seven-character Base62 space | Different URLs can collide; retry with a new candidate and enforce uniqueness. Sharing codes across owners would also break independent deletion and analytics. |
+| Random with conditional insert | Draw seven Base62 characters uniformly and retry on conflict | At 150 billion occupied codes, roughly 4% of draws collide. Random codes do not establish access rights. |
 | Global counter + Base62 | Single sequence → encode | Single point of write contention; codes are sequential and enumerable |
 | Counter ranges | An allocator hands each app instance a block of 100,000 IDs; instance encodes locally; optionally permute the integer before encoding | Allocator is off the hot path (one call per 100,000 creates); a crashed instance wastes its unused block — harmless; needs a bijective scramble to avoid enumeration |
 
@@ -95,7 +91,7 @@ Invariant protected: one code, one target, forever.
 
 The allocator stores `next_block` in a strongly consistent store (a single row updated with compare-and-set, or a coordination service). Since blocks are leased, not reclaimed, a crash can never cause two instances to hold the same ID. Details and the enumeration math are in [Short-code generation](optional/optional-short-code-generation.md); general background in [Distributed unique ID](../../../02-core-concepts/10-time-ordering-and-unique-id/03-distributed-unique-id.md).
 
-Idempotent create: look up `(owner_or_ip, Idempotency-Key)` and return the stored code only for a completed create. The idempotency row is keyed by `(owner_or_ip, key)` and the link by `code`, so they usually live on different shards and cannot share a single-shard transaction. Instead: conditionally insert the idempotency row first with the code it reserves (`INSERT IF NOT EXISTS`); the winner then inserts the link; a retry resumes the reserved insert. Store the request identity on the link to distinguish a replay from a collision. On collision, change a generated reservation with compare-and-set so concurrent retries converge on one candidate. Only after the link insert succeeds is `201` returned. Without this, a client timeout plus retry produces two codes for one intent — not a correctness disaster, but a visible duplicate that the contract promised not to create.
+Idempotent create: look up `(caller_id, Idempotency-Key)` and return the stored code only for a completed create. The idempotency row is keyed by `(caller_id, key)` and the link by `code`, so they usually live on different shards and cannot share a single-shard transaction. Instead: conditionally insert the idempotency row first with the code it reserves (`INSERT IF NOT EXISTS`); the winner then inserts the link; a retry resumes the reserved insert. Store the request identity on the link to distinguish a replay from a collision. On collision, change a generated reservation with compare-and-set so concurrent retries converge on one candidate. Only after the link insert succeeds is `201` returned. Without this, a client timeout plus retry produces two codes for one intent — not a correctness disaster, but a visible duplicate that the contract promised not to create.
 
 ## 6. Pressure 2 — read scale and hot keys
 
@@ -116,10 +112,10 @@ sequenceDiagram
         D-->>R: row or not found
         R->>K: SET code (TTL 5 min) or NEGATIVE (TTL 60 s)
     end
-    R-->>R: check status and expires_at
+    R-->>R: Check expiry, status and disable cutoff
 ```
 
-- Immutable mappings mean a cached positive entry is never "wrong", only possibly disabled; TTL 5 min bounds that.
+- A cached target is immutable, but status changes. The five-minute body TTL cannot enforce the separate 60-second disable deadline. Check the [disable cutoff](01-url-shortener-the-main-line-of-progressive-design.md#8-pressure-4--disable-must-beat-every-cache) before redirecting.
 - **Negative Cache** for unknown codes, short TTL (60 s). Without it, enumeration bots that guess random codes go straight to the database — the cache protects only keys that exist.
 - **Request coalescing** (single-flight per key on each instance) so 10,000 concurrent misses for a just-shared link produce one database read.
 - Check `expires_at` on every origin hit. Cap each positive TTL, including the CDN response, at the remaining lifetime: a link expiring in 8 s can be cached for at most 8 s, even with a 60 s edge policy. Do not serve stale redirects after expiry. Reclaim expired rows later without reusing codes.
@@ -137,7 +133,7 @@ A single viral code at 100 k+/s lands on one cache shard. Options:
 | CDN caches the 302 response for up to 60 s (`Cache-Control: s-maxage=60, max-age=0, must-revalidate`, or a CDN-specific TTL header) | Most clicks never reach the Region; latency for global users drops | Disable needs a purge API call; per-click stats at origin are lost for cached hits |
 | Replicate hot keys across cache shards | Spreads load | More invalidation fan-out |
 
-**Decision:** in-process LRU (10 s) + CDN with up to 60 s of shared freshness on 302 responses. This is a ceiling, not a fresh 60 s at each layer. Subtract any delay in learning about disables (section 8) and respect link expiry.
+**Decision:** in-process LRU (10 s) + CDN with up to 60 s of shared freshness on 302 responses. This is a ceiling, not a fresh 60 s at each layer. Subtract any delay in learning about disables ([section 8](01-url-shortener-the-main-line-of-progressive-design.md#8-pressure-4--disable-must-beat-every-cache)) and respect link expiry.
 
 ### 301 vs 302
 
@@ -146,9 +142,9 @@ A single viral code at 100 k+/s lands on one cache shard. Options:
 
 **Decision:** 302 by default. 301 only for a product tier that explicitly gives up disable and per-click stats. This is the single most common interview follow-up.
 
-## 7. Pressure 3 — 150 B rows: sharding the Link Store
+## 7. Pressure 3 — 150 billion rows: sharding the Link Store
 
-75 TB primary data does not fit one node. Partition by `code`:
+At roughly 75 TB before replication, one database node would exceed the storage and recovery budget in this design. Partition by `code`:
 
 - Hash of code (or the code itself, since permuted IDs are already uniform) → even distribution, every lookup is single-shard.
 - Range sharding on sequential IDs would create a hot write shard for every new block; avoid it or keep the permutation.
@@ -156,7 +152,7 @@ A single viral code at 100 k+/s lands on one cache shard. Options:
 
 A wide-column / key-value store (for example Cassandra, DynamoDB or a sharded MySQL with Vitess) all fit; the trade-off is operational familiarity versus built-in conditional-write semantics — the store must support **insert-if-not-exists** for aliases and random codes. See [Shard key and routing strategy](../../../02-core-concepts/08-partition-sharding-and-hotspot/02-shard-key-and-routing-strategy.md).
 
-Stop here: no cross-shard transactions are needed, because every write touches one code.
+A redirect needs only one shard. Creation also touches the idempotency reservation, so it relies on the [resumable reservation protocol](01-url-shortener-the-main-line-of-progressive-design.md#5-pressure-1--generating-unique-short-codes), not an atomic write across shards.
 
 ## 8. Pressure 4 — disable must beat every cache
 
@@ -169,10 +165,10 @@ Layers that can serve a stale positive answer, and the bound for each:
 | Browser | 0 (a 302 is cached only if the response grants freshness) | Use 302 with `max-age=0, must-revalidate` for browsers and a bounded `s-maxage` for the CDN; do not send `private`, which forbids the CDN from caching at all |
 | CDN | 60 s | Remaining shared budget **plus** a purge call on disable (best effort, makes it usually seconds) |
 | In-process LRU | 10 s | TTL |
-| Distributed cache | 5 min TTL — too long | On disable: write DB first, then delete the cache key; a delayed second delete after ~2 s closes the read-old-then-set race |
+| Distributed cache | 5 min TTL — too long | On disable: write DB first, then delete the cache key; a delayed second delete after ~2 s reduces the read-old-then-set race |
 | Link Store replicas | replication lag | Disable write goes to the primary; redirect cache fills read from the primary or quorum after a miss |
 
-Ordering of the disable write: **database first, then invalidate**. If invalidation is lost, the 5-minute TTL would still violate the 60 s budget, so the disable path also publishes an event to a "deny list" consumed by redirect instances (a small set: disabled codes of the last hour) that is checked on every redirect. Share one 60 s budget: if the origin has applied all disables through 10 s ago, allow at most another 50 s of edge freshness. If the origin cannot establish a fresh enough cutoff, check the primary or fail closed. Purge and delete only make this faster. A redirect instance that starts up loads a deny-list snapshot before it joins the load balancer. Delete and force-delete publish to the same list. Full window analysis: [Disable and stale-cache window](optional/optional-disable-and-stale-cache-window.md).
+Ordering of the disable write: **database first, then invalidate**. If invalidation is lost, the 5-minute TTL would still violate the 60 s budget, so the disable transaction also records an outbox event. Each redirect instance consumes these events and checks its deny list on every redirect. Keep each disabled code for at least one hour and until stale replicas, delayed fills and cached copies can no longer restore the old version. Share one 60 s budget: if the origin has applied all disables through 10 s ago, allow at most another 50 s of edge freshness. If the origin cannot establish a fresh enough cutoff, check the primary or fail closed. Purge and delete only make this faster. A redirect instance that starts up loads a deny-list snapshot before it joins the load balancer. Delete and force-delete publish to the same list. Full window analysis: [Disable and stale-cache window](optional/optional-disable-and-stale-cache-window.md).
 
 ## 9. Pressure 5 — click statistics without slowing redirects
 
@@ -197,7 +193,7 @@ See [Batch and streaming data pipeline](../../../05-general-design-patterns/07-b
 | Threat | Minimal mechanism |
 |---|---|
 | Anonymous mass creation (spam campaigns) | Per-IP and per-account [rate limiting](../../01-common-basic-system/04-rate-limiter/README.md) on create; stricter quotas for anonymous users |
-| Malicious targets (phishing, malware) | Synchronous check against a URL reputation list on create (fail-closed for anonymous, fail-open-and-rescan for trusted accounts); asynchronous rescan; disable path from section 8 |
+| Malicious targets (phishing, malware) | Synchronous check against a URL reputation list on create (fail-closed for anonymous, fail-open-and-rescan for trusted accounts); asynchronous rescan; disable path from [section 8](01-url-shortener-the-main-line-of-progressive-design.md#8-pressure-4--disable-must-beat-every-cache) |
 | Enumeration of private links | Non-sequential codes (permutation or random), Negative Cache, rate limit on 404 bursts per client |
 | Open redirect into internal hosts | Allow only `http`/`https`, reject private IP ranges and our own domain (prevents redirect loops) |
 
@@ -208,10 +204,10 @@ The redirect path never calls the safety service synchronously: it only reads `s
 | Failure | User-visible result | Recovery |
 |---|---|---|
 | Cache cluster down | Redirect latency rises; Link Store must absorb origin load | Load-shed reads beyond a budget; in-process LRU and CDN still absorb the head |
-| One Link Store shard primary down | Creates for new codes on that shard fail briefly; redirects continue from replicas and caches | Failover; create retries land on another allocated block |
+| One Link Store shard primary down | Creates for new codes on that shard fail briefly; redirects continue from replicas and caches | Failover; resume the original reservation after failover |
 | ID allocator down | No new blocks; instances keep using remaining IDs (100,000 per instance ≈ minutes of headroom) | Restore allocator; alert at block-low watermark |
 | Event log down | Click counts gap; redirects unaffected | Bounded buffer, then drop with a metric |
-| Region down | Redirects served from CDN for cached codes only; creates fail | Parking Lot: read replicas in a second Region |
+| Region down | Redirects served from CDN for cached codes only; creates fail | [Parking Lot](PARKING-LOT.md#2-multi-region-reads-and-writes): read replicas in a second Region |
 
 Recovery and failover background: [Replication, failover and disaster recovery](../../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/03-replication-failover-and-disaster-recovery.md).
 
@@ -219,9 +215,9 @@ Recovery and failover background: [Replication, failover and disaster recovery](
 
 The architecture in the [README map](README.md#5-target-architecture-map) is now fully derived. Stop when you can defend:
 
-- Code generation without collisions and without enumeration.
+- Conditional allocation that resolves collisions and discourages enumeration.
 - A read path that survives 1 M/s with ≤ 100 k/s at origin.
 - A disable bound of 60 s with each layer's contribution.
 - Stats that cannot hurt redirects.
 
-Do not add: a global strongly consistent store, multi-Region writes, a separate analytics warehouse, or mutable links. Each has a reopening condition in the [Parking Lot](PARKING-LOT.md).
+Revisit [multi-region writes](PARKING-LOT.md#2-multi-region-reads-and-writes), [analytics](PARKING-LOT.md#3-analytics-product) or [mutable links](PARKING-LOT.md#1-mutable-links) only when their requirements change the design.

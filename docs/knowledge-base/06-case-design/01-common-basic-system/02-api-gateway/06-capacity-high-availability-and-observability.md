@@ -2,14 +2,14 @@
 
 ## What to estimate first
 
-The capacity of the Gateway should not only be determined by QPS, but also should be considered at the same time:
+Size the gateway against all of these constraints:
 
 - Peak QPS and number of policies per request;
 - Average and P99 Request / Response size;
 - Number of concurrent connections and number of new connections per second;
 - TLS Handshake ratio;
 - CPU cost for JWT validation, JSON conversion or compression;
-- HTTP/2, WebSocket and other long-term connections occupy;
+- Memory and connection slots held by HTTP/2 streams and WebSockets;
 - Access log and trace write bandwidth.
 
 The peak ingress bandwidth can be roughly estimated as:
@@ -34,28 +34,28 @@ N = \max\left(
 \right) \times H
 $$
 
-where $H$ is the capacity margin. The node benchmark must use close to real TLS, authentication and log configuration stress testing, and cannot just use pure forwarding data.
+Here $H$ is a headroom multiplier. Round up the result and verify that surviving zones can carry peak traffic. Include both client and backend legs of proxied traffic in the bandwidth budget. Benchmark with realistic TLS, authentication and logging enabled.
 
 ## High availability design
 
 - Gateway instances are stateless and deployed across at least three Availability Zones.
 - Load Balancer only sends new requests to instances that are healthy and have a valid configuration loaded.
 - Each Availability Zone reserves sufficient capacity so that it can still bear traffic after a failure in one Availability Zone.
-- Scale down and release first stop accepting new connections, and then drain ongoing requests.
+- Before a deployment or scale-in, stop accepting new connections and drain active work.
 - Configuration, certificates, public keys, and service discovery information have last known available caches.
 - The control plane and data plane are expanded and released separately.
 - Regional failures are switched by the upper-layer Global Traffic Manager, and a single Gateway is not allowed to decide cross-regional traffic on its own.
 
 Just pressing CPU auto-scaling is not enough. Long connections may exhaust memory and the number of connections first, and network requests may reach bandwidth first. A combination of CPU, memory, number of connections, RPS, queue length, and latency should be used.
 
-## Must-see indicators
+## Operational metrics
 
 | Type | Indicator | Question to answer |
 |---|---|---|
 | Traffic | QPS, concurrent connections, new connection rate, request bytes | Does the current pressure come from the number of requests or the number of bytes? |
 | Delay | Gateway total delay, Gateway's own processing time, Upstream delay | Is the slowness at the entrance or the business service? |
 | Errors | Error rate by Route, Tenant, Status | What types of callers and routes are affected? |
-| Policy | Auth failure, flow limit rejection, WAF rejection | Is it an attack, configuration issue, or a normal incident? |
+| Policy | Auth failure, rate-limit rejection, WAF rejection | Is it an attack, configuration issue, or a normal incident? |
 | Backends | Active Connections, Timeout, Retry, Circuit Open | Which backend is dragging down the entry? |
 | Configuration | Current version, ACK rate, configuration age, number of rollbacks | Are all instances running the same stable configuration? |
 | Resources | CPU, memory, network, file descriptors, connection pools | What resources are exhausted first? |
@@ -69,9 +69,9 @@ Each access log contains at least:
 - Desensitized caller, tenant and client network information;
 - Status code, request/response bytes and total time taken;
 - Upstream Service, Upstream time consumption and number of retries;
-- Whether the current limit, Circuit Breaker (circuit breaker) or degradation is hit.
+- Whether rate limiting, a circuit breaker or a fallback affected the request.
 
-When tracking, it is necessary to distinguish between the gateway's own time consumption and the upstream time consumption. Otherwise, you will see the entrance P99 rising, but you will not be able to determine whether authentication, queuing, network or business services are slowing down.
+Separate gateway processing time from upstream latency so a rise in P99 can be traced to authentication, queuing, network transit or the backend.
 
 ## Recommended SLO
 

@@ -1,25 +1,21 @@
-# Design distributed task scheduler
+# Design a distributed task scheduler
 
-This case trains a transferable ability: starting from the smallest system that "executes tasks on time", let the reliability and scale pressure gradually introduce Outbox, Attempt, Lease, Fencing and sharding, instead of directly reciting a production-level scheduling platform.
+A timer can wake a worker. A reliable scheduler must also preserve accepted work, tolerate redelivery and reject results from workers whose leases have expired.
 
-The default learning path only has three documents:
+Start with the assumptions here. Follow the [design walkthrough](01-job-scheduler-progressive-design-mainline.md), then try the [closed-book exercises](02-job-scheduler-review-and-practice.md).
 
-1. This article: fixed scope, target architecture and completion conditions.
-2. [Progressive Design Main Line](01-job-scheduler-progressive-design-mainline.md): Continuous derivation from the minimum system to the expansion plan.
-3. [Review and Practice](02-job-scheduler-review-and-practice.md): Close-book reconstruction of the design and verification of true mastery.
-
-Stop after the exercises. Optional: [Cron scheduling semantics](optional/optional-cron-scheduling-semantics.md) and [Semantic implementation reference](optional/optional-semantic-implementation-reference.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.
+Optional: [Cron scheduling semantics](optional/optional-cron-scheduling-semantics.md) and [Scheduler transaction boundaries](optional/optional-semantic-implementation-reference.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.
 
 ## Interview guide
 
 | Answer section | Where to look |
 |---|---|
 | Requirements | [Learning contract](#1-learning-contract); [Scope](#2-scope) |
-| Estimation | [Peak writes and history](01-job-scheduler-progressive-design-mainline.md#8-overview-of-scale-boundaries-and-expansion) |
+| Estimation | [Peak writes and history](01-job-scheduler-progressive-design-mainline.md#8-scaling-the-scheduler) |
 | API and Data Model | [Job operations and execution records](01-job-scheduler-progressive-design-mainline.md#1-minimal-system-and-boundaries) |
 | High-Level Architecture | [From submission to result](#4-target-architecture-map) |
-| Deep Dive | [Lease expiry](01-job-scheduler-progressive-design-mainline.md#5-worker-lost-contact-lease-and-limited-retry); [Stale workers](01-job-scheduler-progressive-design-mainline.md#6-old-worker-is-late-fencing-and-business-idempotence) |
-| Trade-offs and Extensions | [Polling versus timers](01-job-scheduler-progressive-design-mainline.md#2-discover-due-tasks); [Sharding and isolation](01-job-scheduler-progressive-design-mainline.md#8-overview-of-scale-boundaries-and-expansion) |
+| Deep Dive | [Lease expiry](01-job-scheduler-progressive-design-mainline.md#5-lease-expiry-and-bounded-retries); [Stale workers](01-job-scheduler-progressive-design-mainline.md#6-fencing-stale-workers-and-deduplicating-effects) |
+| Trade-offs and Extensions | [Polling versus timers](01-job-scheduler-progressive-design-mainline.md#2-discover-due-tasks); [Sharding and isolation](01-job-scheduler-progressive-design-mainline.md#8-scaling-the-scheduler) |
 
 ## 1. Learning Contract
 
@@ -61,7 +57,7 @@ Core functions:
 - Save success or final failure results.
 - Cancel tasks that have not yet been queued.
 
-Out of scope：
+Out of scope:
 
 - Exactly-once user business side effects.
 - A complete Cron parser, every time-zone/DST edge case, and production-grade Misfire/Overlap enforcement.
@@ -70,14 +66,13 @@ Out of scope：
 - Complete RBAC, accounting, auditing, console and disaster recovery runbooks.
 - Hard real-time scheduling.
 
-Scheduler determines "when to run and which Attempt is currently valid"; Worker executes user business. Scheduler cannot undo external side effects that have already occurred.
+The scheduler decides when a task should run and which attempt is currently valid. A worker runs the task after claiming it. The scheduler cannot undo external side effects that have already occurred.
 
 ## 3. Core model
 
-```text
-Job 1 ── N Execution
-Execution 1 ── N Attempt
-```
+- One **job** defines a schedule and can produce many executions.
+- One **execution** represents a single occurrence and can have many attempts.
+- Each **attempt** is one physical run by a worker.
 
 | Concept | Meaning |
 |---|---|
@@ -92,76 +87,50 @@ Retry generates a new Attempt and does not generate a new logical Execution. The
 ## 4. Target architecture map
 
 ```mermaid
-flowchart LR
-    Client --> API[Job Service]
-    API --> DB[(Job Store)]
+flowchart TB
+    Client --> API["Job Service"]
+    API --> DB[("Job Store")]
 
-    RecurrenceClock[Recurring Schedule Clock] --> Materializer[Occurrence Materializer]
+    RecurrenceClock["Recurring Schedule Clock"] --> Materializer["Occurrence Materializer"]
     Materializer -->|Scan due schedules / create Execution| DB
 
-Coordinator -->|Scan Expiration/Retry Task| DB
+Coordinator -->|Scan due work and retries| DB
 Coordinator -->|Status + Outbox| DB
-Publisher[Outbox Publisher] -->|Read PENDING| DB
-    Publisher --> MQ[Message Queue]
+Publisher["Outbox Publisher"] -->|Read PENDING| DB
+    Publisher --> MQ["Message Queue"]
 
     Worker -->|Pull| MQ
-Worker -->|Preemption, Heartbeat, Result| API
-    API --> DB
+Worker -->|Claim, Heartbeat, Result| API
 
-Reaper[Lease Reaper] -->|Scan expired Lease| DB
+Reaper["Lease Reaper"] -->|Scan expired Lease| DB
 ```
-
-This picture is just a learning map. One must be able to re-derive it along the following pressures:
-
-```text
-minimal normal process
-→ Expiration discovery
-→ DB + MQ double write failed
-→ Repeat delivery
-→ Worker lost contact
-→ Old Worker is late
-→Insufficient capacity of single database
-```
-
-The corresponding mechanisms are: time index, Transactional Outbox, atomic preemption and Attempt, Lease and limited retry, Fencing, transaction co-location sharding and partition scanning.
 
 ## 5. Core invariants
 
 1. Accepted tasks cannot be silently missed due to ordinary process failures.
 2. Execution enters `QUEUED` and the corresponding Outbox is submitted with the same transaction.
 3. Outbox cannot be marked as `SENT` before MQ persistence confirmation.
-4. `QUEUED → RUNNING` atomic preemption can only succeed once.
-5. Preemption and creation of Attempt/Lease are the same as transaction submission.
+4. Only one claim can succeed per transition from `QUEUED` to `RUNNING`.
+5. The claim, attempt and lease commit in one transaction.
 6. Only currently valid `attemptId + leaseToken` can renew the lease or submit the result.
-7. The scan result is only Candidate; the status and version are re-verified when writing.
-8. Retries are bounded; user business side effects depend on `executionId` idempotent or downstream fencing.
+7. A scan returns candidates. Recheck status and version on write.
+8. Retries are bounded; one-time effects require downstream deduplication by `executionId`. Fencing separately protects ordered updates.
 9. After sharding, the state transition and corresponding Outbox are still submitted in an authoritative Shard.
 
-The goal is not to eliminate all duplication, but rather: no silent leaks, duplication identifiable, and old executors unable to undermine the authoritative state.
+Work must not disappear silently. Make duplicate attempts identifiable and reject stale results.
 
 ## 6. Completion criteria
 
-After completing the following tasks without reading the document, this case ends:
+Check that you can do the following without notes:
 
 - Draw the final architecture from the minimal system in five minutes and explain what stresses are introduced into each component.
-- Track the process of Job from creation, expiration, release, preemption to final state.
-- Explain why Outbox doesn't leak but still repeats.
+- Track the process of Job from creation through dispatch and claim to final state.
+- Explain why an outbox prevents lost publications but permits duplicates.
 - Distinguish between Job, Execution, Attempt and Lease.
 - Explain who will handle worker disconnection, old worker lateness, and duplication of business side effects.
 - Explain why it is not end-to-end Exactly-once.
-- Roughly calculate and write amplification, and explain why a single database cannot directly achieve the goal.
+- Estimate write amplification and compare peak writes with measured database capacity.
 - Explain how to cover all Shards after sharding without writing out a full scan loop.
 - Give at least three trade-offs and leave a complete Cron calendar engine, Workflow and full production governance outside the correct boundaries.
 
-## 7. Table of Contents
-
-```text
-README.md
-01-Progressive design mainline.md
-02-Review and practice.md
-optional/
-cron semantics.md
-Implementation reference.md
-PARKING-LOT.md
-REVIEW.md
-```
+For a worked failure analysis, see the [design review](REVIEW.md).

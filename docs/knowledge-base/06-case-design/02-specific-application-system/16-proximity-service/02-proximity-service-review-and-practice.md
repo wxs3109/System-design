@@ -1,6 +1,6 @@
 # Proximity Service: review and practice
 
-No new knowledge here. Read the [Progressive Design Mainline](01-proximity-service-the-main-line-of-progressive-design.md), close it, then answer from memory.
+Read the [Progressive Design Mainline](01-proximity-service-the-main-line-of-progressive-design.md), close it, then answer from memory.
 
 ## 1. A 45-minute interview walkthrough
 
@@ -22,7 +22,7 @@ No new knowledge here. Read the [Progressive Design Mainline](01-proximity-servi
 A point near the edge of the center cell may have its nearest neighbors in adjacent cells, and two close points can share no geohash prefix at all. Querying the center + 8 neighbors at a precision where both cell sides are at least the radius guarantees the circle is covered; distance filtering removes the extra corners.
 
 **Q2. How do you choose the geohash length?**
-From the radius: pick the longest geohash whose cell is still at least about the radius wide measured on the cell's smaller side and at the query latitude (5 km → length 4 or the edge of 5, 1 km → length 5, 0.5 km → length 6). Too long → the circle spans beyond the 3×3 block; too short → thousands of irrelevant candidates.
+From the radius: pick the longest geohash whose cell is still at least about the radius wide measured on the cell's smaller side and at the query latitude (5 km → length 4 near the equator, or length 5 with a verified 5×5 cover, 1 km → length 5, 0.5 km → length 6). Too long → the circle spans beyond the 3×3 block; too short → thousands of irrelevant candidates.
 
 **Q3. Geohash or quadtree?**
 Geohash: stateless, storable in any DB, easy to cache and shard by prefix; fixed cell sizes struggle with density variation. Quadtree: adapts to density and makes "k nearest" natural; lives in memory, needs rebuild time and careful concurrent updates. For read-heavy static data with rare edits, both are fine; I default to geohash and mention quadtree when density matters.
@@ -31,7 +31,7 @@ Geohash: stateless, storable in any DB, easy to cache and shard by prefix; fixed
 Raw coordinates almost never repeat, so the hit rate is ~0. Snapping to cells lets all users in a cell share an entry; per-user distance filtering is cheap on the cached candidate list.
 
 **Q5. Would you shard the index?**
-Not at 10 GB: full replicas avoid fan-out. If it grows or regulation demands it, shard by geography with multiple small regions per shard and a directory, and query two shards near borders. Never shard by business id.
+Not at 10 GB: full replicas avoid fan-out. If it grows or regulation demands it, shard by geography with multiple small regions per shard and a directory, and query every shard that intersects the search area. Never shard by business id.
 
 **Q6. A restaurant closed; how long does it still appear?**
 CDC lag (seconds) + cell cache TTL (minutes). If that is unacceptable for takedowns, purge the affected cell keys on delete.

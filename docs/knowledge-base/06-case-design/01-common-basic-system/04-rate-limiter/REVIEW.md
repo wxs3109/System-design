@@ -1,89 +1,25 @@
-# Rate Limiter Refactoring Review
+# Rate Limiter: design review
 
-## in conclusion
+## Pressure and response
 
-Refactoring has changed from a horizontal topic manual to a true learning thread. The current case only has one pressure-driven knowledge path and one closed-book exercise; algorithm implementation and rule interfaces are isolated as optional, multi-region and product capabilities enter the Parking Lot, and the old 01–08 documents have been deleted.
+| Pressure | Mechanism and limit |
+|---|---|
+| The gateway scales from one instance to many | Use a shared regional counter. Independent buckets multiply the allowance. |
+| Two callers compete for the last token | Refill, check and debit atomically at the counter owner. Only one request can spend that token. |
+| Decision traffic exceeds one owner | Shard by counter key. Distinct counters can progress in parallel. |
+| One strict key saturates a shard | Isolate the key and shed excess load locally. Splitting its budget requires a different accuracy contract. |
+| The shared check times out | Apply the route’s declared failure policy. A timeout does not prove that the debit failed. |
+| Rules change at runtime | Publish immutable snapshots. Keep counter identity stable unless a quota reset is intentional. |
 
-The default path is:
+## Test the guarantee
 
-```text
-README
-→ 01-Progressive design main line
-→ 02-Review and practice
-→ Stop
-```
+Start with one token and issue two simultaneous checks with no refill. Expect one allowance. Now lose the successful reply: a new check can charge again unless the service deduplicates decisions.
 
-## What to keep
+## Further practice
 
-Only retain knowledge that changes the architecture, correctness, fault semantics, or dominant capacity:
-
-- Trusted Descriptor and Composite Counter Key.
-- Token Bucket's expression of Rate and Burst.
-- Different responsibilities of Local Limiter and Regional Shared Limiter.
-- Multiple instances share Counter and Store atomic Check-and-consume.
-- Sharding by Counter Key and strict Hot Key upper limit.
-- Fail-open, Fail-closed and Local fallback.
-- Control plane/data plane, immutable Rule Snapshot, versioning and rollback.
-- Single Region accuracy boundaries, core invariants, capacity estimation and fault verification.
-
-These contents now unfold according to the following causal chain:
-
-```text
-Single process Token Bucket
-→Multi-Gateway amount distortion
-→ Share Counter
-→ Concurrency contention
-→ Atomic deduction
-→ Throughput and Hot Key
-→ Sharding and Isolation
-→ Dependency failure
-→ Failure Mode
-→ Dynamic rules
-→ Snapshot and rollback
-```
-
-## What is isolated?
-
-[Algorithm and Atomic Implementation](optional/optional-algorithm-and-atomic-implementation.md) Only reserved:
-
-- Selection of Fixed Window and Token Bucket.
-- Token Bucket formulas and atomic script semantics.
-- Timing, TTL and numerical accuracy risks.
-- Implementation boundaries of Hot Key.
-
-[Rules and interface semantics](optional/optional-rules-and-interface-semantics.md) Only reserved:
-
-- Descriptor and Composite Key.
-- Minimal Rule/Decision contract.
-- Policy Version and Counter Epoch.
-- Multiple rules for independent accounting.
-- The existence and boundaries of Idempotency and Shadow.
-
-Multi-Region, Token Lease, complex multi-rule transactions and complete rate-limiting products are only recorded in [Parking Lot](PARKING-LOT.md).
-
-## What was deleted or omitted
-
-- Terminological encyclopedic architecture documentation.
-- Complete TypeScript data types.
-- Redis Key, Hash Tag, HMAC and Slot co-location details.
-- Examples of microToken / BigInt implementations with precision risks.
-- Full HTTP/gRPC request response, policy CRUD and error codes.
-- Complete Release, Canary, Explain, Alert and Test Matrix.
-- Expand Reservation, Outcome Report, Token Lease and Quota Ledger.
-- Multi-tenant RBAC, auditing, console, DR and product-level SLA.
-- Feature matrix for Envoy, Kong, Cloudflare, AWS and NGINX.
-- Repetition of old 01–08 documentation covering the same architecture.
-
-This content has engineering value but does not add to the core learning objectives of this case.
-
-## Current granularity
-
-- `README.md`: Learning contracts, architecture maps, invariants, and completion criteria.
-- `01-Progressive Design Main Line.md`: The only main line of knowledge.
-- `02-Review and Practice.md`: Algorithms, Concurrency, Failures, Capacity and Boundary Acceptance.
-- `optional/`: Does not block the completion of two special materials.
-- `PARKING-LOT.md`: Only trigger conditions, no product plan is expanded.
-
-## Complete judgment
-
-Learners can introduce Shared Limiter and atomic sharing counting from single-process Token Bucket in a closed book, and explain Local/Shared, sharding/Hot Key, Failure Mode, rule snapshot and main Trade-off. This case ends.
+- [Case assumptions](README.md)
+- [Design walkthrough](01-rate-limiter-the-main-line-of-progressive-design.md)
+- [Review and practice](02-rate-limiter-review-and-practice.md)
+- [algorithm and atomic implementation](optional/optional-algorithm-and-atomic-implementation.md)
+- [rules and interface semantics](optional/optional-rules-and-interface-semantics.md)
+- [When to extend the design](PARKING-LOT.md)

@@ -1,6 +1,6 @@
 # Encryption and Key Management
 
-Encryption is cheap; **key management** is the design problem. Algorithms like AES-GCM and TLS 1.3 are solved and fast. What breaks real systems is where keys live, who can use them, how they rotate, how secrets reach workloads, and how sensitive data is kept out of places it should not be (logs, analytics, backups).
+Use vetted encryption libraries and protocols. Design **key management** around the threat model. What breaks real systems is where keys live, who can use them, how they rotate, how secrets reach workloads, and how sensitive data is kept out of places it should not be (logs, analytics, backups).
 
 Answers in this chapter:
 
@@ -9,7 +9,7 @@ Answers in this chapter:
 - How secrets and certificates are issued, delivered and rotated without outages;
 - How data classification drives tokenization, masking and field-level encryption.
 
-## Chapter Navigation
+## Topics
 
 1. [Encryption in transit and at rest](01-encryption-in-transit-and-at-rest.md)
 2. [Envelope Encryption, Key Hierarchy and Rotation](02-envelope-encryption-key-hierarchy-and-rotation.md)
@@ -17,7 +17,7 @@ Answers in this chapter:
 4. [Data Classification, Tokenization and Masking](04-data-classification-tokenization-and-masking.md)
 5. [Case Study and Design Checklist](05-case-study-and-design-checklist.md)
 
-## One minute judgment method
+## Quick design questions
 
 1. Which **threat** is each encryption layer for: network sniffing, stolen disk, rogue DBA, compromised app server, cloud operator, legal deletion?
 2. Where is the **key**, and which identities can call `decrypt`? If the app can decrypt everything, a compromised app reads everything.
@@ -35,7 +35,7 @@ Answers in this chapter:
 | Tokenization vault | Sensitive data leaving the vault boundary | Vault is tier-0 and a hot spot |
 | HSM-backed keys | Key extraction even by admins | Cost, throughput limits |
 
-## A principle
+## Key principle
 
 Encryption converts a **data protection** problem into an **access control on keys** problem. If you cannot answer "who can decrypt this, and where is that logged?", the encryption adds compliance but not much security.
 

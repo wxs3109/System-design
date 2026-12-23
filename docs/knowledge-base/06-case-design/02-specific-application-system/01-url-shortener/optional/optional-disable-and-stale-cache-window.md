@@ -1,6 +1,6 @@
 # Optional: Disable and the stale-cache window
 
-Read only if you want the race windows behind section 8 of the [main line](../01-url-shortener-the-main-line-of-progressive-design.md).
+Review [disable races](../01-url-shortener-the-main-line-of-progressive-design.md#8-pressure-4--disable-must-beat-every-cache) before this exercise.
 
 ## 1. The guarantee
 
@@ -23,21 +23,21 @@ sequenceDiagram
 After the delete, a slower reader repopulates the stale value for up to 5 minutes. Mitigations:
 
 - Delayed second delete (~2 s after the first), which closes the window in practice but not in theory (a reader paused for longer).
-- Versioned set: the cache only accepts `SET` if `status_ver` is not lower than what it holds; requires a cache with compare-and-set scripts.
+- Versioned set: the cache only accepts `SET` if `status_ver` is not lower than what it holds; requires an atomic version check and a version tombstone that survives invalidation.
 - Deny list: independent of cache ordering; the actual guarantee.
 
 ## 3. The deny list
 
-- On disable, after the database write, publish `(code, status_ver)` to a small topic.
-- Every redirect instance subscribes and keeps the last hour of disabled codes in memory (thousands of entries, kilobytes).
+- On disable, record an outbox event with the database update, then relay `(code, status_ver)` to a small topic.
+- Every redirect instance subscribes and keeps each disabled code in memory for at least one hour, and longer if the eviction condition below is not yet met.
 - On every redirect, check the deny list before returning a 302.
 - A starting instance loads a snapshot of the list before it receives traffic.
 - An instance that falls behind the topic by more than ~30 s marks itself unhealthy and leaves the load balancer pool, so a lagging consumer cannot silently violate the bound.
-- After an hour, all caches with TTL ≤ 5 min have expired, so entries can be dropped.
+- Evict entries only after stale replicas, delayed fills and all cached copies can no longer reintroduce the old version. Enforce absolute deadlines on fills.
 
 ## 4. The CDN layer
 
-The edge is outside the deny list. The 302 response uses `s-maxage` for the remaining disable budget (at most 60 s minus the age of the last fully applied disable cutoff), capped again by time to link expiry. A 30 s delay at the origin leaves at most 30 s at the edge. As in the main line, the purge call usually makes it seconds, but purge APIs are asynchronous and best effort, so the guarantee must not depend on them. If the business needs < 60 s, lower max-age and accept more origin traffic: at 1 M/s with a 90 % hit rate, halving max-age roughly doubles origin misses for the long tail.
+The edge is outside the deny list. The 302 response uses `s-maxage` for the remaining disable budget (at most 60 s minus the age of the last fully applied disable cutoff), capped again by time to link expiry. A 30 s delay at the origin leaves at most 30 s at the edge. As in the main line, the purge call usually makes it seconds, but purge APIs are asynchronous and best effort, so the guarantee must not depend on them. If the business needs < 60 s, lower the shared freshness limit and measure the resulting increase in origin traffic.
 
 ## 5. Verification
 

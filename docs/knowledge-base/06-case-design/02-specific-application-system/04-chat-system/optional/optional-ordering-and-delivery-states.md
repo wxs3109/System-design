@@ -1,21 +1,14 @@
 # Optional: Ordering and delivery states
 
-Deepens sections 6–8 of the [main line](../01-chat-system-the-main-line-of-progressive-design.md).
+Review [ordering](../01-chat-system-the-main-line-of-progressive-design.md#6-pressure-2--ordering-inside-a-conversation), [durable acknowledgements](../01-chat-system-the-main-line-of-progressive-design.md#7-pressure-3--retries-and-the-durable-ack), [catch-up](../01-chat-system-the-main-line-of-progressive-design.md#8-pressure-4--offline-devices-multi-device-and-catch-up) before this exercise.
 
 ## 1. Assigning seq safely
 
-The owner keeps `last_seq` in memory. For each accepted message:
+1. Install a new fencing epoch when the conversation owner changes. The store rejects a stale owner even when the requested sequence number is still free.
+2. Check the current epoch and the previous committed sequence. In one atomic operation, append at `last_seq + 1`, advance the counter and store the client message ID with its sequence.
+3. Acknowledge only after durable replication. On timeout, look up the client message ID with a strongly consistent read and resume the conditional operation if necessary. Reading only the maximum sequence does not identify the message.
 
-```text
-seq = last_seq + 1
-append (conv, seq, ...) with condition "seq not present"   -- fencing against a stale owner
-on success: last_seq = seq; ACK
-on failure (timeout): do not reuse seq blindly — reread the stored max seq first
-```
-
-- **Fencing:** after a failover, a paused old owner may still try to append. The conditional write on `(conv, seq)`, or a lease epoch stored with each append, rejects it. See [Optimistic lock, pessimistic lock and lease](../../../../02-core-concepts/09-concurrency-control-and-distributed-transactions/02-optimistic-lock-pessimistic-lock-and-lease.md).
-- **Gaps:** if the append times out but actually succeeded, rereading the max seq finds it, so no gap or duplicate seq. If the append truly failed, the seq is reused for the next message. "Reread" must be a linearizable read (for example a serial / quorum read on a lightweight-transaction store); on an eventually consistent read, a slow in-flight write could land after the reread and collide with the reused seq — the conditional insert then rejects one of them, and that sender must retry. Readers therefore see a dense sequence.
-- If a design allows gaps (for example seq from a counter service before the append), clients must not wait forever for a missing seq; they fetch it and, if absent after a bound, skip it. Dense sequences make the client simpler.
+This design allocates a number only when the append commits. If gaps are allowed instead, the server must distinguish a permanent gap from a delayed message before clients advance their contiguous cursor. See [leases and fencing](../../../../02-core-concepts/09-concurrency-control-and-distributed-transactions/02-optimistic-lock-pessimistic-lock-and-lease.md).
 
 ## 2. Dedup window
 

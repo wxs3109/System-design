@@ -1,12 +1,8 @@
 # Metrics Monitoring: Review and Practice
 
-This article adds no new knowledge. Read the [Progressive Design Mainline](01-metrics-monitoring-progressive-design-mainline.md) first, close it, then work through this in 45–60 minutes.
+Read the [design walkthrough](01-metrics-monitoring-progressive-design-mainline.md), then close it and answer from memory.
 
-Use the same frame for every answer:
-
-```text
-pressure or failure → why the current design fails → minimal mechanism → guarantee → cost and boundary → verification signal
-```
+**Answer checklist:** name the pressure, explain why the design fails, propose the smallest change, state its guarantee and identify its cost or limit.
 
 ## 1. A 45-minute interview walkthrough
 
@@ -20,7 +16,7 @@ pressure or failure → why the current design fails → minimal mechanism → g
 | 30–35 | Cardinality and tenants | Per-tenant rate and series limits, reject new series only, shuffle sharding |
 | 35–40 | Read path | Query frontend split + cache, store gateway, downsampling with sum/count and histogram buckets, partial flag, recording rules |
 | 40–45 | Alerting and self-monitoring | Separate evaluator, state machine with `for`, alert manager group/dedup/silence, duplicates over misses, watchdog + external dead-man receiver |
-| Remaining | Follow-ups | Pick the interviewer's direction; offer the Parking Lot items as "next if needed" |
+| Remaining | Follow-ups | Pick the interviewer's direction; offer the [Parking Lot](PARKING-LOT.md) items as "next if needed" |
 
 Do not draw the final architecture at minute 5; draw the single node, then let each pressure add one box.
 
@@ -36,10 +32,10 @@ Each active series costs ~5 KB of memory and index regardless of how often it is
 Nothing acknowledged, because each sample was in the WAL of 2 of 3 replicas. The restarted ingester replays its WAL; samples it missed while down are not back-filled from peers, so queries keep merging replicas (read from at least 2) until that range is flushed and compacted. Loss needs two replicas of the same range to lose their WALs before the 2 h block is uploaded, which is the declared envelope.
 
 **Q: How do you compute p99 latency over 30 days?**
-From histogram bucket counters: sum the rate of each bucket over the range and interpolate the quantile. Never average per-instance p99s; quantiles do not compose. Rollups keep bucket sums so this still works on 5-minute data.
+From histogram bucket counters: sum the rate of each bucket over the range and interpolate the quantile. Never average per-instance p99s; quantiles do not compose. Keep reset-aware increases for each compatible histogram bucket, not sums of cumulative counter values.
 
 **Q: Two alert manager replicas — how do you avoid double paging?**
-Group and dedup by fingerprint, gossip a notification log, and stagger replicas so the first one sends and the others see it in the log. Under partition you may get a duplicate; you never get silence. Paging tools also deduplicate by key.
+Group and dedup by fingerprint, gossip a notification log, and stagger replicas so the first one sends and the others see it in the log. During a partition, prefer duplicate pages over missed alerts. Actual delivery still depends on a reachable receiver. Use a stable key if the receiver supports deduplication.
 
 **Q: How do you know the monitoring system is down?**
 An always-firing watchdog alert flows end to end to an external receiver that pages when it stops; plus an independent small meta-monitoring stack and a synthetic write-then-read probe.
@@ -74,7 +70,7 @@ Accept within a bounded window per series (or reject outside the head range); a 
 | Single company, ~100 services | One HA pair of TSDBs with remote storage; no ring needed. Say so and stop early |
 | IoT, 1B devices reporting every minute | Huge series count, low rate per series; device ID must not be a label on the hot store; aggregate at ingest; push only |
 | Business metrics with exact counts (billing) | Not this system; use an event log + ledger |
-| Global multi-region view | Region-local ingest; global query federation or a global rollup store; see the Parking Lot |
+| Global multi-region view | Region-local ingest; global query federation or a global rollup store; see the [Parking Lot](PARKING-LOT.md) |
 | Logs or traces | Different storage (inverted text index, columnar spans); share only labels for correlation |
 
 ## 5. Self-check questions
@@ -89,6 +85,6 @@ Accept within a bounded window per series (or reject outside the head range); a 
 8. Derive the 30-second alert latency budget.
 9. Explain the alert state machine and what `for` buys.
 10. Explain the dead-man switch and what must be independent about it.
-11. Give two signals that would make you reopen a Parking Lot item.
+11. Give two signals that would make you reopen a [Parking Lot](PARKING-LOT.md) item.
 
 Passing standard: you can derive the architecture with the pressure behind each box, defend one rejected alternative per step, and state the loss and duplication envelopes honestly.

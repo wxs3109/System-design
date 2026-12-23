@@ -1,51 +1,51 @@
 # Replication, Failover and Disaster Recovery
 
-## 1. Replica, Failover and Split-brain
+## Failover and split brain
 
-Failover (failover) at least includes: failure detection, selecting a new primary, preventing the old primary from continuing to write, updating routing, catching up on replication progress, and verifying business semantics. If the detection is too fast, it will be accidentally switched due to network jitter; if it is too slow, it will be unavailable for a long time.
+Failover transfers authority to another replica. Detect the failure, fence the old primary, check the candidate's replication position, promote it and verify routing and business correctness. Overly sensitive detection triggers unnecessary failovers; slow detection prolongs downtime.
 
-### Fencing prevents the old Primary from continuing to write
+### Fencing the old primary
 
-Just relying on the lease timeout may cause the old owner to resume after suspension and still think that it holds the lease. Monotonically increasing fencing tokens can be issued to each leadership authority, and the storage only accepts writes that are no less than the current token. Even if the old master is restored, its smaller token will be rejected.
+Lease expiry alone cannot stop a paused writer. Install a higher epoch at the protected store before enabling a new writer. Validate the epoch atomically with each write and reject older tokens.
 
 ### The trade-off between synchronous and asynchronous replication
 
-| Copying methods | Advantages | Costs |
+| Replication method | Advantages | Costs |
 |---|---|---|
-| Synchronous cross-replica commit | Confirmed data is less likely to be lost when switching masters | Write latency increases; write availability decreases when the replica is unreachable |
-| Asynchronous replication | Low write latency; the master node can accept writes independently | Replication lags behind; switching masters may lose recent writes or read old values ​​|
+| Synchronous replication | Durable acknowledgments across independent domains can protect committed writes if failover preserves them. | Commit waits for required acknowledgments and can stall without them. |
+| Asynchronous replication | The primary can acknowledge a local commit. | Promoting a lagging replica can lose acknowledged writes. |
 
-For key facts such as payment ledger, ticket inventory, etc., it should be clear that the confirmation point requires persistence of several fault domains. For rebuildable search indexes or feed caches, asynchronous replication or even no replication can be accepted, with the source reconstructed after a failure.
+For payment ledgers and ticket inventory, name the failure domains that must durably record a write before success. A feed cache may need no replication if rebuilding it from the authority meets the recovery target.
 
-## 2. RPO and RTO
+## RPO and RTO
 
-- **RPO (Recovery Point Objective)**: The maximum amount of data that can be lost. The RPO is 5 minutes, meaning you can go back up to 5 minutes after the disaster.
-- **RTO (Recovery Time Objective)**: The longest time from the occurrence of a disaster to the recovery of target service capabilities. An RTO of 1 hour does not mean that all derived functions must be fully restored at the same time.
+- **Recovery point objective (RPO):** maximum tolerable data loss expressed as time. A five-minute RPO requires recovery to a point no more than five minutes **before** the disruption.
+- **Recovery time objective (RTO):** target time from disruption to restoring a specified level of service. A one-hour target for core writes need not include every derived feature.
 
-In addition, it should be defined:
+Specify three more constraints:
 
-- **MTPD/MAO**: The maximum interruption time that the business can tolerate; RTO must be less than it;
-- **Recovery Tier**: Read-only service recovery, critical write recovery and full-function recovery can have different RTOs;
-- **Data Category**: Fact data, derived indexes, cache should not use the same RPO.
+- **Maximum tolerable downtime:** leave a margin between the recovery target and the business limit.
+- **Recovery tiers:** set separate targets for read-only access, critical writes and full service.
+- **Data classes:** distinguish irreplaceable records from derived indexes and disposable caches.
 
-### Example: News Feed Hierarchical Recovery Target
+### Example News Feed recovery targets
 
-| Data | Target Examples | Recovery Methods |
+| Data | Example targets | Recovery methods |
 |---|---|---|
-| Post / Follow Facts | RPO $\le$ 5 minutes, RTO $<$ 1 hour | Cross-zone replication + log/PITR backup |
-| Outbox / Job | No loss of confirmed tasks, RTO $<$1 hour | Cross-zone copy or rebuild from fact record |
+| Posts and follow relationships | RPO at most five minutes, RTO under one hour | Cross-zone replicas plus backups and logs outside the affected region for regional recovery |
+| Outbox and jobs | Same recovery point as the corresponding facts, RTO under one hour | Restore atomically with the facts or regenerate missing work from durable records |
 | Timeline/FeedItem derived index | RPO can be relaxed, recovery within hours | Snapshot + event replay + reconciliation |
-| Redis cache | No commitment to durability, restore hotspots first | Rebuild from persistent storage |
+| Cache | No durability commitment; warm hot keys first | Rebuild from persistent storage |
 
-The key principle is: **Restore the irreplaceable Source of Truth first, then rebuild the Derived Data, and finally warm up the Cache**. See [News Feed: Migration, Recovery and Acceptance](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/13-migration-disaster-recovery-and-acceptance-from-07-to-08.md).
+**Restore authoritative data first, then rebuild derived views and warm the cache.** See [News Feed: regional failover](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/13-migration-disaster-recovery-and-acceptance-from-07-to-08.md#regional-failover-sequence).
 
-## 3. Backup, Replication and Reconciliation solve different problems
+## Replication, backup and reconciliation
 
-| Mechanism | Main solution | Cannot be solved alone |
+| Mechanism | What it protects | Limitation |
 |---|---|---|
-| Online replica | Hardware/node failure, fast switchover | Logical accidental deletion will be quickly copied to all replicas |
-| Snapshot | Restore to a certain point in time | Data within the snapshot interval; Log catch-up after recovery |
-| WAL/incremental log/PITR | Accurate recovery to the target time | The log itself is damaged, the key is lost, and the process is not verified |
+| Online replica | Fast failover after node loss | Accidental deletion can propagate to every replica. |
+| Snapshot | Restore a consistent point in time | Changes after the snapshot require retained logs. |
+| Backup plus retained transaction logs | Point-in-time recovery | Missing logs, keys or restore procedures can prevent recovery. |
 | Immutable/offline backups | Ransomware, malicious deletions, permission incidents | Slow recovery times |
 | Reconciliation and verification | Silent omissions, derived data errors | Unable to recover without a reliable source of truth |
 
@@ -53,31 +53,29 @@ A backup plan must contain at least:
 
 - Backup objects, frequency, retention period and region;
 - Encryption keys and key recovery methods;
-- Integrity check and periodic actual recovery;
-- Non-database state such as Schema, configuration, queue locations, and object storage;
-- Recovery sequence, responsible person, authority and operation manual;
+- Integrity checks and regular restore drills;
+- Schemas, configuration, queue positions and objects outside the database;
+- Restore order, owners, access requirements and runbooks;
 - How deletion/privacy requirements are implemented in backup retention.
 
-"Backup task successful" only means that the file was written out, not that it can be restored. Only when the time taken to actually restore and verify data in an isolated environment is measured, can there be evidence of RPO/RTO.
+A successful backup job does not prove recoverability. Restore in isolation, verify the data and measure both the latest recoverable point and the time to restore service.
 
-## 4. Common disaster recovery topologies and trade-offs
+## Common disaster recovery topologies and trade-offs
 
 | Model | Features | Costs and Risks |
 |---|---|---|
-| Backup & Restore | Create a new environment and restore backup in case of disaster | Low cost, longest RTO |
-| Pilot Light | Key data layers are retained in the target region, and calculations are started on demand | Medium cost, expansion and configuration need to be verified |
-| Warm Standby | Long-term operation of the reduced version of the complete stack in the target region | The RTO is short and rapid expansion is required after the switch |
-| Active/Passive | The backup region is close to full capacity and usually receives little or no traffic | The cost is high and the process is relatively clear |
-| Active/Active | Multiple regions simultaneously | RTO has the shortest potential, but write conflicts, routing and consistency are the most complex |
+| Backup and restore | Provision an environment and restore from backups | Low standby cost, typically the slowest recovery |
+| Pilot light | Keep core data in the recovery region and start compute on demand | Verify configuration and startup time. |
+| Warm standby | Run a smaller copy of the stack in the target region | Test how quickly it can scale to production load. |
+| Full-capacity active/passive | Keep a ready standby with little or no live traffic | High idle cost, less scaling during failover |
+| Active/active | Multiple regions serve traffic concurrently | Potentially fast recovery but difficult routing, ownership and conflict resolution |
 
 Don’t choose Active/Active just for “zero downtime.” If the business has an indivisible global inventory or ledger, multi-master conflict handling may be more risky than briefly rejecting writes.
 
-## 5. Checklist
+## Disaster recovery checklist
 
-- How to fencing master node switching and how to avoid dual masters?
-- How many independent fault domains do confirmed writes need to fall to?
-- What is the respective RPO/RTO for facts, derived indexes, and caching?
+- How does failover fence the old primary and prevent two writers?
+- Which independent failure domains must acknowledge a commit?
+- What data loss and downtime are acceptable for authoritative facts, indexes and caches?
 - Was the backup actually restored, and can the keys and schema be restored as well?
 - What are the true costs and consistency penalties of current disaster recovery topologies?
-
-[Return to detailed directory](README.md)

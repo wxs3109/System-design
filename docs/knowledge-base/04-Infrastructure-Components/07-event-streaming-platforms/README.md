@@ -6,24 +6,26 @@ An event streaming platform appends events to a retained log that can be reread 
 
 | Dimension | Task queue | Event stream |
 |---|---|---|
-| Core abstraction | Work waiting to be completed | An ordered, append-only event record |
+| Core abstraction | Work waiting to be completed | A log ordered within each partition |
 | After consumption | The message is usually deleted or hidden | The message remains readable during retention |
-| Progress | Broker manages acknowledgment/lock | Consumer group maintains offset/checkpoint |
+| Progress | Broker manages acknowledgment/lock | Each group tracks per-partition offsets |
 | Replay | Usually not a primary capability | Rereading from an old position is a core capability |
 | Unit of parallelism | Message, session, and similar scopes | Partition |
 | Common uses | Sending email and generating thumbnails | Behavior events, CDC, analytics pipelines, and derived views |
 
-To distribute tasks among competing workers without retaining a replayable history, start with [Task Queues](../06-task-queues-and-pub-sub/). If durable process state and long waits are required, start with a [Workflow Platform](../08-workflow-and-long-running-task-platforms/).
+To distribute tasks among competing workers without retaining a replayable history, start with [Task Queues](../06-task-queues-and-pub-sub/README.md). If durable process state and long waits are required, start with a [Workflow Platform](../08-workflow-and-long-running-task-platforms/README.md).
 
 ## Position in the System
 
-```text
-Producers -> Topic / Partitions -> Consumer Group A -> Search Index
-                              -> Consumer Group B -> Analytics
-                              -> Consumer Group C -> Notifications
+```mermaid
+flowchart TD
+  P[Producers] --> T["Partitioned topic"]
+  T --> A[Consumer Group A] --> SI[Search Index]
+  T --> B[Consumer Group B] --> AN[Analytics]
+  T --> C[Consumer Group C] --> N[Notifications]
 ```
 
-A consumer group represents one independent progress position. Instances in a group share partitions; different groups can each read the same event. Adding consumers to a group cannot provide more parallelism than the number of partitions.
+Each consumer group tracks its own set of offsets, one for each partition it consumes. For example, search can resume at offsets 42 and 80 in two partitions while analytics resumes at 30 and 96. With exclusive partition assignment, at most one instance per partition receives new work in a group. Other groups can read the same events independently.
 
 ## External Data Model
 
@@ -40,11 +42,13 @@ An event should express a fact that occurred, such as OrderPaid, rather than an 
 
 ## Success Semantics
 
-### Production
+A producer acknowledgment, a consumer checkpoint and a durable business result describe three different boundaries. Retention limits how long a consumer can recover from a missed step.
 
-Successful production means the platform accepted the record at the selected acknowledgment level. It does not prove that all consumers processed it or that the event and a producer database update are atomic. Publication across a database and an event stream belongs in [Reliable Event-Publishing Flows](../../05-general-design-patterns/03-reliable-event-publishing-path/).
+### Producer acknowledgments
 
-### Consumption
+Successful production means the platform accepted the record at the selected acknowledgment level. It does not prove that all consumers processed it or that the event and a producer database update are atomic. Publication across a database and an event stream belongs in [Reliable Event-Publishing Flows](../../05-general-design-patterns/03-reliable-event-publishing-path/README.md).
+
+### Consumer commits
 
 Reading a record, producing a business result, and committing an offset are three actions. If the consumer commits the offset before writing the result, a crash may omit processing. If it writes the result before committing the offset, a crash may duplicate processing. Platform transactions and exactly-once capabilities have defined scopes and cannot automatically cover arbitrary external databases and APIs.
 
@@ -56,13 +60,13 @@ Retention states how long a record can be reread; it is not a business backup. A
 
 The partition key is one of the most important data contracts:
 
-- the same key usually enters the same partition and therefore obtains order within that key;
+- with stable key routing, the log preserves append order within a partition, not necessarily event time or processing completion order;
 - there is no reliable global order across partitions;
 - a skewed key distribution creates hot partitions;
 - changing the partition count may alter key-to-partition mapping, and product behavior must be verified;
 - too few partitions limit consumption parallelism, while too many increase cost, metadata, and rebalance overhead.
 
-If the business requires events for the same account to be processed in order, partition by account_id. Requiring global order across the entire system usually reduces parallelism to one partition; first verify that this is truly a business invariant. For the principles, see [Partitioning, Sharding, and Hot-Spot Management](../../02-core-concepts/08-partition-sharding-and-hotspot/).
+If the business requires events for the same account to be processed in order, partition by account_id. Requiring global order across the entire system usually reduces parallelism to one partition; first verify that this is truly a business invariant. For the principles, see [Partitioning, Sharding, and Hot-Spot Management](../../02-core-concepts/08-partition-sharding-and-hotspot/README.md).
 
 ## Consumer Groups and Rebalancing
 
@@ -71,12 +75,12 @@ Within one group, a partition is usually assigned to one consumer instance at a 
 The application must define:
 
 - whether offsets commit automatically or manually after business work completes;
-- where to commit when only part of a batch succeeds;
+- how to commit only through the contiguous processed prefix of each partition when a batch partly succeeds;
 - whether one poison event can block an entire partition;
 - how to stop fetching, finish in-flight work, and save progress before a rebalance;
 - whether a new consumer group begins at the earliest position, latest position, or a specified time.
 
-## Key Configuration and Capacity
+## Capacity planning and configuration
 
 | Decision | Primary impact |
 |---|---|
@@ -124,13 +128,13 @@ Selection compares contracts and constraints: throughput scaling unit, maximum m
 - Validate derived results and prepare to rebuild them from authoritative facts.
 - Monitor every partition and consumer group rather than only cluster averages.
 
-For asynchronous, ordering, and idempotency principles, see [Core Concepts](../../02-core-concepts/). Batch/streaming pipelines and reliable publication belong in [General Design Patterns](../../05-general-design-patterns/).
+For event ordering and retries, see [runtime correctness](../../02-core-concepts/05-synchronous-asynchronous-and-event-driven-architecture/04-runtime-correctness-ordering-backpressure-retry-and-observability.md). Compare [pipeline checkpoints](../../05-general-design-patterns/07-batch-and-streaming-data-pipeline/README.md#checkpoint-ordering-and-replay) with [reliable publication](../../05-general-design-patterns/03-reliable-event-publishing-path/README.md).
 
 ## Interview Checklist
 
 1. Why is replay required instead of a regular queue?
 2. Which key determines the partition, and what is the business ordering scope?
 3. Does the partition count support target consumer parallelism, and are there hot keys?
-4. What successes are represented by write acknowledgment, offset commit, and business result?
+4. What does each milestone prove: write acknowledgment, offset commit and business completion?
 5. What is the maximum allowed lag, and does retention cover failure recovery and replay?
 6. How are schema changes, poison events, and full rebuilds handled?

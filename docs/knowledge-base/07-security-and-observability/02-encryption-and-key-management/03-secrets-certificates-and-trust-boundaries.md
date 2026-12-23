@@ -8,7 +8,7 @@ Every system has secrets: database passwords, third-party API keys, signing keys
 
 Prefer the highest rung available:
 
-1. **No secret** — workload identity: the platform attests the workload and the target trusts that identity (cloud managed identity, OIDC federation from CI to cloud, SPIFFE). Nothing to leak.
+1. **No static application secret** — workload identity: the platform attests the workload and the target trusts that identity (cloud managed identity, OIDC federation from CI to cloud, SPIFFE). Protect the resulting short-lived credentials.
 2. **Dynamic, short-lived secret** — a secrets manager mints a per-workload database credential valid for one hour (e.g. Vault dynamic secrets), revoked automatically.
 3. **Static secret in a secrets manager** — fetched at runtime by an authorized identity, rotated on schedule, access audited.
 4. **Secret in environment or config injected at deploy** — tolerable if sourced from a manager and not baked into images.
@@ -17,21 +17,21 @@ Prefer the highest rung available:
 ## 3. Secrets manager architecture
 
 ```mermaid
-flowchart LR
+flowchart TB
   subgraph Workload
-    A[App] -- reads file / SDK --> AG[Agent / CSI driver]
+    A[App] -- reads file / SDK --> AG["Agent / CSI driver"]
   end
   AG -- workload identity --> SM[Secrets Manager]
   SM -- envelope encrypted --> KMS[KMS]
   SM -- audit --> LOG[(Audit log)]
   ROT[Rotation function] --> SM
-  ROT --> DB[(Database: create new credential)]
+  ROT --> DB[("Database: create new credential")]
 ```
 
 Design points:
 
 - Authentication to the secrets manager uses **workload identity** — otherwise you have a "secret zero" problem.
-- Fetch at **startup and on change**; cache in memory; tolerate the manager being briefly unavailable (serve cached value).
+- Fetch at **startup and on change**; cache in memory; tolerate the manager being briefly unavailable (serve only valid, unexpired cached values).
 - Do not put secrets in **environment variables** when avoidable: they are inherited by child processes and appear in crash dumps and `/proc`. Files on a memory-backed volume or SDK fetch are better.
 - **Per-environment, per-service** secrets. A shared "prod DB password" used by ten services cannot be rotated or attributed.
 
@@ -39,14 +39,12 @@ Design points:
 
 Rotation fails when the consumer and the provider switch at different times. Use **two valid credentials** during overlap:
 
-```text
-t0  credential A active
-t1  create credential B at provider (both valid)
-t2  publish B to secrets manager as current; A as previous
-t3  consumers reload, start using B (wait > max cache TTL + deploy time)
-t4  verify no usage of A (provider logs / last-used)
-t5  revoke A
-```
+1. Start with credential A active.
+2. Create B at the provider while A remains valid.
+3. Publish B as current and mark A as previous.
+4. Reload consumers, including connection pools. Allow for cache and deployment delays.
+5. Check provider records for any remaining use of A.
+6. Revoke A and verify successful requests with B.
 
 The same pattern applies to JWT signing keys (JWKS with two keys), webhook signing secrets (send signatures with both), API Keys (multiple active keys per client), and TLS trust bundles (publish new CA before issuing from it).
 
@@ -56,7 +54,7 @@ Rotation that has never run is a rotation that will fail during an incident. Aut
 
 | Use | Issuer | Lifetime | Rotation |
 |---|---|---|---|
-| Public web endpoints | Public CA via ACME | ≤ 90 days, trending to 47 | Automatic (cert-manager, managed LB certs) |
+| Public web endpoints | Public CA via ACME | Issuer policy | Automatic (cert-manager, managed LB certs) |
 | Internal mTLS | Private CA / mesh CA / SPIRE | Hours | Continuous, automatic |
 | Code / artifact signing | Dedicated signing keys in HSM, or keyless (Sigstore) | Varies | Key ceremony; transparency logs |
 | Client devices | Device CA | Months | Re-enrolment flow |
@@ -70,22 +68,22 @@ Rotation that has never run is a rotation that will fail during an incident. Aut
 A trust boundary is any point where data or control crosses between components with different privilege. Draw them explicitly in a design (threat modelling, e.g. STRIDE):
 
 ```mermaid
-flowchart LR
+flowchart TB
   subgraph Internet[Untrusted]
-    U[Users / bots]
+    U["Users / bots"]
   end
   subgraph Edge[Edge zone]
-    CDN[CDN / WAF] --> GW[API Gateway]
+    CDN["CDN / WAF"] --> GW[API Gateway]
   end
   subgraph App[Application zone]
     S1[Services]
   end
   subgraph Data[Data zone]
     DB[(Databases)]
-    KMS[KMS / Secrets]
+    KMS["KMS / Secrets"]
   end
   subgraph Ops[Operator zone]
-    OPS[Admin consoles, CI/CD]
+    OPS["Admin consoles, CI/CD"]
   end
   U --> CDN
   GW --> S1
@@ -109,6 +107,4 @@ At every arrow ask: is the caller authenticated, is input validated, is the chan
 - Secret manager outage at deploy time blocks all new pods → cache, regional replicas, startup grace.
 - Rotation job rotates the credential but a long-lived connection pool still uses the old one → re-establish connections or keep overlap long enough.
 - Same secret used across environments → staging compromise equals production compromise.
-- Secrets printed in error messages or debug logs → structured logging with redaction (see [Structured Logs, Correlation and Sampling](../04-logs-metrics-and-tracing/02-structured-logs-correlation-and-sampling.md)).
-
-[Previous section: Envelope Encryption, Key Hierarchy and Rotation](02-envelope-encryption-key-hierarchy-and-rotation.md) · [Return to the entrance of this chapter](README.md) · [Next section: Data Classification, Tokenization and Masking](04-data-classification-tokenization-and-masking.md)
+- Secrets printed in error messages or debug logs → structured logging with redaction (see [Structured Logs, Correlation and Sampling](../04-logs-metrics-and-tracing/02-structured-logs-correlation-and-sampling.md#5-retention-cost-and-privacy)).

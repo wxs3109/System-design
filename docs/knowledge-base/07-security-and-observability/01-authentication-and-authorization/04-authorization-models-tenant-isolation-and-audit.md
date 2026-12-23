@@ -2,7 +2,7 @@
 
 ## 1. What problem this solves
 
-Authentication tells you the caller is `user-42`. Authorization must answer `can(user-42, "export", report-991)?` — fast, consistently, for every API, and with a record of the answer. Most real data breaches in APIs are authorization bugs, not crypto failures: OWASP API Security Top 10 (2023) lists Broken Object Level Authorization (API1) and Broken Function Level Authorization (API5).
+Authentication tells you the caller is `user-42`. Authorization must answer `can(user-42, "export", report-991)?` — fast, consistently, for every API, and with a record of the answer. Check both the requested function and the specific object.
 
 ## 2. Models
 
@@ -15,9 +15,9 @@ Authentication tells you the caller is `user-42`. Authorization must answer `can
 
 Real systems combine them: RBAC for coarse functions ("billing admin"), ReBAC for document sharing, ABAC conditions for tenant and data classification.
 
-```text
+```pseudocode
 allow if
-  principal.tenant == resource.tenant                         # ABAC: isolation
+  verified_tenant == resource.tenant                         # ABAC: isolation
   and has_relation(principal, "editor", resource.folder)      # ReBAC: sharing
   and action in role_permissions(principal.role)              # RBAC: function
   and (resource.classification != "restricted" or principal.mfa_age < 15m)
@@ -26,15 +26,16 @@ allow if
 ## 3. Where the decision runs
 
 ```mermaid
-flowchart LR
-  C[Client] --> G[Gateway<br/>authn + coarse scope check]
-  G --> S[Service<br/>PEP: enforces]
-  S -- "can(sub, action, resource)?" --> P[Policy Decision Point<br/>OPA / Cedar / Zanzibar-style]
-  P --> R[(Relationships<br/>and attributes)]
-  S --> D[(Data store<br/>tenant filter / RLS)]
+flowchart TB
+  C[Client] --> G["Gateway<br/>authn + coarse scope check"]
+  G --> S["Service<br/>PEP: enforces"]
+  S -->|check| P[Policy decision point]
+  P -->|allow or deny| S
+  P --> R[("Relationships<br/>and attributes")]
+  S -->|"load metadata, then data if allowed"| D[("Data store<br/>tenant filter / RLS")]
 ```
 
-- **Policy Enforcement Point (PEP)** sits in the service that owns the resource — only it knows the resource's tenant and owner after loading it.
+- **Policy Enforcement Point (PEP)** sits in the service that owns the resource. It loads the resource's metadata using the verified tenant ID and resource ID, asks the PDP to check the action against attributes such as tenant and owner, and reads the content only if allowed.
 - **Policy Decision Point (PDP)** can be a library (embedded OPA, Cedar) for low latency or a central service for shared relationship data. Central PDPs must be treated as tier-0: cache decisions briefly, replicate per region, define Fail Closed behaviour.
 - **Policy as code**: policies versioned, reviewed and tested like code; decisions logged with the policy version.
 
@@ -47,7 +48,7 @@ Removing a user from a folder and then adding a secret document must not let the
 - Default deny; permissions granted to roles, roles to groups, groups to users.
 - Separate **read**, **write**, **admin** and **export** — export (bulk data out) is a different risk than read.
 - **Just-in-time elevation** for operators: request, approve, time-boxed grant, automatically expires, fully audited ("break-glass" for emergencies with extra alerting).
-- Service identities get only the routes they call (see the policy example in [Service-to-Service Identity and mTLS](03-service-to-service-identity-and-mtls.md)).
+- Service identities get only the routes they call (see the policy example in [Service-to-Service Identity and mTLS](03-service-to-service-identity-and-mtls.md#6-policy-between-services)).
 - Periodic **access review**: list who has what, remove unused grants (use last-used telemetry).
 
 ## 5. Tenant isolation
@@ -58,15 +59,15 @@ Multi-tenant isolation is an authorization property enforced at several layers s
 |---|---|---|
 | Identity | Tenant ID in Token, resolved at login | Wrong-tenant session |
 | API | Every resource lookup keyed by `(tenant_id, id)`, never `id` alone | IDOR / BOLA |
-| Data | Row-Level Security, per-tenant schema/database, per-tenant encryption key | Missing `WHERE tenant_id` in one query |
+| Data | Enforced row-level security or isolated databases with scoped credentials | Missing `WHERE tenant_id` in one query |
 | Cache | Tenant in every cache key | Cross-tenant cache poisoning |
 | Async | Tenant in every message and job; worker re-checks | Jobs processing with wrong context |
 | Search / analytics | Tenant filter enforced by index alias or separate index | Aggregations leaking counts |
 | Resources | Quotas per tenant | Noisy neighbour (availability isolation) |
 
-Isolation levels (pool → bridge → silo) trade cost for blast radius; the full discussion is in the [Multi-tenant data platform](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/README.md) case. Per-tenant keys connect to [Envelope Encryption and Key Rotation](../02-encryption-and-key-management/02-envelope-encryption-key-hierarchy-and-rotation.md): deleting a tenant's key renders its data unreadable (crypto-shredding).
+Isolation levels (pool → bridge → silo) trade cost for blast radius; the full discussion is in the [Multi-tenant data platform](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/06-multi-tenancy-and-permission-isolation.md#logical-versus-physical-isolation) case. Per-tenant keys connect to [Envelope Encryption and Key Rotation](../02-encryption-and-key-management/02-envelope-encryption-key-hierarchy-and-rotation.md#5-crypto-shredding): erasure requires eliminating all usable key copies and plaintext copies.
 
-**Test it**: automated cross-tenant tests that log in as tenant A and request every resource ID of tenant B must return 404 (not 403, to avoid confirming existence).
+**Test isolation:** use fixtures from two tenants and verify that cross-tenant access is denied. If the API hides resource existence, return the same response as for a missing resource.
 
 ## 6. Audit logs
 
@@ -105,5 +106,3 @@ Properties:
 | Stale permission caches | Revoked user still has access minutes later | Short TTL, invalidation on change, consistency tokens |
 | PDP outage | All requests denied or all allowed | Local cached policies, regional PDP, explicit per-action fail mode |
 | Support tools bypass checks | Insider access, untraceable | Same PDP, JIT elevation, audit, customer notification |
-
-[Previous section: Service-to-Service Identity and mTLS](03-service-to-service-identity-and-mtls.md) · [Return to the entrance of this chapter](README.md) · [Next section: Case Study and Design Checklist](05-case-study-and-design-checklist.md)

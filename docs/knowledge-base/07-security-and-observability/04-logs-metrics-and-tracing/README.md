@@ -10,7 +10,7 @@ Answers in this chapter:
 - Distributed tracing, W3C Trace Context propagation across sync and async boundaries, and OpenTelemetry;
 - How these pieces form a pipeline and a diagnosis workflow.
 
-## Chapter Navigation
+## Topics
 
 1. [Signals: What Logs, Metrics and Traces Answer](01-signals-what-logs-metrics-and-traces-answer.md)
 2. [Structured Logs, Correlation and Sampling](02-structured-logs-correlation-and-sampling.md)
@@ -19,7 +19,7 @@ Answers in this chapter:
 
 The design of a metrics storage system itself (time-series database, ingestion, downsampling) is a separate case: [Metrics monitoring](../../06-case-design/01-common-basic-system/10-metrics-monitoring/README.md). How latency should be measured (percentiles, coordinated omission) is in [Metrics definition and correct measurement](../../02-core-concepts/02-latency-throughput-and-tail-latency/01-metrics-definition-and-correct-measurement.md).
 
-## One minute judgment method
+## Quick design questions
 
 1. For the system's main user journeys, can you tell **right now** whether they are working? (metrics)
 2. When one is broken, can you tell **where** in the call graph? (traces)
@@ -37,7 +37,7 @@ The design of a metrics storage system itself (time-series database, ingestion, 
 | Traces | Cost grows with volume × spans, controlled by **sampling** | Causality across services, latency breakdown | Sampling misses rare cases unless tail-based |
 | Profiles | Low overhead continuous sampling | CPU/memory hot spots per code line | Not request-scoped by default |
 
-## A principle
+## Key principle
 
 Instrument at **boundaries** (inbound request, outbound call, queue produce/consume, database query) with a common context, and let the pipeline decide sampling and retention. Telemetry is a data product with consumers, schemas, a budget and an owner.
 

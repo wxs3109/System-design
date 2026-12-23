@@ -1,4 +1,4 @@
-# Capacity estimation and SLO
+# Feed capacity estimates and service objectives
 
 ## Why estimate first?
 
@@ -71,11 +71,11 @@ $$
 10^8 \times 1\text{ KB} = 100\text{ GB/day}
 $$
 
-Approximately 36.5 TB of raw data per year, excluding replicas and indexes.
+At that size, a year needs about 36.5 TB, including the assumed row and index overhead but excluding replicas.
 
 ### FeedItem
 
-Assuming that FeedItem only saves ID, time, version of concern and necessary row overhead, about 64 B:
+Assume each FeedItem takes about 64 bytes for IDs, timestamps, follow and mode metadata, and row overhead:
 
 $$
 2 \times 10^{10} \times 64\text{ B} \approx 1.28\text{ TB/day}
@@ -87,11 +87,11 @@ $$
 1.28\text{ TB/day} \times 30 \approx 38\text{ TB}
 $$
 
-About 115 TB after using 3 replicas. Older FeedItems can expire; Post and Author Timelines still preserve content facts and author history.
+About 115 TB with three copies total. Older FeedItems can expire; Post and Author Timelines still preserve content facts and author history.
 
 ### Follow
 
-Assuming that each registered user follows an average of 200 people, there are about 200 billion relationships in total. Both the Follow fact record and the Followers reverse index will become primary storage, so they must be sharded and support lifecycle management and Reconciliation (difference checking and repair).
+Assuming that each registered user follows an average of 200 people, there are about 200 billion relationships in total. Both the Follow fact record and the Followers reverse index will become primary storage, so they must be sharded and support lifecycle management and Reconciliation.
 
 ## SLOs and consistency goals
 
@@ -99,13 +99,13 @@ Assuming that each registered user follows an average of 200 people, there are a
 |---|---|
 | GET /feed availability | 99.95% |
 | GET /feed delay | P95 < 200 ms, P99 < 500 ms |
-| Regular Author FeedItem Freshness (data visibility delay) | 99% visible within 10 seconds, 99.9% visible within 60 seconds |
-| Celebrity Account new posts Freshness | 99% entered within 5 seconds Author Timeline |
+| Regular Author FeedItem Freshness | 99% visible within 10 seconds, 99.9% visible within 60 seconds |
+| READ post freshness | 99% visible on the author timeline within 5 seconds |
 | Deletion is invisible | 99% effective within 5 seconds |
-| Invisible when disabled | 99% effective within 5 seconds |
+| Posts hidden after unfollow | 99% effective within 5 seconds |
 | Data persistence | Confirmed Post and Follow will not be lost due to single machine failure |
 
-Normal author distribution uses Eventual Consistency. The success of the posting interface means that the Post and subsequent tasks have been reliably saved, but it does not mean that all fans have received the FeedItem simultaneously.
+WRITE distribution is eventually consistent. A successful post commits the post and its outbox record, not the fan-out job or every follower’s FeedItem.
 
 Priority is given to deleting posts and unfollowing them to ensure their invisibility; even if the derived index is not physically cleaned, the homepage will be filtered according to the current Post and Follow status when assembling it.
 
@@ -113,10 +113,10 @@ Priority is given to deleting posts and unfollowing them to ensure their invisib
 
 | Numbers | Corresponding design decisions |
 |---|---|
-| About 200,000 peak Feed QPS | FeedItem single-shard read, cache, read-only copy |
+| About 200,000 peak Feed QPS | FeedItem single-shard read, cache, read replica |
 | Approximately 700,000 peak FeedItem writes/s | Queue, batch, and sharding rate limits |
-| Celebrity Account hundreds of millions of fans | Fan-out on Read |
+| Celebrity Account hundreds of millions of followers | Fan-out on Read |
 | FeedItem ~1.28 TB per day | Limited retention, sharding and lifecycle cleanup |
 | 5~10 seconds Freshness target | Asynchronous is acceptable, but end-to-end latency must be monitored |
 
-[Return to the eighth edition directory](README.md)
+[Back to the version guide](README.md)

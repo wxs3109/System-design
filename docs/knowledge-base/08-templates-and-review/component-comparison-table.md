@@ -1,19 +1,19 @@
 # Component comparison table
 
-Supplement it line by line during subsequent study, and do not replace the design reasons with product names.
+Choose a component only when its benefit justifies its failure modes and operating cost.
 
-| Capabilities | Problems solved | Key choices | Main costs | Typical cases |
-|---|---|---|---|---|
-| Cache | Reduce latency and backend pressure | Local/distributed, update strategy | Invalidation and consistency | Feed, Hot Data |
-| CDN | Distribute static or media content nearby | Origin Fetch, Cache Key, expiration | Stale data and costs | YouTube, Map Tile |
-| Replication | Availability, durability and read scaling | Synchronous/asynchronous, topology | Latency and consistency | Database, object storage |
-| Sharding | Split capacity and throughput pressure | Sharding keys, routing, migration | Cross-shard operations | Feed, S3 metadata |
-| Message Queue | Decoupling and buffering traffic bursts | Delivery Semantics, ordering, retries | Repeating and Backlog | Notifications, transcoding |
-| Load Balancer | Distributing requests and isolating faults | L4/L7, Health Check | Status and single points of risk | All online services |
-| Search Index | Supports full-text and complex retrieval | Index structure, Refresh Interval | Write Amplification and Eventual Consistency | Search, log |
+| Mechanism | Example pressure | Decision | Cost or failure mode |
+|---|---|---|---|
+| Cache | Repeated feed reads | Local or shared, invalidation policy | Stale data, load spikes on misses |
+| CDN | Video or map tile delivery | Cache key, origin fetch, expiration | Stale content and transfer costs |
+| Replication | Database failover | Synchronous or asynchronous, placement | Write latency or replica lag |
+| Sharding | Metadata exceeds one node | Partition key, routing, migration | Skew and cross-shard work |
+| Message queue | Bursty notifications | Delivery, ordering and retries | Redelivery and backlog |
+| Load balancer | Uneven API load | Transport or application routing, health checks | Routing failures and connection state |
+| Search index | Full-text retrieval | Indexed fields, refresh interval | Write amplification and indexing lag |
 
-## Questions to be expanded
+## Questions for each choice
 
-- When should you not use this component?
-- What is its failure mode?
-- How does it scale, monitor and recover?
+- When would the simpler design still work?
+- How does this component fail and what does the caller observe?
+- Which metric triggers scaling, and how do you verify recovery?

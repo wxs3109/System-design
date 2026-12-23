@@ -1,6 +1,6 @@
 # Optional: Write ordering and orphan cleanup
 
-Deepens section 5 of the [main line](../01-pastebin-the-main-line-of-progressive-design.md).
+Review [metadata and blob ordering](../01-pastebin-the-main-line-of-progressive-design.md#5-pressure-1--separate-metadata-from-content) before this exercise.
 
 ## 1. Why no transaction
 
@@ -16,24 +16,20 @@ The first order violates the invariant. The second and third are both correct; t
 
 ## 2. The cleaner
 
-```text
-every 10 min:
-  for row in PENDING older than 1 h (index on status, created_at):
-      delete object content_key (ignore not-found)
-      delete row
-```
+1. Every ten minutes, use the `(status, created_at)` index to find `PENDING` uploads older than the one-hour grace period.
+2. Conditionally change each expired attempt from `PENDING` to `DELETED`, checking that `content_key` still matches the value seen by the scan. If activation won the race, skip it.
+3. Delete only the object for the claimed attempt. Retry incomplete cleanup from the tombstone. Reconcile late uploads against object inventory.
 
-- The 1 h grace exceeds the longest possible create (1 MB upload with retries), so the cleaner never races an in-flight create. If it did, the final conditional `PENDING → ACTIVE` update fails and the API returns an error — still no half-visible paste.
-- Deleting the object before the row means a crash between them leaves a `PENDING` row pointing to nothing, which the next run retries.
+A grace period reduces races; the conditional transition prevents a cleaner from deleting an active blob.
 
 ## 3. Idempotent retry
 
-The idempotency record maps `(owner_or_ip, key) → id`. On retry:
+The idempotency record maps `(caller_id, key) → id`. On retry:
 
 - row `ACTIVE` → return `201` with the same id;
-- row `PENDING` and young → re-upload the blob under the same `content_key` (PUT of identical bytes is idempotent) and retry the conditional activation;
-- no row → treat as new.
+- row `PENDING` and young → re-upload the blob under the same `content_key` (PUT of identical bytes is idempotent) and activate only if the row is still `PENDING` with that `content_key`;
+- expired or deleted attempt → return its recorded outcome while the idempotency key is retained. Start a new attempt only with a new key.
 
 ## 4. Checksums
 
-Store `sha256` in metadata at commit; verify when reading from object storage into the content cache. It detects a wrong-key bug, not storage corruption (the object store already checks its own integrity).
+Verify the stored digest when loading an object into the cache. A mismatch detects incorrect bytes, including a wrong object or data corruption, but does not identify the cause.

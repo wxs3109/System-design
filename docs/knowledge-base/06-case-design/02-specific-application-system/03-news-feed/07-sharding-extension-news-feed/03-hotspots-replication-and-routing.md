@@ -4,13 +4,17 @@
 
 The client does not know the physical shard directly. The logical key is first mapped to a large number of virtual buckets, and then the shard map points to the physical shard:
 
-```text
-logical key → virtual bucket → physical shard group
+```mermaid
+flowchart LR
+  n0["logical key"]
+  n1["virtual bucket"]
+  n2["physical shard group"]
+  n0 --> n1 --> n2
 ```
 
 Move some buckets when expanding to avoid re-hashing all data.
 
-## Hotspot type
+## Types of hotspots
 
 ### Hot Post
 
@@ -18,22 +22,22 @@ A large number of homepages read the same post_id. Post text uses local cache, R
 
 ### Hot Followers
 
-Followers of Celebrity Account are split by Bucket. However, 06 has made its new Post use READ, and usually no longer scans all fans for Fan-out.
+Partition large follower lists into buckets. Authors in READ mode avoid scanning the full list on each new post.
 
 ### Hot Author Timeline
 
-Celebrity Account’s Timeline is read on a large number of front pages. Use Cache, Read Replica, and Request Coalescing, but authoritative ordering still comes from the persistent Timeline.
+Many followers read the same author timeline. Cache recent entries, coalesce misses and use replicas within the lag budget. Keep the persistent timeline as the ordering reference.
 
 ### Hot FeedItem Users
 
 The FeedItem partition of a small number of high-profile users is more read- and write-heavy. Use time bucket, read replica and head cache; they cannot be easily separated by random salt, otherwise the home page will have to be fully fan-in every time.
 
-## Copy
+## Replication
 
-Each shard group has master nodes and replicas. Replicas are used for high availability and read scaling, but replication latency must be factored into feed freshness (data visibility latency) monitoring.
+Each shard group has one primary and its replicas. Replicas are used for high availability and read scaling, but replication latency must be factored into feed freshness monitoring.
 
-## Routing failed
+## Handling stale routes
 
 Shard Router caches shard map with version number. Refresh map after receiving MOVED / stale-route; cannot retry old shards indefinitely. Use the last known persistent map in the event of a control plane failure to avoid random routing.
 
-[Return to the seventh edition directory](README.md)
+[Back to the version guide](README.md)

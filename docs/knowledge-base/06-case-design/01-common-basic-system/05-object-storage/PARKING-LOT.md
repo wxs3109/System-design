@@ -1,4 +1,4 @@
-# Object Storage：Parking Lot
+# Object Storage: Parking Lot
 
 The following topics are not required for completion of this case. Reopen only when real demand or measurement bottlenecks arise.
 
@@ -32,7 +32,7 @@ Versioning protects against logical errors and does not automatically improve ph
 
 Reopening conditions: The goal changes from storage kernel learning to real multi-tenant products.
 
-Then redesign IAM/ACL, Bucket Policy, Signed URL, KMS Envelope Encryption, Key Rotation, Secret Isolation, Auditing and Revocation Propagation. The core path only retains the Tenant Namespace, authorized authorization boundaries after authentication, and data and does not enter the ordinary log.
+Then redesign IAM/ACL, Bucket Policy, Signed URL, KMS Envelope Encryption, Key Rotation, Secret Isolation, Auditing and Revocation Propagation. The core path scopes keys to the tenant namespace, checks authorization after authentication and keeps object data out of ordinary logs.
 
 ## 4. Lifecycle, hot and cold layers and archiving products
 
@@ -45,7 +45,7 @@ Then redesign:
 - Lifecycle Rule conflicts, Version / Tombstone and failed retries.
 - Cross-media layout migration and capacity procurement.
 
-For the first time, you only learn "layout version migration" and do not expand the complete storage level matrix.
+First verify that a layout change preserves the current version and keeps old readers safe.
 
 ## 5. Small object Packing and storage engine details
 
@@ -72,11 +72,4 @@ These requirements change the core data model and should be changed to File Syst
 
 ## 8. Reopening rules
 
-The Parking Lot theme will enter the main design line only if it meets the following conditions:
-
-1. Real requirements, fault models or measurement bottlenecks occur.
-2. It changes the architecture, invariants, dominant capacity, fault semantics, or call contract.
-3. Can explain the specific scenario in which it will fail if you don’t do it.
-4. Set new completion standards and stopping points for it.
-
-Otherwise, the Parking Lot status remains.
+Name a new requirement, failure or measured bottleneck. Explain where the current design fails and which guarantee or capacity limit changes. Define a test that would show the extension is sufficient.

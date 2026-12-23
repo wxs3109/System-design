@@ -1,185 +1,121 @@
-#Fan-out and Aggregation
+# Fan-out and Aggregation
 
-Fan-out distributes one input to multiple independent targets; Aggregation combines results from multiple sources into one output. The two often appear together, but not necessarily at the same time: notification broadcast only has Fan-out, and searching multiple data sources and merging the results contains both Fan-out and Aggregation.
+Fan-out sends one input to many targets. Aggregation combines results from several sources. A notification broadcast needs distribution but not necessarily aggregation. A federated search does both.
 
-It is not a "two-way query index" for Follow data. `(follower_id, followee_id)` and the inverted index just allow the same relationship to support "who I follow" and "who follows me"; it only enters Fan-out when a Post, notification or query needs to be split among many recipients or sources.
+An index that supports “who follows me?” and “whom do I follow?” is not itself fan-out. Fan-out starts when the system uses those relationships to distribute a post or query several authors.
 
-This article discusses reusable cross-component links. Why Wide Fan-out amplifies Tail Latency, see [Tail Latency and Fan-out Amplification](../../02-core-concepts/02-latency-throughput-and-tail-latency/04-tail-latency-and-fan-out.md); for the delivery contract of Queue, see [Task Queue and Publish and Subscribe](../../04-Infrastructure-Components/06-task-queues-and-pub-sub/); the complete data model and API of News Feed belong to [Case Design](../../06-case-design/02-specific-application-system/03-news-feed/).
+## Deciding where to do the work
 
-## Problem to be solved
+Start with an indexed query or a few bounded parallel calls. Add distribution jobs when a write cannot wait for every recipient, or materialize a view when the slowest read branch dominates [tail latency](../../02-core-concepts/02-latency-throughput-and-tail-latency/04-tail-latency-and-fan-out.md). Consider the largest audience and busiest tenant, not just the average.
 
-There are two types of common requirements:
+### Fan-out on write
 
-- **One-to-many distribution**: One Post, notification or configuration change affects many recipients;
-- **Many-to-one read**: One request requires candidates to be fetched from multiple sources, followed by deduplication, sorting and paging.
-
-The design goal is not to eliminate Amplification, but to decide whether to do the work at write time or read time, and set boundaries for Amplification. The Source of Truth, the Receiver relationship, and the Derived Result must be separated: the Derived Copy should be able to be reconstructed from the Source of Truth if it is lost.
-
-## Start with the simplest solution
-
-If there are few receivers, it is usually enough to directly call several downstreams synchronously; if there are few sources, one request for parallel reading and then merging is also enough. Full mode is introduced when the following signals occur:
-
-- The number of recipients of a single write may reach thousands or more, and the API cannot be made to wait for all branches;
-- Reading accesses a large number of sources, and P99 is dominated by the slowest branch;
-- Some objects have a much higher than average number of recipients, forming Celebrity Author or Hot Tenant;
-- Branches will fail partially and need to be retried, completed and checked independently;
-- The derived results must be completed within a certain freshness and can be reconstructed in batches.
-
-## Three stable topologies
-
-### Fan-out on Write
-
-```text
-Writer -> Authority Store -> Distribution Job -> Queue -> Workers -> Recipient Views
+```mermaid
+flowchart TD
+  P[Post and distribution intent] -->|start job| J[Enumerate recipients]
+  R[Follow relationships] -->|target set| J
+  J -->|bounded batches| Q[Queue]
+  Q --> W[Workers]
+  W -->|insert reference| A[Feed A]
+  W -->|insert reference| B[Feed B]
+  W -->|insert reference| C[Feed C]
 ```
 
-After the Source Object is submitted, the Distribution Job enumerates the receivers and writes the object reference to the Derived View of each receiver. Reads only need to access their own View, so they are fast and stable; the cost is Write Amplification, extra storage and distribution latency.
+Commit the post and a recoverable distribution intent together. A job enumerates recipients and sends bounded batches to workers. Each worker writes a reference into each recipient's view. Reads are cheap, but each post multiplies writes and takes time to reach everyone. This works best with frequent reads and reasonably bounded audiences.
 
-Suitable for: There are far more reads than writes, the receiving relationship is relatively stable, and the number of receivers for most objects has an upper bound.
+### Fan-out on read
 
-Not suitable: A single object may reach tens of millions of recipients in an instant, or the recipient relationship changes quickly and must be reflected immediately.
-
-### Fan-out on Read
-
-```text
-Reader -> Aggregator -> Source A
-                     -> Source B
-                     -> Source C
-                <- sorted candidates
-          <- deduplicate + rank + page
+```mermaid
+sequenceDiagram
+  participant R as Reader
+  participant G as Aggregator
+  participant A as Source A
+  participant B as Source B
+  R->>G: Request page
+  par Query A
+    G->>A: Fetch candidates
+    A-->>G: Sorted items
+  and Query B
+    G->>B: Fetch candidates
+    B-->>G: Sorted items
+  end
+  G-->>R: Ranked page
 ```
 
-When reading, find relevant sources, read candidates from each source in parallel, and then merge them. Writes are cheap, and relationship changes are reflected faster; the cost is Read Amplification, Tail Latency, and Aggregation CPU.
+The aggregator selects relevant sources, reads them in parallel, then merges the candidates. Writes are cheap and relationship changes can be reflected at query time. The price is more reads, aggregation CPU and exposure to slow branches. Bound the number of sources and the time spent waiting.
 
-Good for when each query involves a small number of sources, there are many writes but few reads, or the results must be calculated in real time based on the latest relationships.
+### Hybrid distribution
 
-Not suitable for: A read needs to query hundreds or thousands of sources, or all sources must succeed before returning.
+For a [news feed](../../06-case-design/02-specific-application-system/03-news-feed/README.md), merge the reader's precomputed feed with recent posts fetched from a small set of high-reach authors. Deduplicate and rank the combined candidates before returning a page.
 
-### Hybrid
+Classify authors by distribution cost, freshness target and read budget, not a universal follower count. During a switch, define a version or time boundary for each path. Overlap safely, deduplicate by post ID and remove old entries only after verifying coverage.
 
-Ordinary objects use Fan-out on Write, extremely large objects are kept in the source view, and a small number of special sources are merged through Fan-out on Read when reading:
+## Components and state ownership
 
-```text
-read result = materialized recipient view + a small set of large-source candidates
-```
-
-Hybrid is not about simply “doing both.” It must be clear how objects are classified, when they are switched, how omissions and duplications are avoided during the switch, and when old derived data is cleaned up. Classification thresholds should be derived from the expected effort of a distribution, freshness SLO, number of read sources, and cost, rather than reciting a fixed number of followers.
-
-## Participating components and state owners
-
-| State or component | What is responsible for | What is not responsible for |
+| Component | Responsibilities | Not responsible for |
 |---|---|---|
-| Authority Store | Saves a Post, Notice, or other original fact | No guarantee that all derived copies have been updated |
-| Relationship/Target Store | Answers to whom it should be distributed to or read from currently | Does not save the business object body |
-| Distribution Job | Records the objects, scopes, cursors, and status of a distribution | Does not become an authoritative business fact |
-| Queue / Dispatcher | Batching (breaking large tasks into multiple bounded batches), Rate Limiting and scheduling retries | There is no guarantee that receiver side effects will only occur once |
-| Worker | Idempotently writes a batch of derived items | Does not determine whether the business object is valid |
-| Recipient/Source View | Saves a reconstructable read view | Should not be the only fact copy |
-| Aggregator | Limit parallelism, candidate selection, deduplication, sorting and paging | Do not own raw facts long term |
+| Authoritative post store | Own original posts and versions | Proving every feed is current |
+| Relationship store | Identify eligible targets or sources | Storing the post body |
+| Distribution job | Track scope, cursor and batch status | Creating original posts |
+| Dispatcher and [queue](../../04-Infrastructure-Components/06-task-queues-and-pub-sub/README.md) | Schedule bounded batches and retries | Guaranteeing unique business effects |
+| Worker | Apply idempotent updates | Deciding whether the original post exists |
+| Recipient view | Serve reconstructible items | Owning authoritative facts |
+| Aggregator | Limit concurrency, filter, merge and paginate | Maintaining original objects |
 
-Fan-out on Write usually only passes the object ID, target range and version in the queue, and does not copy the main text. Derived views can save the smallest snapshot required for rendering, or they can save only object references; the former is faster to read but more complex to update and delete, and the latter relies more on Authoritative Read.
+Messages can carry just the object ID, version and target range. A small rendering snapshot saves a lookup, but creates extra copies that must be updated or deleted. A reference costs another read but reduces that maintenance burden.
 
-## Success Semantics
+## Completion and partial results
 
-Fan-out on Write has at least three different "successes":
+Distinguish the post commit, acceptance of the distribution job and visibility in a recipient's feed. A creation API can confirm the first two without waiting for the third. A separate objective might require 99.9% of eligible recipients to see the post within 30 seconds. Measure actual coverage, not merely queue acceptance.
 
-1. The authoritative object has been submitted;
-2. The distribution task has been reliably accepted;
-3. The target recipient's derived view has reached the required freshness.
+A billing summary might require every source. Recommendations may permit a partial result if a minimum number of sources respond by the deadline. Mark incomplete results and define whether late branches can contribute to a later page.
 
-APIs that create objects typically only need to commit the first two items and should not wait for all recipients to finish writing. If the product promises "visible to 99.9% of recipients within 30 seconds of release", this is an independent SLO for the distribution link and needs to be verified with target coverage and oldest task age.
+## Batching and capacity limits
 
-The aggregation of Fan-out on Read also needs to define completion conditions first:
-
-- Must wait for all sources, otherwise the entire request fails;
-- Reach the minimum number of successful sources to return partial results;
-- Return existing results when the overall deadline is reached, and mark the results as possibly incomplete.
-
-Different queries cannot share an ambiguous "best effort". Billing summaries may be required to be complete, and testimonials often accept partial results.
-
-## Batching, Rate Limiting and Hotspot
-
-Don't create an indivisible task for an object with millions of recipients. Distribution Job saves a stable range or Cursor and divides the receiver into Batch with an upper limit of size; the Worker only processes one Batch at a time. This action is called **Batching**. In this way, only a small range of failures can be redone, and fair scheduling can be done between Hotspot (a single object or tenant traffic concentration) and ordinary traffic.
-
-The rough amplification relationship is:
+Persist a stable target snapshot or enumeration cursor and split the work into bounded batches. Retry a failed batch instead of restarting a distribution to millions of recipients. Limit batch size and concurrency per object, tenant and worker pool so one popular post cannot monopolize capacity.
 
 $$
-\text{Derived write rate} \approx \text{Object write rate} \times \text{Average number of targets}
+\text{Derived writes per second} \approx \text{Posts per second} \times \text{Mean recipients per post}
 $$
 
 $$
-\text{Source read rate} \approx \text{Aggregation request rate} \times \text{Number of sources per query}
+\text{Source reads per second} \approx \text{Queries per second} \times \text{Mean sources per query}
 $$
 
-The average value is not enough for capacity design. It also depends on the P95/P99 and maximum value of the target number distribution. You should limit respectively: Batch Size, single-object concurrency, single-tenant concurrency, global Worker concurrency, and the number of sources that Aggregator can access simultaneously.
+These estimates exclude retries and extra pages. Check p95, p99 and maximum audience size too. A single enormous audience can miss its freshness target even when average throughput fits.
 
-## Aggregation, Sort and Pagination Contract
+## Stable sorting and pagination
 
-The aggregator requests candidates from each source in the same stable order, such as `(event_time, item_id)`. `item_id` is responsible for breaking ties with equal times. After aggregation, deduplicate by business object ID or determined deduplication key, and then get the results of this page.
+Ask each source for the same order, such as descending `(event_time, item_id)`. The ID breaks ties. Filter unauthorized items, deduplicate by business ID, then select the page.
 
-The next page cursor must at least express the stable sorting boundary of the previous page; if the progress of each source is different, it is also necessary to save the continuation position of each source, or use a server-side query snapshot. Don't use page numbers plus offset to pretend that cross-source results are stable: new data insertions, source timeouts, and retries can all cause duplicates or skipped items.
+Preserve the last emitted sort boundary. If sources progress independently, keep their continuation positions and any unconsumed candidates, or use a server-side snapshot. An offset alone can skip or repeat items after inserts, timeouts or retries. See [primary keys and schemas](../../03-data-and-storage/02-data-model-primary-key-and-schema/README.md) and [index and query paths](../../03-data-and-storage/04-index-and-query-path/README.md).
 
-The specific sorting algorithm is not specified here. For the design of data primary keys, cursors and query paths, see [Data Model, Primary Keys and Schema](../../03-data-and-storage/02-data-model-primary-key-and-schema/) and [Index and Query Path](../../03-data-and-storage/04-index-and-query-path/).
+## Recovering missing or duplicate items
 
-## Partial failure and recovery
-
-| Failure Scenario | Visible Performance | Recovery Method |
+| Failure | Observable symptom | Recovery |
 |---|---|---|
-| The distribution task is repeated | The same derived item is written multiple times | Use "receiver + object + version" as idempotent identity |
-| Worker crashes midway | A batch of receivers is partially completed | Rerun the batch; completed items are safely overwritten or ignored |
-| A single target continues to fail | The overall task cannot be cleared | Isolate the bad target, record the failure range, and make up for it later |
-| Queue Backlog continues to grow | Derived View is getting older and older | Limit entry, expand the parallel part, catch up by priority |
-| Relationships change during distribution | New follows or unfollows are interleaved with old tasks | Define filtering by event time, task snapshot, or on read |
-| A read source times out | Aggregation results are slow or incomplete | Branch deadlines, partial results, caching or rollbacks |
-| Aggregation request retry | Source is read again | Use stable cursors and deterministic deduplication |
-| Derived View corrupted | Individual users are missing one or more items | Rebuilt and verified from Source of Truth and relationship snapshots |
+| Duplicate batch | Repeated feed entries | Upsert by recipient and object; reject stale versions |
+| Worker crash | Only some recipients updated | Replay the batch idempotently |
+| Persistent target error | Job never finishes | Isolate failed targets and retry after repair |
+| Backlog growth | Feeds become stale | Throttle, prioritize and add capacity where parallelism permits |
+| Relationship change | Former followers still see entries | Apply the stated relationship and access rules at read time |
+| Source timeout | Incomplete or slow page | Enforce branch deadlines and the partial-result policy |
+| Corrupted view | Missing or extra items | Rebuild from authoritative objects and relationship history |
 
-Unfollows, withdrawals, and permission changes cannot be fixed naturally by future distribution alone. If the old derived items are still there, necessary visibility verification should be done when reading; high-risk content also needs to be actively deleted. The business rules should clarify whether "only future objects will be affected after the relationship is changed", or whether "historical content will also be immediately invisible".
+Define whether an unfollow affects only future posts or also removes historical entries. Deletion and permission revocation may require immediate access checks as well as asynchronous cleanup. Future distribution alone cannot remove an old copy.
 
-## Rebuild and verify
+### Proving coverage after a rebuild
 
-Recoverable links preserve at least: authoritative objects, interpretable receiving relationships or event history, distribution task status, and the origin identity of derived items. Common verification methods include:
+For a fixed target set, count each recipient once as completed, failed or pending. Those counts must sum to the intended target count. Compare actual IDs and versions against the expected set as well: totals alone can hide substitutions.
 
-- Sampling comparisons of target sets calculated from authoritative inputs with actual derivatives;
-- Count the distribution target number, success number, failure number and pending number to see if they are closed;
-- Monitor the age of the oldest task, number of goals completed per minute and progress of hot objects;
-- Provide controlled reconstruction of individual objects, recipients or time ranges;
-- Write a new version or Shadow View of the reconstruction result first, and then execute read cutover after verification.
+Track oldest pending age, recipients completed per minute and progress for hot objects. Rebuild a separate view for an object, recipient or time range. Validate it before switching reads. If the inputs cannot reproduce the view, protect it as an independent data asset.
 
-If a derived view cannot be regenerated from authoritative facts, it is not a normal cache but another data asset that must be protected independently.
+## Example applications and interview questions
 
-## Trade-off and selection table
+Chat and notifications distribute events to inboxes or devices. Search merges ranked candidates from partitions. Configuration rollouts distribute changes in batches and track coverage. Avoid this machinery when one indexed query or local transaction meets the requirement.
 
-| Dimensions | Fan-out on Write | Fan-out on Read | Hybrid |
-|---|---|---|---|
-| Writing cost | High, amplified with the number of targets | Low | High for ordinary objects, low for extreme objects |
-| Read latency | Low and relatively stable | Rise with number of sources and slowest branch | Medium |
-| Storage | Multiple derived copies | Source view is the main | Both coexist |
-| Relationship changes | Need to compensate or filter when reading | Easily reflect the latest relationships | Rules are more complex |
-| Hotspot | Celebrity Author leads to extreme Write Amplification | Highly focused users lead to extreme Read Amplification | Limit two extreme loads respectively |
-| Operation and maintenance complexity | Distribution, completion, reconstruction | Aggregation, deadline, paging | At the highest level, switching semantics must be maintained |
-
-## When not to use it
-
-- With only a few fixed downstream, synchronous calls already meet latency and reliability goals;
-- The receiver can be retrieved with an indexed database query at request time, without forking a copy;
-- The business must update a small number of records in the same database in an atomic transaction;
-- Derived data cannot define reconstruction sources and consistency verification;
-- In order to pursue "real-time", put infinite wide fan-out into the user synchronization path.
-
-## Which cases are reused?
-
-- [News Feed](../../06-case-design/02-specific-application-system/03-news-feed/): Normal author uses Fan-out on Write, Celebrity Author merges when reading;
-- Chat/Notifications: One event is distributed to multiple inboxes or devices;
-- Search and federated query: select candidates from multiple indexes or partitions and then aggregate;
-- Batch configuration release: Push to a large number of targets through multiple batches and track coverage.
-
-## Interview Checklist
-
-1. Where are the authoritative facts, receiving relationships, and derived views?
-2. Why choose Fan-out on Write, Fan-out on Read or Hybrid?
-3. What is the upper bound of fan-out for a single object or request, and how to deal with extreme distributions?
-4. When the API returns success, to what stage has the distribution been completed?
-5. How to recover from local branch failures, duplications, relationship changes and backlogs?
-6. Does aggregation allow partial results? How are deadline and stable paging defined?
-7. How to reconstruct the derived results and prove that there are no missing items or duplications?
+1. Which facts, relationships and derived copies does the system own?
+2. Should a popular author incur extra writes or extra reads? What sets the threshold?
+3. What is guaranteed at API response time and what remains pending?
+4. Can a partial result be returned without corrupting pagination?
+5. How can a repair prove that no recipients were omitted or counted twice?

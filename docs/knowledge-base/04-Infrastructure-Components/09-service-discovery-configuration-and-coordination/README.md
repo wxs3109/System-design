@@ -2,9 +2,9 @@
 
 Service instances come and go, runtime configuration changes, and small amounts of control state require coordination among processes. Service registries, configuration stores, and coordination stores provide external contracts for these problems, but they are neither business databases nor task queues.
 
-This article discusses application-visible capabilities such as registration, reads, watches, compare-and-set, and leases. For the correctness principles behind consensus, distributed locks, and leases, see [Core Concepts](../../02-core-concepts/). A lease is temporary ownership with an expiration that must be renewed.
+This article discusses application-visible capabilities such as registration, reads, watches, compare-and-set, and leases. For the correctness principles behind consensus, distributed locks, and leases, see [Core Concepts](../../02-core-concepts/README.md). A lease is temporary ownership with an expiration that must be renewed.
 
-## 1. Three Immediate Problems
+## Discovery, configuration and coordination compared
 
 | Capability | Question it answers | Typical data |
 |---|---|---|
@@ -14,7 +14,7 @@ This article discusses application-visible capabilities such as registration, re
 
 One product may provide all three, but the application must distinguish their semantics. Putting service addresses, orders, and large files into one coordination store makes capacity and failure responsibility unmanageable.
 
-## 2. Black-Box Contract of Service Discovery
+## Black-Box Contract of Service Discovery
 
 A typical process registers an instance endpoint, lets callers or proxies query healthy endpoints, and removes an endpoint after the instance exits or its lease expires.
 
@@ -29,7 +29,7 @@ The design must verify:
 
 “Registered” does not mean “able to process requests correctly.” Readiness should mean that the instance has everything needed to accept traffic.
 
-## 3. Black-Box Contract of a Configuration Service
+## Black-Box Contract of a Configuration Service
 
 A configuration service commonly provides reads by key or namespace, versions, and watch or polling updates. The application must define:
 
@@ -45,7 +45,7 @@ Dynamic configuration does not mean “the change takes effect everywhere simult
 
 Passwords, keys, and certificates should use dedicated secret- or key-management capabilities. The ability of a regular configuration service to store strings does not make it a suitable secret store.
 
-## 4. What a Coordination Store Provides
+## What a Coordination Store Provides
 
 | Capability | Application use | Scope that must be verified |
 |---|---|---|
@@ -55,9 +55,9 @@ Passwords, keys, and certificates should use dedicated secret- or key-management
 | Revision / version | Determine the version of observed data | Whether versioning is global, per key, or within a transaction |
 | Ephemeral entry | Remove a temporary node after its session ends | Deletion timing and reconnection semantics |
 
-These capabilities help with leader election, membership, and control-plane coordination, but the application must still handle unknown timeout outcomes, client pauses, and an old lease holder that continues running after expiration. Protecting external resources usually also requires a fencing token. See [Concurrency Control and Distributed Transactions](../../02-core-concepts/09-concurrency-control-and-distributed-transactions/) for the principles.
+These capabilities help with leader election, membership, and control-plane coordination, but the application must still handle unknown timeout outcomes, client pauses, and an old lease holder that continues running after expiration. Protecting external resources usually also requires a fencing token. See [locks, leases and fencing](../../02-core-concepts/09-concurrency-control-and-distributed-transactions/02-optimistic-lock-pessimistic-lock-and-lease.md).
 
-## 5. Suitable and Unsuitable Data
+## Suitable and Unsuitable Data
 
 Suitable data includes:
 
@@ -76,7 +76,7 @@ Unsuitable data includes:
 
 Coordination systems are usually optimized for small control state. Object size, total key count, write QPS, and watch fan-out should all be bounded.
 
-## 6. A Watch Is Not an Infallible Callback
+## Recovering missed watch notifications
 
 A client may disconnect, fall behind, or restart, and a server may compact old history. A watch requires answers to:
 
@@ -89,7 +89,7 @@ A client may disconnect, fall behind, or restart, and a server may compact old h
 
 A watch tells the application that “something may have changed”; it does not replace validation of business state.
 
-## 7. Key Configuration and Capacity
+## Sizing and protecting the control plane
 
 | Dimension | What to examine |
 |---|---|
@@ -104,7 +104,9 @@ A watch tells the application that “something may have changed”; it does not
 
 Specific limits must be taken from the selected product and deployment mode; they cannot be inferred as universal numbers from the underlying consensus protocol.
 
-## 8. What Callers Observe During Failures
+## Control-plane failures, recovery and safe ownership
+
+A cached endpoint can keep traffic moving during an outage. A cached lease cannot establish that a process still owns a resource. Decide separately which stale information is safe to use.
 
 ### Registry or Configuration Service Unavailable
 
@@ -122,7 +124,7 @@ The client observes changes late, or must list all state again after old history
 
 The system may degrade broadly and simultaneously. It needs schema validation, canaries, pinned versions, rapid rollback, and change auditing.
 
-## 9. Product Forms as Navigation Only
+## Comparing discovery and coordination services
 
 | Product or platform | Common role | Verify first |
 |---|---|---|
@@ -134,13 +136,13 @@ The system may degrade broadly and simultaneously. It needs schema validation, c
 
 They are not interchangeable. Select from the required contract, existing platform, and team responsibilities.
 
-## 10. Case Study: Scheduler Worker Ownership
+## How workers and resources fence stale schedulers
 
-Multiple scheduler instances need to decide which one owns a partition. A coordination store can hold the assignment, owner, lease, and epoch. A worker validates the epoch when receiving a task and rejects commands from a stale scheduler.
+Multiple [job scheduler](../../06-case-design/01-common-basic-system/06-job-scheduler/README.md) instances need to decide which one owns a partition. A coordination store can hold the assignment, owner, lease, and epoch. A worker validates the epoch when receiving a task and rejects commands from a stale scheduler. The protected resource must also reject stale writes from tasks already in flight.
 
-The coordination system does not prove that a job completed successfully and does not store the entire job payload. Task state, idempotency, and recovery belong to the application and to [Long-Running Task Submission and Execution in General Design Patterns](../../05-general-design-patterns/04-long-running-task-submission-and-execution/).
+The coordination store records ownership, not the entire payload or proof of completion. See [long-running task submission and execution](../../05-general-design-patterns/04-long-running-task-submission-and-execution/README.md).
 
-## 11. Remaining Application Responsibilities
+## Remaining Application Responsibilities
 
 - Define configuration schemas, defaults, and version-coexistence rules.
 - Distinguish liveness, readiness, and business health.
@@ -150,7 +152,7 @@ The coordination system does not prove that a job completed successfully and doe
 - Restrict write permissions and audit changes.
 - Do not expand the coordination system into a database, queue, or file store.
 
-## 12. Checklist
+## Checklist
 
 - [ ] Separated service discovery, dynamic configuration, and coordination use cases.
 - [ ] Defined upper bounds for propagation of new values and removal of failed endpoints.
@@ -158,7 +160,7 @@ The coordination system does not prove that a job completed successfully and doe
 - [ ] Prevented an old holder from damaging external resources after its lease expires.
 - [ ] Bounded key count, object size, write rate, and watch count.
 - [ ] Defined data-plane behavior while the control plane is unavailable.
-- [ ] Did not carelessly substitute ordinary configuration capabilities for secret storage.
-- [ ] Did not expand into implementation of consensus, lock, or lease algorithms.
+- [ ] Kept secrets in an appropriate dedicated store.
+- [ ] Verified that the protected resource enforces fencing.
 
 [Back to this chapter's contents](../README.md)

@@ -4,11 +4,11 @@
 
 Whether it can be finally displayed requires a combination of judgment:
 
-- Post visibility；
+- Post visibility;
 - Whether the author's account is protected;
 - Follow relationship;
 - Block and Mute;
-- Reply policy；
+- Reply policy;
 - Post and Media moderation_state;
 - Age, regional and legal restrictions;
 - Whether Post/Media has been deleted.
@@ -47,7 +47,7 @@ The fact transaction to delete Post is completed first:
 
 - After the original Post is deleted, all Reposts will no longer be able to display the original content.
 - Quote cards are not available, but the Quote author's own text is retained per product rules.
-- Notifications and search results need to receive deletion events synchronously.
+- Notification and search services consume deletion events asynchronously. Both must check visibility before displaying content, even while cleanup is pending.
 
 ## Protected account
 
@@ -62,4 +62,4 @@ Only show posts to approved followers. Media URLs cannot be made permanently pub
 
 The Report Store saves the reporter, target, reason, time, evidence citations, and disposition status. Audit operations go into an immutable audit log, recording who changed visibility when and according to what policy.
 
-[Return to the ninth edition directory](README.md)
+[Back to the version guide](README.md)

@@ -1,9 +1,5 @@
 # Ticket Booking: Progressive Design Mainline
 
-This article is the only must-read knowledge path of this case. Each evolution answers:
-
-> Pressure or failure → Why the current solution fails → Minimum new mechanism → Guarantee obtained → Cost and boundary
-
 ## 1. Requirements and scope
 
 Clarify first:
@@ -22,7 +18,7 @@ Clarify first:
 | Reads | 2M users refreshing seat map every few seconds | ~1M QPS on one event | Availability must come from a cache / read model and CDN; the inventory DB cannot serve it |
 | Uncontrolled holds | Everyone clicks at T+0 | ~100k hold attempts/s, mostly on the best few thousand seats | Contention, not throughput, is the problem; admission control is required |
 | Core write capacity | One event's inventory on one shard; a conditional update ~1–2 ms, a few thousand/s per shard | ~2,000–5,000 seat updates/s | Admit buyers at a rate the shard sustains with headroom |
-| Admission | 2,000 buyers/min, each ~3 min to select and pay | ~6,000 in selection at a time; 20,000 orders in ~10–20 min allowing for failures | Queue drains in minutes; seats sell out before most of the queue is reached, so the waiting room should show position and "likely sold out" early |
+| Admission | 2,000 buyers/min × 3 min in selection | About 6,000 concurrent buyers; 20,000 orders in 10–20 min at 50–100% conversion | Two million arrivals would take 1,000 minutes to admit. Stop admission on sellout and notify the remaining queue. |
 | Holds pending | ~6,000 active holds × 2.5 seats | ~15,000 seats held at once | Hold expiry must return seats quickly (30 s) or the show looks sold out while seats are idle |
 
 Key insight to say aloud: the inventory core handles only thousands of writes/s per event; the design's job is to make sure only that much reaches it. Note that 2,000 admissions/min is only ~35 buyers/s, i.e. ~100–200 seat writes/s including retries on taken seats, far below the shard ceiling. The rate is set by how fast the seats can usefully be sold (20,000 orders in 10–20 min) and by keeping hold contention low, not by raw write capacity; that headroom is what lets a failover or retry burst be absorbed.
@@ -61,7 +57,9 @@ Make the check and the write one atomic statement:
 
 ```sql
 UPDATE seat_inventory
-SET state = 'HELD', hold_id = :h, hold_expires_at = now() + interval '5 minutes', version = version + 1
+SET state = 'HELD', hold_id = :h,
+    hold_expires_at = now() + interval '5 minutes',
+    version = version + 1
 WHERE event_id = :e AND seat_id IN (:s1, :s2, :s3)
   AND (state = 'AVAILABLE' OR (state = 'HELD' AND hold_expires_at <= now()));
 -- succeed only if affected rows = 3, otherwise roll back the transaction
@@ -69,7 +67,15 @@ WHERE event_id = :e AND seat_id IN (:s1, :s2, :s3)
 
 - Multi-seat holds are all-or-nothing in one transaction on one shard (all seats of an event live together).
 - Once a hold expires, another buyer can reserve the seat without waiting for cleanup. A late payment [cannot authorize ticket issuance under the expired hold](README.md#5-core-invariants), even if no one else has claimed the seat.
-- For GA: `UPDATE ga_inventory SET held = held + :n WHERE event_id=:e AND section_id=:s AND held + sold + :n <= total`.
+
+For general admission, reserve a quantity with one conditional write. Require a positive quantity and one affected row; persist the hold identity and expiry in the same transaction.
+
+```sql
+UPDATE ga_inventory
+SET held = held + :n
+WHERE event_id = :e AND section_id = :s
+  AND :n > 0 AND held + sold + :n <= total;
+```
 
 Alternatives:
 
@@ -117,6 +123,7 @@ stateDiagram-v2
     PaymentUnknown --> Paid: query or webhook says success
     PaymentUnknown --> PaymentFailed: query says no charge
     PaymentFailed --> PendingPayment: retry within hold
+    PaymentFailed --> Expired: hold expired
     PendingPayment --> Expired: hold TTL passed
     Paid --> Confirmed: all seats secured conditionally
     Paid --> RefundPending: cannot secure all seats
@@ -125,12 +132,12 @@ stateDiagram-v2
     Issued --> Cancelled: refund policy
 ```
 
-Rules:
+### Payment attempts and seat ownership
 
 - `order_id` is created before calling the provider. Each payment **attempt** gets a key derived from it (`order_id:attempt_n`), stored on the order before the call. A double click or a timeout retry reuses the current attempt's key, so the provider charges at most once (invariant 4). A new attempt number is allowed only after the previous attempt is definitively `PaymentFailed` (declined); reusing the old key would just replay the cached decline, and a new key while the old outcome is unknown risks a double charge.
 - Prefer **authorize then capture**: authorize the card, convert hold → `SOLD`, then capture. If the seat conversion fails, void the authorization. If capture times out, keep the seats assigned and query the original attempt. Release them only on definitive failure; never issue on authorization alone.
 - On timeout, the order goes to `PaymentUnknown`, the buyer sees "processing", and a worker queries the provider by idempotency key. Never charge again blindly.
-- **Expiry race:** in one inventory transaction check the order's buyer, hold ID and unexpired deadline against the database clock for every seat. An expired hold never authorizes a sale. A late success may still complete **only** if a fresh conditional acquisition of the exact set succeeds under section 5. If another buyer holds even one seat or has bought it, roll back the whole acquisition and void the authorization or automatically refund a capture. On replay, seats already sold to this order count as success, not a reason to refund.
+- **Expiry race:** in one inventory transaction check the order's buyer, hold ID and unexpired deadline against the database clock for every seat. An expired hold never authorizes a sale. A late success may still complete **only** if a fresh conditional acquisition of the exact set succeeds under [section 5](01-ticket-booking-progressive-design-mainline.md#5-pressure-concurrent-buyers-on-the-same-seat). If another buyer holds even one seat or has bought it, roll back the whole acquisition and void the authorization or automatically refund a capture. On replay, seats already sold to this order count as success, not a reason to refund.
 - A short **grace extension** while payment is in flight makes this rare: the extension is a conditional update on the seat rows themselves (`hold_id=:h AND hold_expires_at > now()` → push `hold_expires_at` by, say, 2 minutes), because the seat row, not the order, is what the takeover condition reads.
 - The order DB writes state changes and an outbox row in one transaction; the event bus publishes `OrderConfirmed` for ticket issuance and the read model. See [Reliable Event Publishing Path](../../../05-general-design-patterns/03-reliable-event-publishing-path/README.md).
 - **Reconciliation** runs continuously: compare provider settlement reports with orders. Any captured payment without `Confirmed`/`Refunded` is a defect to fix (invariant 5). See [DLQ, Replay, Reconciliation and Verification](../../../02-core-concepts/06-idempotency-retry-and-deduplication/04-dlq-replay-reconciliation-and-verification.md).
@@ -207,7 +214,7 @@ See [Bulkhead, Circuit Breaker and Graceful Degradation](../../../02-core-concep
 
 - Shard inventory by `event_id`: every hold is single-shard; ~100,000 events spread evenly.
 - A hot event cannot be split across shards without losing single-transaction multi-seat holds; instead give it a dedicated shard (pre-provisioned before the on-sale) and protect it with the waiting room.
-- Orders are sharded by `user_id`, so the per-account purchase limit (section 10) is a single-shard conditional count; with `order_id` sharding that check would be cross-shard. Alternatively keep a `(event_id, user_id) → seats bought` limit row in the event's inventory shard and update it in the same transaction as the hold, which also stops one account from holding more than the limit. The hold → order link is the only cross-service step, handled by the saga.
+- Orders are sharded by `user_id`, so the per-account purchase limit ([section 10](01-ticket-booking-progressive-design-mainline.md#10-pressure-bots-and-scalpers)) is a single-shard conditional count; with `order_id` sharding that check would be cross-shard. Alternatively keep a `(event_id, user_id) → seats bought` limit row in the event's inventory shard and update it in the same transaction as the hold, which also stops one account from holding more than the limit. The hold → order link is the only cross-service step, handled by the saga.
 
 ## 13. Trade-offs and where to stop
 

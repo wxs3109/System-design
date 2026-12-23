@@ -1,12 +1,12 @@
-# Object Storage: Progressive design mainline
+# Object Storage: Progressive design
 
-This article is the only thread of knowledge in this case. Each evolution answers:
+For each change, explain:
 
 > Pressure or failure → Why the current solution fails → Minimum new mechanism → Guarantee obtained → Cost and boundary
 
-The core scenario is limited to a single Region, checked by complete Key, and the object content is immutable after being written. Application business metadata, CDN and cross-region disaster recovery are not included in this main line.
+Use one region and address objects by their full keys. Versions are immutable. Application metadata, CDN caching and cross-region recovery are separate concerns.
 
-## 1. Fix the contract first: Object is a submitted Version, not a file on a certain disk.
+## 1. An object is a committed version
 
 The minimum operation is:
 
@@ -20,16 +20,16 @@ LIST(bucket, prefix, continuationToken?)
 
 - Each PUT creates an immutable Version; overwriting with the same name only changes the Current Version.
 - GET reads the Current Version; Version ID is used to identify content and conditional operations. The core does not commit to user-readable retention periods for historical Versions.
-- DELETE releases Tombstone so that normal GET no longer returns the old Version.
+- DELETE publishes a tombstone so that normal GET no longer returns the old Version.
 - PUT Timeout means the result is unknown; retry with the same `requestId` within the deduplication window to converge.
 - Conditional write compares Current Version / ETag and rejects on conflict instead of silent Last-write-wins.
 - A page of LIST has a clear sequence and continuation token, but cross-page global Snapshot is not provided by default.
 
-The primary invariant is: only the submitted Manifest in the authoritative Metadata defines a visible Object Version; scattered Chunks themselves do not constitute an Object.
+The primary invariant is: only the committed manifest in the authoritative Metadata defines a visible Object Version; scattered Chunks themselves do not constitute an Object.
 
-## 2. Single node: First open Key → Bytes
+## 2. A single-node object server
 
-### pressure
+### Pressure
 
 The caller needs to save bytes by Key much larger than a normal database row and perform a whole object or Range Read.
 
@@ -37,34 +37,34 @@ The caller needs to save bytes by Key much larger than a normal database row and
 
 ```mermaid
 flowchart LR
-    Client --> Server[Object Server]
-    Server --> Meta[(Metadata)]
-    Server --> Disk[(Object Bytes)]
+    Client --> Server["Object Server"]
+    Server --> Meta[("Metadata")]
+    Server --> Disk[("Object Bytes")]
 ```
 
-The Object Server verifies the Bucket/Key and size limit, writes Bytes to disk in a streaming manner, saves `key → version + location + size + checksum`, GET and press Location to stream back. Business queries, permission owners, and processing status are still in the application database; the object store only owns the Object Namespace and content.
+The object server validates the bucket, key and size limit, streams the bytes to disk and records `key → version + location + size + checksum`. On `GET`, it streams the bytes back from the recorded location. The application database still owns business metadata, permissions and processing status. The object store owns the namespace and content.
 
 The object content cannot be modified in place. If only the second half is changed, a new Version is also created; this prevents readers from observing mixed bytes in the write and provides stable content identity for validation, replication, and caching.
 
 ### Why is the current solution still incorrect?
 
-If you write Metadata first and then Data, the crash will leave visible objects pointing to the half-file; if you write Data first and then Metadata, the crash will leave invisible orphans. Orphans can be cleaned up, but semi-objects cannot be committed to the outside world. Therefore the next step must be to define the Commit Point.
+Publishing metadata first can leave a visible object pointing to a partial file after a crash. Writing data first can leave an invisible orphan. Orphans can be cleaned up, but readers must never see partial objects. The next step is to define the commit point.
 
-## 3. Writing will crash: Immutable Staging + Atomic Manifest Publish
+## 3. Crash-safe staging and atomic manifest publication
 
-### pressure
+### Pressure
 
-PUT may fail at any point in receiving, pinning, metadata updating, or responding. Network timeouts also prevent the caller from knowing whether the server has submitted.
+A `PUT` can fail while receiving bytes, persisting them, updating metadata or sending the response. After a timeout, the caller may not know whether the server committed the write.
 
 ### Minimal mechanism
 
-A PUT is divided into two stages:
+A PUT has two phases: **stage the bytes** (steps 1–3), then **publish the version** (steps 4–5).
 
-1. Create or restore Upload Attempt based on `requestId`.
-2. Write the content into an immutable Staging Chunk, and calculate the end-to-end Checksum during the writing process.
-3. Wait for the Chunk to meet the Durable condition required by the current solution.
-4. Publish the new Manifest atomically in the Metadata Store and set it as Current Version; this is the Commit Point.
-5. Return Version ID, Size, and Checksum.
+1. Start or resume the upload using `requestId`.
+2. Write immutable staging chunks and compute the end-to-end checksum.
+3. Wait until every chunk satisfies the durability policy.
+4. Atomically publish the manifest, update the current version and record the request outcome in the metadata store. This is the commit point.
+5. Return the version ID, size and checksum.
 
 ```mermaid
 sequenceDiagram
@@ -86,7 +86,7 @@ Crash semantics:
 | Crash location | Visible results | Recovery |
 |---|---|---|
 | Chunk not yet Durable | No new Version | Delete unfinished Staging |
-| Chunk Durable, Manifest Unreleased | No new Version | Same as `requestId` Continue to publish or recycle Orphan |
+| Chunks durable, manifest not published | No new Version | Resume with the same `requestId` or reclaim orphaned chunks |
 | Manifest published, response lost | New Version visible | Same `requestId` returns the same submission result |
 
 The `requestId` deduplication state must be in the same atomic Metadata update as the Manifest commit, otherwise retries may still result in multiple Current Versions. It must also bind Key, content Checksum / Size and condition parameters; when the same ID carries different request fingerprints, it should be rejected. Deduplication is only retained for a limited time; it cannot be automatically retried unconditionally outside the window. It can only check the Current Version and converge with the help of conditional writing or application-level unique Key.
@@ -95,33 +95,33 @@ The `requestId` deduplication state must be in the same atomic Metadata update a
 
 GET first reads the Manifest and then reads the required Chunks from the Data Store. Full GET verifies Fragment, Chunk and final Object Checksum; Range GET only verifies the Fragment/Chunk within the coverage and its identity relationship with the Manifest. Unless the complete object is additionally read, it cannot claim to have verified the entire object Checksum. If it cannot be reconstructed with a good enough Fragment, it must return explicitly corrupted/unavailable and cannot silently return error bytes.
 
-### Guarantees, Prices and Boundaries
+### Guarantees, costs and limitations
 
-- Readers only see the old Version or the complete new Version, not the half-object.
+- Readers only see the old Version or the complete new Version, never a partial object.
 - PUT Timeout keeps the result unknown, but idempotent retries can converge within the window.
 - The Metadata Store becomes a critical dependency of Commits and visibility and must be replicated and prevented from accepting writes by the old Owner.
 - Staging / Orphan increases temporary capacity and background cleanup.
 
-## 4. The number of objects and byte size exceeds that of a single machine: Metadata / Data independent sharding
+## 4. Shard metadata and object data independently
 
-### pressure
+### Pressure
 
-Assume using this case: $10^9$ Object is added every day, average 1 MB, retained for five years. Rough calculation based on $10^5$ seconds per day:
+Assume one billion new objects per day, averaging 1 MB each, retained for five years. For an order-of-magnitude throughput estimate, round 86,400 seconds to $10^5$ seconds per day:
 
 $$
 Q_{put,avg}=\frac{10^9}{10^5}=10{,}000/s
 $$
 
-The peak value is about 30,000 PUT/s; if the read-write ratio is 10:1, the peak GET value is about 300,000/s. Five years of logical data:
+The peak value is about 30,000 PUT/s; if the read/write ratio is 10:1, the peak GET value is about 300,000/s. Five years of logical data:
 
 $$
-D_{logical}=10^9\times1\ 	ext{MB}\times365\times5\approx1.825\ 	ext{EB}
+D_{logical}=10^9\times1\,\text{MB}\times365\times5\approx1.825\,\text{EB}
 $$
 
 If the metadata of each Object Version is about 1 KB, the metadata in five years will be about:
 
 $$
-M_{logical}=10^9\times1\ 	ext{KB}\times365\times5\approx1.825\ 	ext{PB}
+M_{logical}=10^9\times1\,\text{KB}\times365\times5\approx1.825\,\text{PB}
 $$
 
 Metadata is much smaller than object bytes, but it is responsible for PUT Commit, GET check, conditional update and LIST. It cannot use the same sharding and storage layout as EB-level data. The 1 MB average also masks small objects: for the same 1 PB, a 1 KB Object will generate about a trillion pieces of metadata, while a 1 GB Object will only have about a million pieces.
@@ -129,13 +129,13 @@ Metadata is much smaller than object bytes, but it is responsible for PUT Commit
 ### Minimal mechanism
 
 ```mermaid
-flowchart LR
-    Client --> G[Stateless Object Gateway]
-    G --> M1[Metadata Shard 1]
-    G --> MN[Metadata Shard N]
-    G --> D1[Storage Node 1]
-    G --> DK[Storage Node K]
-    P[Placement Control Plane] -.generation.-> G
+flowchart TB
+    Client --> G["Stateless Object Gateway"]
+    G --> M1["Metadata Shard 1"]
+    G --> MN["Metadata Shard N"]
+    G --> D1["Storage Node 1"]
+    G --> DK["Storage Node K"]
+    P["Placement Control Plane"] -.generation.-> G
 ```
 
 - Object Identity is mapped to Metadata Logical Shard according to the normalized `tenant + bucket + key` ordered range; hotspots or extremely large Ranges can continue to be split, and the single Key version and Tombstone remain in a consistency domain.
@@ -144,26 +144,26 @@ flowchart LR
 - LIST is merged and paged along the ordered Namespace Range; Continuation Token carries at least the last Key and routing/cursor information. Each page adheres to the declared concurrent change semantics, but multiple pages across Shard do not freeze the entire Namespace by default.
 - Dynamic Range Split handles ordinary prefix hotspots in isolation from requests; a single Hot Key still has only one Metadata Owner, and the data read traffic of a single Hot Object still requires caching/CDN or controlled replication.
 
-### Network and Dominance Bottlenecks
+### Network capacity and bottlenecks
 
 Average PUT Payload is about:
 
 $$
-BW_{put,avg}=10{,}000/s\times1\ 	ext{MB}=10\ 	ext{GB/s}
+BW_{put,avg}=10{,}000/s\times1\,\text{MB}=10\,\text{GB/s}
 $$
 
-If the peak GET payload is still 1 MB on average, it is about $300\ ext{GB/s}$. The network must budget for Client Data, internal redundant writes, repair, and migration separately, and cannot only calculate API Request/s.
+If the peak GET payload is still 1 MB on average, it is about $300\,\text{GB/s}$. The network must budget for Client Data, internal redundant writes, repair, and migration separately, and cannot only calculate API Request/s.
 
-### Guarantees, Prices and Boundaries
+### Guarantees, costs and limitations
 
 - Namespace QPS / Object Count and Data Capacity / Throughput can be independently scaled horizontally.
 - Manifest allows the data location to change while the Object Key remains stable.
 - Cross-Metadata Shard transactions with strong Snapshot LIST are not in core contract.
 - Routing, Placement, rebalancing and hotspots become new issues; the fixed number of nodes must be determined by bucketed Workload stress testing.
 
-## 5. Storage Node will go bad: replication across fault domains
+## 5. Replication across failure domains
 
-### pressure
+### Pressure
 
 A single disk, a single machine, a rack, or even an AZ can fail. Checksum can only find errors and cannot recover content after the only copy is lost.
 
@@ -193,7 +193,7 @@ If three copies fall on the same Failure Domain, they cannot be claimed to be re
 
 ## 6. EB-level cost: Erasure Coding and versioned layout
 
-### pressure
+### Pressure
 
 Five years of logical data is approximately 1.825 EB. The data of the three copies alone is about 5.475 EB, not including Headroom, Staging, Repair and Metadata. The long-term capacity cost of cold/large objects becomes dominant.
 
@@ -205,23 +205,23 @@ $$
 A_{EC}=\frac{k+m}{k}
 $$
 
-For example, the theoretical Data Amplification of $(8+4)$ is $1.5\times$, and the logical data in this case is approximately 2.738 EB. When 12 fragments are placed in three AZs at a rate of 4 per AZ, losing any AZ will result in the loss of 4 fragments, leaving the 8 required for reconstruction. In reality, Padding, small object packaging, Checksum, Staging, Repair Space and Headroom will be added.
+For example, the theoretical Data Amplification of $(8+4)$ is $1.5\times$, and encoding 1.825 EB of logical data requires about 2.738 EB of physical storage before overhead. When 12 fragments are placed in three AZs at a rate of 4 per AZ, losing any AZ will result in the loss of 4 fragments, leaving the 8 required for reconstruction. In reality, Padding, small object packaging, Checksum, Staging, Repair Space and Headroom will be added.
 
 - Under common MDS encoding assumptions, any $k$ intact fragments among $k+m$ fragments can reconstruct the original content; $m$ is the upper limit of the number of tolerable fragment losses, but does not automatically represent a Failure Domain guarantee.
 - Manifest record `layoutGeneration + codec + fragment locations + checksums`.
-- Degraded Read is executed when reading a missing Fragment; background Repair switches to CAS after the new Generation generates a complete layout and verification.
+- A degraded read reconstructs missing fragments from verified survivors. Background repair builds and verifies a complete new generation, then uses CAS to switch the manifest to it only if the previous generation is still current.
 - During migration, the old and new Layout can coexist, but a reader will only interpret it according to a complete Manifest Generation.
 
-### Guarantees, Prices and Boundaries
+### Guarantees, costs and limitations
 
 - EC significantly reduces long-term capacity amplification.
 - Encoding, Degraded Read and Repair consume additional CPU, network and I/O; small Objects may not be suitable for direct EC due to amplification and random I/O.
 - Selecting $k,m$, Stripe size and packaging format requires real media and Workload stress testing; the core only knows the formula and failure boundary.
 - For details on the layout evolution of three copies to EC, see [Erasure Code and Layout Evolution](./optional/optional-erasure-coding-and-layout-evolution.md).
 
-## 7. Copies also decay together: Checksum, Scrub and Repair Budget
+## 7. Checksums, scrubbing and repair budgets
 
-### pressure
+### Pressure
 
 Bit Rot, firmware bugs, software bugs, and faulty replication can lurk for a long time. If only verified on GET, all redundancy of a cold object may not be discovered to be corrupted many years later; the number of replicas alone does not justify a very low probability of loss.
 
@@ -231,7 +231,7 @@ Bit Rot, firmware bugs, software bugs, and faulty replication can lurk for a lon
 - PUT verifies the transmission, encoding and placement results before submitting; GET verifies the read content before returning.
 - Scrubber reads and verifies all Fragments on a provable cycle, instead of just checking Metadata.
 - Repair Queue is sorted by remaining redundancy, object value and fault relevance.
-- Repair rebuilds the verified good fragment to the new location, CAS switches the manifest after verification, and then delays the recycling of the old layout.
+- Repair writes reconstructed fragments to new locations, verifies them and uses CAS to publish the new manifest generation. Reclaim the old layout only after readers release it.
 - Audit / Metrics records scan coverage, Corruption, Degraded Object, Repair Age and failures.
 
 Repair must have a capacity budget. If the data to be repaired is $D_{repair}$ and it is hoped to be restored within $T_{target}$, the minimum effective repair throughput is:
@@ -240,27 +240,21 @@ $$
 BW_{repair,min}\ge\frac{D_{repair}}{T_{target}}
 $$
 
-For example, if a Failure Domain loses 10 PB and hopes to make up for it within 7 days, the average reconstruction output alone is about $16.5\ ext{GB/s}$, not counting the remaining fragments, encoding and front-end traffic. The system must retain Repair Headroom during foreground peaks.
+For example, replacing 10 PB lost in one failure domain within 7 days requires about $16.5\,\text{GB/s}$ of reconstruction output alone. Budget separately for reading surviving fragments, encoding and peak foreground traffic.
 
-### How to talk about "multiple 9s"
+### Evidence for a durability target
 
-Durability goals should be supported by evidence of:
+A replica count alone cannot establish an annual object-loss probability. Build a model from:
 
-```text
-Media and Failure Domain Failure Rate
-+ Redundant layout and associated failure assumptions
-+ Time to detect latent damage
-+ Repair Window and Repair Capacity
-+ Metadata resilience
-+ Fault injection and recovery drills
-→ Annual object loss risk model
-```
+- Device and failure-domain failure rates, including correlated failures.
+- Redundancy layout and metadata resilience.
+- Time to detect latent corruption and restore redundancy at the available repair bandwidth.
 
-It's not "there are three copies, so 11 nines." For detailed verification boundaries, see [Verification Repair and Durability Proof](./optional/optional-calibration-repair-and-durability-certification.md).
+Use fault injection and recovery drills to check the assumptions. For detailed verification boundaries, see [Data integrity, repair and durability verification](./optional/optional-calibration-repair-and-durability-certification.md).
 
 ## 8. TB-level objects: Multipart, Range and Cleanup
 
-### pressure
+### Pressure
 
 When uploading a terabyte-level Object through a single connection, if the network is interrupted, it will be retransmitted from the beginning, and Gateway cannot put all the content into memory. Large object reads often only require a certain Range.
 
@@ -278,7 +272,7 @@ Multipart solves transmission recovery and parallel throughput without changing 
 
 ## 9. Deletion and GC: Invisible does not mean erased
 
-### pressure
+### Pressure
 
 Deleting the Fragment directly may cause a race condition with the Manifest, Repair or old Version being read; and only writing the Tombstone will cause the physical space to grow infinitely.
 
@@ -290,28 +284,28 @@ Deleting the Fragment directly may cause a race condition with the Manifest, Rep
 - Reader fixes a manifest generation within a bounded deadline and holds a Pin/Read Lease; layout switching or deletion will not allow it to read two generations of fragments.
 - If the physical recovery fails, you can try again, but you cannot reverse the Tombstone to disappear.
 
-Tombstone, recovery window end, all replica wipes, and external Cache / Replica purges are different completion points. The core only designs the first two types of states within a single Region Storage; complete compliance deletion enters the Parking Lot.
+Tombstone, recovery window end, all replica wipes, and external Cache / Replica purges are different completion points. The core only designs the first two types of states within a single Region Storage; complete compliance deletion enters the [Parking Lot](PARKING-LOT.md).
 
-## 10. Closure: Final structure and mechanism responsibility
+## 10. Final architecture and responsibilities
 
 ```mermaid
-flowchart LR
-    Client --> G[Object Gateways]
-    G --> M[Replicated Metadata Shards]
-    G --> D[Storage Node Fleet]
-    P[Placement Control Plane] -.versioned layout.-> G
-    M --> R[Scrub / Repair / GC]
+flowchart TB
+    Client --> G["Object Gateways"]
+    G --> M["Replicated Metadata Shards"]
+    G --> D["Storage Node Fleet"]
+    P["Placement Control Plane"] -.versioned layout.-> G
+    M --> R["Scrub / Repair / GC"]
     R --> D
 ```
 
 | Mechanism | What pressure is introduced | What is not responsible for |
 |---|---|---|
-| Immutable Chunk + Manifest | Collapse and Semi-Object | Cross-Object Transactions |
+| Immutable Chunk + Manifest | Crashes and partial objects | Cross-Object Transactions |
 | Request ID + Conditional PUT | Timeout retry and concurrency coverage | Permanent Exactly-once |
 | Metadata / Data Sharding | Object Count, EB and Bandwidth | Single Hot Object Delivery |
 | Replication | Node/AZ Failure | Automatically Prove Yearly Durability |
 | Erasure Coding | Exabytes of Redundancy Cost | Free Degraded Read/Repair |
-| Checksum + Scrub + Repair | Silent damage and latent failures | Authoritative error content generated by repairing software bugs |
+| Checksum + Scrub + Repair | Silent damage and latent failures | Correcting wrong content that a software bug committed as authoritative |
 | Multipart + Atomic Complete | Large object transfer failure | Part-level business visibility |
 | Tombstone + Safe GC | Tombstone and physical recycling race | Global cache and compliance erasure |
 
@@ -330,4 +324,4 @@ Minimal validation only covers core promises:
 
 Minimum indicators include PUT / GET / HEAD / LIST results and delays, object size distribution, logical / physical bytes, Metadata QPS, Data / Replication / Repair bandwidth, Checksum Failure, Degraded Object, Scrub Coverage Age, Repair Backlog / Age, Staging / Orphan Bytes, each Failure Domain Capacity and hotspot Key.
 
-After completing [Review and Exercise](02-object-storage-review-and-practice.md), you can explain Commit, sharding, redundancy, Repair, Multipart and GC in a closed-book manner. Optional: [Calibration, repair and durability certification](optional/optional-calibration-repair-and-durability-certification.md) and [Erasure coding and layout evolution](optional/optional-erasure-coding-and-layout-evolution.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.
+After completing [Review and Exercise](02-object-storage-review-and-practice.md), you can explain Commit, sharding, redundancy, Repair, Multipart and GC in a closed-book manner. Optional: [Data integrity, repair and durability verification](optional/optional-calibration-repair-and-durability-certification.md) and [Erasure coding and layout evolution](optional/optional-erasure-coding-and-layout-evolution.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.

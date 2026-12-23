@@ -6,47 +6,21 @@ Alerting directly on "error rate > 0.1%" for a 99.9% SLO pages on every short bl
 
 ## 2. Burn rate
 
-```text
-burn rate = observed error rate / (1 - SLO)
-```
+Divide the observed bad-event fraction by the allowed bad-event fraction, $1 - \mathrm{SLO}$, using fractions rather than percentages for the formula.
 
-For a 99.9% SLO (budget 0.1%): an error rate of 0.1% is burn rate 1 (budget lasts exactly the window); 1.44% error rate is burn rate 14.4 (a 30-day budget gone in about 2 days).
-
-Time to exhaust the budget = window / burn rate.
+For a 99.9% SLO the allowance is 0.1%. An error rate of 0.1% burns at 1x. An error rate of 1.44% burns at 14.4x. With constant traffic, a full 30-day budget and a sustained rate, the equivalent time to spend that budget is $30 / 14.4$ days, just over two days. This is not a forecast of when earlier failures will age out of a rolling window.
 
 ## 3. Multi-window, multi-burn-rate alerts
 
-The approach from the Google SRE Workbook ("Alerting on SLOs"):
+For a 30-day objective, evaluate each row independently. **Both conditions in the same row must hold.** The last column is the approximate share spent over the long window at the threshold, assuming uniform traffic.
 
-| Severity | Burn rate | Long window | Short window | Budget consumed when it fires |
-|---|---|---|---|---|
-| Page | 14.4 | 1 h | 5 min | 2% |
-| Page | 6 | 6 h | 30 min | 5% |
-| Ticket | 1 | 3 days | 6 h | 10% |
+| Action | Long-window burn | AND short-window burn | Budget share |
+|---|---|---|---|
+| Page: fast burn | 1-hour burn > 14.4x | 5-minute burn > 14.4x | 2% |
+| Page: medium burn | 6-hour burn > 6x | 30-minute burn > 6x | 5% |
+| Ticket: slow burn | 3-day burn > 1x | 6-hour burn > 1x | 10% |
 
-An alert fires only if **both** windows exceed the burn rate:
-
-```text
-alert: CheckoutBudgetBurnFast
-  error_ratio[1h] > 14.4 * 0.001
-  and error_ratio[5m] > 14.4 * 0.001
-```
-
-- The **long window** ensures enough budget is actually being burned (precision, fewer false alarms).
-- The **short window** (≈1/12 of the long one) makes the alert reset quickly after recovery and confirms the problem is still happening.
-
-```mermaid
-flowchart LR
-  E[Error ratio time series] --> L1{1h > 14.4x?}
-  E --> S1{5m > 14.4x?}
-  L1 & S1 --> P1[Page: fast burn]
-  E --> L2{6h > 6x?}
-  E --> S2{30m > 6x?}
-  L2 & S2 --> P2[Page: medium burn]
-  E --> L3{3d > 1x?}
-  E --> S3{6h > 1x?}
-  L3 & S3 --> T[Ticket: slow burn]
-```
+For example, the fast page for a 99.9% objective requires both the one-hour and five-minute bad-event ratios to exceed 1.44%. The long window filters brief spikes. The short window confirms that the problem is still active and helps the alert clear after recovery. Group overlapping alerts for the same incident.
 
 ### Low-traffic services
 
@@ -54,16 +28,16 @@ With few requests, one failure is a large ratio. Options: generate synthetic tra
 
 ### Latency SLOs
 
-Same mechanics, with "bad events" = requests slower than threshold. Use the SLO's ratio form, not raw percentile thresholds.
+For a success-within-deadline objective, count failed, timed-out and late requests as bad events. Use the SLO's ratio form, not raw percentile thresholds.
 
 ## 4. Case: SLOs for a ride-hailing dispatch platform
 
-Context: rider requests a trip; dispatch matches a driver; location updates flow continuously. See [Ride dispatch](../../06-case-design/02-specific-application-system/10-ride-dispatch/README.md).
+Context: rider requests a trip; dispatch matches a driver; location updates flow continuously. Optional design prompt: [Ride dispatch](../../06-case-design/02-specific-application-system/10-ride-dispatch/README.md).
 
 | Journey | SLI | SLO (28 days) | Measured at |
 |---|---|---|---|
-| Request a ride | Ride request API succeeds (non-5xx, non-timeout) | 99.95% | Edge |
-| Request a ride latency | Request acknowledged < 800 ms | 99% | Edge |
+| Request a ride | Valid ride request is accepted | 99.95% | Edge |
+| Request a ride latency | Valid request succeeds within 800 ms | 99% | Edge |
 | Match | Request gets a match decision (matched or "no drivers") within 30 s | 99.5% | Dispatch event stream |
 | Driver location freshness | Rider map shows driver location < 5 s old | 99% of samples | Client telemetry |
 | Fare correctness | Final fare equals recomputed fare from trip events | 99.99% | Daily reconciliation |
@@ -75,11 +49,11 @@ Decisions:
 - Alerts: multi-burn-rate per city cell (a single city outage should page even if global numbers look fine).
 - Error budget policy: dispatch algorithm changes ship only via city-level canary; budget below 25% for a city freezes algorithm experiments there.
 - SLA to enterprise customers (business travel accounts): 99.9% monthly ride request availability, with credits.
-- "Match" is a **business-quality** SLI: "no drivers available" is a valid outcome, but a timeout is not; a sudden rise in "no drivers" is a separate symptom alert because it may mean the location pipeline is stale, not that the city is empty.
+- The match decision SLI measures **timeliness**, not match quality: "no drivers available" is a valid outcome, but a timeout is not; a sudden rise in "no drivers" is a separate symptom alert because it may mean the location pipeline is stale, not that the city is empty.
 
 ## 5. Common mistakes
 
-| Presentation | Missing question | Should be added |
+| Claim | Missing question | What to add |
 |---|---|---|
 | "SLO is 99.99%" | Measured where, over what window, and can you afford it? | Full SLO statement, cost analysis |
 | "We alert at error rate > 1%" | Relative to which SLO, and how long? | Multi-window burn-rate alerts |
@@ -101,9 +75,7 @@ Decisions:
 
 ## 7. Review questions
 
-- Your SLO is 99.9% and a deploy causes 5% errors for 20 minutes. How much budget is gone, and when did the alert fire?
+- Assume uniform traffic, no prior errors and a 99.9% SLO over 30 days. A deployment causes 5% errors for 20 minutes. How much budget is gone, and when did the alert fire?
 - Which of your SLIs would stay green if the service returned wrong but fast answers?
 - One region of six is fully down. Does your global SLO alert? Should it?
 - Product wants to move from 99.9% to 99.99%. What would you need to change?
-
-[Previous section: SLO Targets, Error Budgets and Release Decisions](02-slo-targets-error-budgets-and-release-decisions.md) · [Return to the entrance of this chapter](README.md)

@@ -4,15 +4,17 @@ Read after the [main line](../01-web-crawler-the-main-line-of-progressive-design
 
 ## 1. Sizing back queues
 
-Keep the number of back queues on a shard at a small multiple of fetch threads (Mercator suggested about three per thread) so that every thread usually finds a ready host. Hosts not active stay on disk; when a back queue empties, the shard loads the next host from the front layer.
+Keep one logical queue per host, but load only active hosts into memory. Size the active set from measured fetch time, host delays and the target concurrency. When too few hosts are eligible, adding fetch threads alone will not help.
 
 ## 2. Next-allowed time
 
-```text
-next_allowed(host) = finish_time + max(crawl_delay(host), k × response_time, retry_after)
-```
+After a fetch finishes, wait for the longest applicable delay:
 
-With $k \approx 10$, a host that takes 2 s to respond is visited at most every 20 s. Errors multiply the delay with backoff and cap.
+- The one-second minimum and any stricter host policy.
+- The adaptive delay, $k$ times the last response time.
+- Local error backoff and any remaining server-requested retry delay.
+
+For $k=10$ and a two-second fetch, the adaptive delay is 20 seconds **after completion**. Consecutive starts are at least 22 seconds apart.
 
 ## 3. Priority selection
 

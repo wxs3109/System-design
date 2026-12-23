@@ -1,6 +1,6 @@
 # Optional: Chunking, Dedup and Block GC
 
-Deepens sections 4, 5 and 10 of the [Progressive Design Mainline](../01-file-sync-progressive-design-mainline.md).
+Review [resumable uploads](../01-file-sync-progressive-design-mainline.md#4-pressure-large-files-and-unreliable-networks), [block reuse](../01-file-sync-progressive-design-mainline.md#5-pressure-re-uploading-unchanged-content), [deletion](../01-file-sync-progressive-design-mainline.md#10-pressure-sharing-revocation-and-deletion) before this exercise.
 
 ## 1. Fixed-size versus content-defined chunking
 
@@ -8,7 +8,7 @@ Deepens sections 4, 5 and 10 of the [Progressive Design Mainline](../01-file-syn
 
 **Content-defined chunking (CDC)**: slide a rolling hash (for example Rabin fingerprint or Gear hash used by FastCDC) over the bytes and cut a boundary when the low bits of the hash match a pattern. Boundaries depend on local content, so an insertion only changes the block(s) around it. Set min/avg/max sizes (for example 1/4/16 MB) to avoid tiny or huge blocks.
 
-| | Fixed | CDC |
+| Criterion | Fixed | CDC |
 |---|---|---|
 | CPU | Hash only | Rolling hash + hash |
 | Insert in middle | Re-upload rest of file | Re-upload ~1–2 blocks |
@@ -28,7 +28,7 @@ Compressed or encrypted formats (zip, many media files) change globally on small
 Options:
 
 - **Reference counts** per block, updated on every commit and version expiry. Fast to decide, but counts must be updated across shards and any bug corrupts them permanently.
-- **Mark-and-sweep**: periodically scan all live versions, trash entries and pending uploads across all shards; any block not marked for a full grace period is deletable. Slow but self-correcting.
+- **Mark-and-sweep**: periodically scan all live versions, trash entries and pending uploads across all shards; a block unmarked for a full grace period is a deletion candidate, not yet safe to delete. Slow but self-correcting.
 
 Common practice: both. Refcounts flag candidates; mark-and-sweep confirms before deletion.
 
@@ -40,7 +40,9 @@ Common practice: both. Refcounts flag candidates; mark-and-sweep confirms before
 
 Defenses:
 
-- Grace period: only delete blocks unreferenced in two consecutive sweeps separated by days, and have commits "touch" the blocks they reference (update a last-referenced timestamp).
+- Coordinate pins and deletion in the block store. Pin the exact generation before committing a reference. Before releasing the pin, make the reference durable and advance the generation checked by the sweep. A stale sweep must fail even if it runs after the pin is released. A sweep may claim that generation only if the block remains unpinned and unchanged since marking. If deletion won first, upload or restore the block before committing. A grace period alone cannot close the race.
+
+- As an extra precaution, consider only blocks unreferenced in two consecutive sweeps separated by days. This does not replace the atomic pin and generation check.
 - Soft delete: move blocks to a quarantine bucket for N days before real deletion; a read of a quarantined block restores it and raises an alert.
 
 Deleting user data is the one irreversible operation in this system, so GC is designed to be slow and wrong only in the safe direction (keeping garbage).

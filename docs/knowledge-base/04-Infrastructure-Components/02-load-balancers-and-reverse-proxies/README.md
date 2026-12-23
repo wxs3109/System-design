@@ -2,23 +2,25 @@
 
 A load balancer selects a target from healthy backends. A reverse proxy accepts connections on behalf of backends and may perform TLS termination, HTTP routing, and connection management.
 
-This article studies only the usage contract of off-the-shelf components. It discusses where scheduling algorithms apply without covering their implementation. For the complete design of a load balancer, see the [case study](../../06-case-design/01-common-basic-system/01-load-balancer/).
+This article studies only the usage contract of off-the-shelf components. It discusses where scheduling algorithms apply without covering their implementation. For the complete design of a load balancer, see the [case study](../../06-case-design/01-common-basic-system/01-load-balancer/README.md).
 
-## 1. Position and Boundaries
+## Position and Boundaries
 
-    Client
-      → Global entry
-      → Public Load Balancer
-      → API Gateway / Web Service
-      → Internal Load Balancer
-      → Service instances
+```mermaid
+flowchart TD
+  C[Client] -->|connect| L[Public load balancer]
+  L -->|forward| G[Gateway or web service]
+  G -->|internal request| I[Internal load balancer]
+  I -->|select one| A[Instance A]
+  I -->|or| B[Instance B]
+```
 
 - An external load balancer accepts entry traffic from the public Internet or an enterprise network.
 - An internal load balancer provides a stable entry point for service-to-service calls.
-- Global region selection belongs to [DNS and Global Traffic Entry](../01-dns-and-global-traffic-entry/).
-- API-level authentication, quotas, and version policies belong to the [API Gateway](../03-api-gateway/).
+- Global region selection belongs to [DNS and Global Traffic Entry](../01-dns-and-global-traffic-entry/README.md).
+- API-level authentication, quotas, and version policies belong to the [API Gateway](../03-api-gateway/README.md).
 
-## 2. L4 and L7
+## L4 and L7
 
 | Type | Visible information | Common capabilities | Suitable for |
 |---|---|---|---|
@@ -27,7 +29,7 @@ This article studies only the usage contract of off-the-shelf components. It dis
 
 L7 enables richer routing, but the proxy must understand the protocol, consumes more resources, and becomes part of TLS and HTTP semantics. Product support for HTTP/2, HTTP/3, gRPC, WebSocket, and UDP must be verified separately.
 
-## 3. Input, Output, and Success Semantics
+## Input, Output, and Success Semantics
 
 | Item | Description |
 |---|---|
@@ -38,7 +40,7 @@ L7 enables richer routing, but the proxy must understand the protocol, consumes 
 
 An L7 proxy should distinguish among no matching route, no healthy backend, a connection timeout, and a backend business error.
 
-## 4. Backend Selection
+## Backend Selection
 
 | Method | Suitable for | Considerations |
 |---|---|---|
@@ -49,7 +51,7 @@ An L7 proxy should distinguish among no matching route, no healthy backend, a co
 
 Business correctness must not depend on “always selecting the same instance.”
 
-## 5. Health Checks and Connection Draining
+## Health Checks and Connection Draining
 
 At minimum, verify:
 
@@ -60,9 +62,9 @@ At minimum, verify:
 - what is returned when all backends are unhealthy;
 - how long control-plane updates take to reach every data plane.
 
-Readiness means that an instance can safely accept new requests; it is not the same as the process still being alive. Endpoint removal by the load balancer cannot undo a write already in progress. For safe retries, see [Idempotency, Retries, and Deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/).
+Readiness means that an instance can safely accept new requests; it is not the same as the process still being alive. Endpoint removal by the load balancer cannot undo a write already in progress. For safe retries, see [Idempotency, Retries, and Deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md).
 
-## 6. TLS, Identity, and Long-Lived Connections
+## TLS, Identity, and Long-Lived Connections
 
 | TLS approach | Benefit | Cost |
 |---|---|---|
@@ -72,15 +74,15 @@ Readiness means that an instance can safely accept new requests; it is not the s
 
 When a proxy forwards the original IP, protocol, and host, the application may trust only fields written by a controlled proxy. The boundary must remove client-forged values before writing canonical headers.
 
-WebSocket and gRPC streams turn request balancing into connection balancing. Scaling out does not migrate old connections. A deployment should stop accepting new connections before connection draining. Idle timeout must match the heartbeat, and clients must reconnect with backoff.
+A WebSocket connection or an active gRPC stream stays on its selected backend. An L7 proxy may still route new streams independently. Scaling out does not migrate old connections. A deployment should stop accepting new connections before connection draining. Allow enough idle time for the heartbeat interval and network delays, and clients must reconnect with backoff.
 
-## 7. Boundaries of Sticky Sessions
+## Boundaries of Sticky Sessions
 
 A sticky session makes the same client tend toward the same instance and can improve in-process cache hits, but it cannot be the sole guarantee for critical state. Instance restarts, scaling, and failure-triggered endpoint removal all change the target.
 
-Critical state should be externalized and recoverable, or the system should explicitly accept reauthentication. See [Stateless and Stateful Services](../../02-core-concepts/04-stateless-and-stateful-service/) for the concepts.
+Critical state should be externalized and recoverable, or the system should explicitly accept reauthentication. See [Stateless and Stateful Services](../../02-core-concepts/04-stateless-and-stateful-service/README.md) for the concepts.
 
-## 8. Capacity, Configuration, and Cost
+## Capacity, Configuration, and Cost
 
 | Metric | Impact |
 |---|---|
@@ -93,7 +95,7 @@ Critical state should be externalized and recoverable, or the system should expl
 
 Also verify cross-availability-zone charges, static IP support, idle timeout, header and body limits, log charges, health-check quotas, and capacity pre-warming before scale-up.
 
-## 9. Failure and Overload Behavior
+## Failure and Overload Behavior
 
 | Situation | What a caller may observe |
 |---|---|
@@ -105,7 +107,7 @@ Also verify cross-availability-zone charges, static IP support, idle timeout, he
 
 Retries at multiple proxy layers amplify traffic. Consider a bounded retry only when both the request and the failure type make it safe, and include it in the end-to-end budget.
 
-## 10. Common Products and Selection
+## Common Products and Selection
 
 | Form | Examples | Selection focus |
 |---|---|---|
@@ -116,7 +118,7 @@ Retries at multiple proxy layers amplify traffic. Consider a bounded retry only 
 
 A product name does not replace validation of limits for the target protocol, geography, SKU, and deployment mode.
 
-## 11. Application Responsibilities and a Small Case Study
+## Application Responsibilities and a Small Case Study
 
 The application must still provide a bounded-cost health-check endpoint, set deadlines, reject new traffic before connection draining on shutdown, avoid relying on sticky sessions for unique state, protect trusted headers, and monitor routes, backends, errors, latency, and connections.
 

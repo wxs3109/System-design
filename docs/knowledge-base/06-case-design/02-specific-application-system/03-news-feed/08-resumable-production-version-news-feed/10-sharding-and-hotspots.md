@@ -10,9 +10,10 @@ Sharding solves the upper limit of single machine capacity and throughput. The s
 |---|---|---|---|
 | User | Fact | `user_id` | Read based on user ID |
 | Post | Facts | `post_id` | Batch read based on Post ID |
+| Idempotency Store | Reservation | `author_id` | Look up the reserved `post_id` by author and idempotency key |
 | Follow | Facts | `follower_id` | Query the user's follow history and current relationship |
 | Following | Derived index | `follower_id` | Query "Who am I currently following" |
-| Followers | Derived Index | `followee_id` | Query "Who is currently following me" |
+| Followers | Derived index | `followee_id` plus bucket for large lists | Find followers for distribution |
 | Author Timeline | Derived Index | `author_id` | Query the author's most recent Post |
 | FeedItem | Derived index | `user_id` | Query user homepage candidates |
 
@@ -28,11 +29,11 @@ Post is not stored directly by author_id because the most common text reading en
 
 ## Follow and bidirectional indexing
 
-### Follow the facts
+### Authoritative follow records
 
 Follow Store is partitioned according to `follower_id`, and each record saves `follow_id`, `followee_id`, `followed_at` and `unfollowed_at`.
 
-In this way, Bob's attention history and current relationship are located in the same logical shard, and following and removing the relationship can update the fact record.
+Keeping Bob’s follow history on one shard lets a transaction close or start an interval while enforcing at most one active interval per pair.
 
 ### Following
 
@@ -44,13 +45,13 @@ Following is also organized by Bob's `follower_id`, saving the current relations
 
 ### Followers
 
-Followers are organized according to Alice's `followee_id`:
+Look up followers by Alice’s `followee_id`. Split large lists into buckets using a stable hash of the follower ID:
 
 | partition key | sort key | value |
 |---|---|---|
 | Alice | Bob | follow_id = F2 |
 
-When Alice publishes a WRITE Post, the Coordinator reads Followers (Alice) in pages, obtains Bob and F2, and then writes FeedItem.
+When Alice publishes a WRITE post, the coordinator pages through the Followers index. If F2 began by the publication time, the coordinator includes Bob and F2 in a batch for the worker.
 
 When the following and Followers updates fail, they are rebuilt from the valid records in the Follow Store. Two indexes cannot be allowed to decide who is correct.
 
@@ -61,14 +62,16 @@ FeedItem is fragmented according to the `user_id` that the homepage belongs to. 
 | Field | Example |
 |---|---|
 | user_id | Bob |
-| post_id | post-123 |
+| post_id | post-124 |
 | author_id | Alice |
 | follow_id | F2 |
-| rank_time | 10:00 |
-| inserted_at | 10:02 |
+| rank_time | 15:05 |
+| inserted_at | 15:07 |
 | mode_version | 7 |
 
 The home index is `(user_id, rank_time DESC, post_id DESC)` and the idempotent unique key is `(user_id, post_id)`.
+
+Here F2 began at 15:00. Bob qualifies for post-124, but not for post-123, which predates F2.
 
 This design accepts fan-out writes to multiple user shards in exchange for `GET /feed` typically reading only one FeedItem shard.
 
@@ -78,7 +81,9 @@ Author Timeline is divided into `author_id` slices and saved:
 
 | author_id | rank_time | post_id | distribution_mode | mode_version |
 |---|---|---|---|---|
-| Alice | 10:00 | post-123 | READ | 7 |
+| Alice | 15:10 | post-125 | READ | 8 |
+| Alice | 15:05 | post-124 | WRITE | 7 |
+| Alice | 10:00 | post-123 | WRITE | 7 |
 
 It saves the IDs of all Posts, but the homepage pull path only selects READ Posts. Timeline can be rebuilt from Post Store.
 
@@ -88,7 +93,7 @@ Do not use `hash(user_id) mod current_machine_count` directly. Changes in the nu
 
 First map to a fixed number of logical buckets, such as 4,096, and then the routing table determines which group of physical nodes each bucket is located on:
 
-> user_id → bucket → shard group
+> Map the user ID to a logical bucket, then use the shard map to find its owner.
 
 When expanding the capacity, some buckets are migrated and routes are switched in stages. There is no need to move the entire database.
 
@@ -96,16 +101,16 @@ When expanding the capacity, some buckets are migrated and routes are switched i
 
 A WRITE Post might be written to a hundred thousand followers. Coordinator first groups by target FeedItem shards:
 
-1. Determine the target shard based on each fan’s user_id.
+1. Determine the target shard based on each follower’s user_id.
 2. Only one target shard is written in a batch.
 3. Each shard has independent concurrency and rate caps.
 4. The batches of slow shards are backed off individually without blocking other shards.
 
 The previous distribution strategy is not changed here, only the pressure when fan-out falls on the storage is controlled.
 
-## Hot Topic 2: Author Timeline of Celebrity Account
+## Hotspot 2: a popular author’s timeline
 
-Celebrity Account uses READ mode, and a large number of fans will read the same Author Timeline Key.
+Celebrity Account uses READ mode, and a large number of followers will read the same Author Timeline Key.
 
 Processing method:
 
@@ -114,7 +119,7 @@ Processing method:
 - Use read-only replicas to share reads;
 - Set the Authoritative Read concurrency limit for a single author_id.
 
-## Hot Topic 3: Hot Style Post
+## Hotspot 3: a viral post
 
 A large number of homepages will read the same post_id. The Post text is copied in the local cache and distributed cache, and the Post Store is only accessed on a miss.
 
@@ -127,7 +132,7 @@ When the same user_id is refreshed frequently:
 - Cache Feed Head;
 - Limit traffic for users, devices and IPs;
 - Merge identical concurrent requests;
-- Use read-only copies of FeedItem.
+- Use read replicas of FeedItem.
 
 Don't split a user's latest feed into multiple shards too early, otherwise the homepage will need to be merged across shards. Only when the history of a single user is indeed too large, the old data will be split by time bucket; the latest time bucket will remain a single shard.
 
@@ -139,12 +144,12 @@ Capacity, QPS, P99 latency, and hot keys must be monitored per shard. When overl
 
 ## Sharding failure
 
-Each shard group contains primary nodes and replicas. When a FeedItem fragment is not writable:
+Each shard group has one primary and replicas. If a FeedItem shard stops accepting writes:
 
 1. Other shards continue to work.
 2. Failed batches stay in the queue and back off.
-3. Not marking the entire Fan-out Job as complete.
+3. Keep the parent fan-out job incomplete.
 4. After shard recovery, only the relevant batches will be replayed.
-5. Perform Targeted Reconciliation (difference checking and repair) on the failure time window.
+5. Perform Targeted Reconciliation on the failure time window.
 
-[Return to the eighth edition directory](README.md)
+[Back to the version guide](README.md)

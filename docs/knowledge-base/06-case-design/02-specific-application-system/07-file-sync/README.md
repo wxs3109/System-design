@@ -8,7 +8,7 @@ The default learning path has three documents:
 2. [Progressive Design Mainline](01-file-sync-progressive-design-mainline.md): from whole-file upload to a multi-device sync service.
 3. [Review and Practice](02-file-sync-review-and-practice.md): 45-minute walkthrough, follow-ups, mistakes, variations and self-checks.
 
-Client-side sync engine details and chunking/deduplication depth are in [`optional/`](optional/); real-time collaborative editing, end-to-end encryption and multi-region active-active stay in the [Parking Lot](PARKING-LOT.md).
+For optional topics, see [further practice](#further-practice). Real-time collaborative editing, end-to-end encryption and multi-region active-active stay in the [Parking Lot](PARKING-LOT.md).
 
 ## Interview guide
 
@@ -67,9 +67,12 @@ Out of scope:
 ## 4. External semantics
 
 ```text
-CommitFile(namespace, path, base_rev, block_hashes[], size) → OK(new_rev) | CONFLICT(current_rev) | NEED_BLOCKS(missing[])
-ListChanges(namespace, cursor)                              → changes[], new_cursor, has_more
-LongPoll(namespaces + cursors)                               → "changes available" | timeout
+CommitFile(namespace, path, base_rev, block_hashes[], size)
+  → OK(new_rev) | CONFLICT(current_rev) | NEED_BLOCKS(missing[])
+ListChanges(namespace, cursor)
+  → changes[], new_cursor, has_more
+LongPoll(namespaces + cursors)
+  → "changes available" | timeout
 ```
 
 - `OK(new_rev)`: the new version is durable in metadata and all its blocks are durable in block storage. Other devices will see it through the change log.
@@ -89,12 +92,12 @@ LongPoll(namespaces + cursors)                               → "changes availa
 ## 6. Target architecture map
 
 ```mermaid
-flowchart LR
+flowchart TD
     C[Client sync engine] -->|metadata API| API[API / Metadata Service]
     C -->|chunk upload / download via signed URL| BS[(Block Storage: object store, content-addressed)]
     C -->|long poll| N[Notification Service]
     API --> MD[(Metadata DB: sharded by namespace)]
-    API --> J[(Per-namespace journal)]
+    MD -->|Same transaction| J[(Per-namespace journal)]
     API --> ACL[(Sharing / ACL)]
     J --> Bus[Change events]
     Bus --> N
@@ -103,25 +106,17 @@ flowchart LR
     GC --> BS
 ```
 
-Pressure chain:
+What justifies each part of the design?
 
-```text
-Upload whole file, poll server listing
-→ 100 GB files and flaky networks
-→ Chunking, resumable upload, direct-to-object-store
-→ Duplicate content and small edits
-→ Content-addressed blocks, upload only missing blocks
-→ Devices need "what changed since X"
-→ Per-namespace journal + cursor
-→ Polling 250M devices is too expensive and too slow
-→ Long-poll notification on namespace
-→ Concurrent offline edits
-→ base_rev compare-and-set, conflict copy
-→ Scale of metadata
-→ Shard by namespace, hot shared folders
-→ Sharing, revocation, deleted files
-→ ACL checks, short signed URLs, trash and version GC
-```
+| Pressure | Mechanism |
+|---|---|
+| 100 GB files and flaky networks | Chunking, resumable upload, direct-to-object-store |
+| Duplicate content and small edits | Content-addressed blocks, upload only missing blocks |
+| Devices need "what changed since X" | Per-namespace journal + cursor |
+| Polling 250M devices is too expensive and too slow | Long-poll notification on namespace |
+| Concurrent offline edits | base_rev compare-and-set, conflict copy |
+| Scale of metadata | Shard by namespace, hot shared folders |
+| Sharing, revocation, deleted files | ACL checks, short signed URLs, trash and version GC |
 
 ## 7. Core topics and links
 
@@ -144,15 +139,6 @@ Without the documents, you can:
 - Explain revocation within 60 s when signed URLs already exist.
 - Explain why block GC is dangerous and how it stays safe.
 
-## 9. Directory
+## Further practice
 
-```text
-README.md
-01-file-sync-progressive-design-mainline.md
-02-file-sync-review-and-practice.md
-optional/
-  optional-chunking-dedup-and-block-gc.md
-  optional-client-sync-engine.md
-PARKING-LOT.md
-REVIEW.md
-```
+[Chunking, Dedup and Block GC](optional/optional-chunking-dedup-and-block-gc.md), [Client Sync Engine](optional/optional-client-sync-engine.md). See also the [case review](REVIEW.md) and [deferred design questions](PARKING-LOT.md).

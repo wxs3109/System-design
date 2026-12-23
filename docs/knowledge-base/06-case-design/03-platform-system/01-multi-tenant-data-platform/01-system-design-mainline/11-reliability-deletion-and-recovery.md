@@ -1,105 +1,73 @@
 # Reliability, deletion and recovery
 
-The platform hosts not only computing tasks, but also customers' Item definitions, data, and permissions. The first step in reliability is not to "make copies of all components", but to first distinguish which states must not be lost and which states can be reconstructed.
+## Authoritative state and derived views
 
-## 1. Authoritative state and derived state
-
-| Status | Authoritative Source | Post-Lost Processing |
+| State | Recovery source | What to verify |
 |---|---|---|
-| Tenant, Workspace, Item identity | Metadata DB | Restore from sync replica or backup |
-| Item definition versions | Definition Store | Restored from replica, cannot be rebuilt by search |
-| Committed versions of files and tables | Shared Data Storage | Restore from a storage copy or backup |
-| Secret | Secret Store | Restoring from a safety copy or requiring rotation |
-| Operation and Attempt status | Operation Store | Restore from persistent records or check after marking UNKNOWN |
-| Capacity Usage | Usage Ledger | Replay and Reconciliation from Worker Usage Events |
-| Search, Lineage, Cache | Derived data | Reconstruction from authoritative state and events |
+| Tenant, Workspace, Item and access metadata | Replicated database or backup | Ownership, permissions and current version pointers |
+| Definition versions | Definition store replica or backup | Every referenced version is readable. |
+| Files, tables and snapshots | Data replicas and backups | Every published manifest references complete data. |
+| Secrets | Protected recovery copy or rotation | No revoked grant becomes valid again. |
+| Operations and Attempts | Durable run records and commit receipts | Resolve unknown outcomes before retrying. |
+| Capacity usage | Usage ledger and retained usage events | Reconcile late and duplicate samples. |
+| Search, lineage and cache | Authoritative state and retained events | Missing search results do not imply deletion. |
 
-If the Item cannot be found in the search, it does not mean that the Item does not exist; the loss of the Cache will not cause permissions to be bypassed.
+## Three write paths
 
-## 2. Three key write links
+### Save an Item
 
-### Save Item
+Persist an immutable definition. In one metadata transaction, conditionally advance the current version and write its outbox entry. If the transaction fails, clean up the unreferenced version later. Never point metadata at missing content.
 
-```text
-Write immutable Definition version
--> Update current_version + Outbox in Metadata DB transaction
--> Asynchronously update Search and Lineage
-```
+### Submit an Operation
 
-If the Definition is written successfully but the Metadata update fails, an unreferenced version will be left and will be cleaned up in the background; Metadata must not point to a Definition that has not yet been persisted.
+Save the Operation snapshot, submission key and outbox event together. After dependencies and admission checks pass, persist the dispatch decision and its outbox entry. The relay retries failed publication. A duplicate delivery must not create a second logical run or a second valid lease.
 
-### Submit Operation
+### Commit job output
 
-```text
-Write Operation snapshot + Outbox
--> Publish queued events
--> Worker uses Lease to receive
-```
+Stage and validate the output. The data plane checks the active fencing token when atomically publishing a snapshot. The scheduler records success only after confirming the commit. If the reply is lost, reconcile by Operation ID before deciding whether to retry.
 
-If the message publication fails, Outbox Relay will resend it; if the message is repeated, the Operation ID and idempotent key make it still represent only one logical run.
+## What failures look like
 
-### Submit Job output
-
-```text
-Write staging output
--> Verification
--> Use fencing token to atomically commit new data version
--> Mark Operation SUCCEEDED
-```
-
-You cannot mark success first and then submit the data, otherwise the user will see "success" but cannot read the result.
-
-## 3. What happens when common failures occur?
-
-| Failure | User impact | Platform processing |
+| Failure | User impact | Recovery |
 |---|---|---|
-| API instance crash | Current request retry | Service stateless; idempotent keys prevent duplicate creation |
-| Metadata main database switching | Temporarily unable to create or edit Item | Synchronous copy promotion; read requests can be limitedly downgraded |
-| Event Bus delay | Search and Lineage become old | Metadata is still read by ID; Outbox Consumer catches up to the target offset later |
-| Worker crashes | Operation slows down | Create new Attempt after Lease expires |
-| Old Worker recovery | Duplicate submission possible | fencing token rejects old Attempt |
-| Workload failure | Operation of this type failed or queued | Circuit break, limited retry; other Workload continues |
-| Capacity Manager is temporarily unavailable | New operations cannot be admitted | Running tasks continue; new tasks are queued conservatively |
-| Shared Data Storage failure | Query or Job cannot read or write | Retry, intra-region replica switching; no forgery successful |
+| API crash | Ambiguous response | Retry with the same idempotency key. |
+| Metadata primary failover | Edits pause | Promote a synchronized replica. Serve only reads that meet consistency and authorization requirements. |
+| Event bus delay | Stale search or lineage | Read by ID while consumers catch up. |
+| Worker crash | Slower run | Reconcile committed output and fence expired Attempts before reassignment. |
+| Old worker resumes | Late write attempt | Reject its stale token at commit. |
+| Workload outage | Affected jobs wait or fail | Bound retries and isolate pools so other engines can continue. |
+| Capacity manager unavailable | New work cannot be admitted | Queue within deadlines. Respect existing reservation limits. |
+| Shared storage failure | A query or job cannot read or write | Retry within limits or fail over to a valid replica. Never report false success. |
 
-When the Control Plane is unavailable, the Worker that has obtained the Lease and short-term data credentials can continue for a short period of time; but it cannot infinitely renew the Lease or obtain new permissions indefinitely.
+During a control plane outage a worker may continue only while its lease, credentials and reservation remain valid. Losing the ability to verify authority is not permission to renew indefinitely.
 
-## 4. Delete is not a DELETE
+## Deletion, restoration and purge
 
-Item may be referenced by Report, Pipeline, Schedule, Cache and data files. Delete the adoption state machine:
-
-```text
-ACTIVE -> DELETING -> SOFT_DELETED -> PURGED
+```mermaid
+flowchart TB
+  ACTIVE --> DELETING --> SOFT_DELETED
+  SOFT_DELETED -->|authorized restore| ACTIVE
+  SOFT_DELETED -->|retention expires| PURGED
 ```
 
-1. Accept the deletion request and record the deleter, time and idempotent key.
-2. Block new operations and cancel cancelable operations.
-3. Item disappears from the default list, but can be restored during the retention period.
-4. Publish a deletion event to invalidate Search, Lineage, Schedule and Cache.
-5. Asynchronously clean up Definition, data and Secret references after the retention period.
-6. Keep necessary audit and usage records.
+1. Record the requester, time and idempotency key. The asset catalog marks the Item `DELETING` and publishes `ItemDeleting` through its outbox.
+2. Block new runs. Stop schedules, resolve in-flight commits and fence remaining writers.
+3. Hide the Item from ordinary listings. Retain its definition and owned data during the recovery window. Invalidate derived views and caches.
+4. An authorized restore must win a conditional transition before purge begins. Recheck permissions and dependencies and publish `ItemRestored`.
+5. After retention expires, claim cleanup exclusively. Delete only unshared content, release references and retry incomplete cleanup. Mark `PURGED` and publish `ItemDeleted` after cleanup completes. Preserve required audit and usage records.
 
-Deleting a Workspace or Tenant is a batch version of the same process that must support progress, retries, and partial failures and cannot rely on one overly large transaction.
+Treat Workspace or Tenant deletion as a resumable batch with per-resource progress, not one large transaction.
 
-## 5. Backup and disaster recovery objects are different
+## Recovery objectives by store
 
-| Data | Example Target | Reason |
-|---|---|---|
-| Metadata | Low RPO, short RTO | Determine if all resources exist and to whom |
-| Definition | Low RPO | User code and report definitions are often not rebuildable |
-| Business data | Determine replication and backup based on customer level | The largest amount of data, the cost difference is obvious |
-| Operation history | Allow slightly higher RPO | Running tasks need to be checked, old history can be archived hierarchically |
-| Cache / Search | No backup required | Can be rebuilt from authoritative state |
+Use the [regional recovery targets](01-scenarios-and-requirements.md#service-objectives-and-failure-boundaries) separately for metadata and definitions. A restored catalog may be newer than the restored definitions. Withhold incomplete resources until their dependencies are recovered. Price replication for business data by recovery tier, reconcile active runs first and rebuild derived views later.
 
-The specific RPO/RTO is determined by the service level, but it must be defined separately. It cannot be said in general that "system cross-region backup".
+## Recovery signals
 
-## 6. Minimal observability
+- **Control plane:** Item API success, p99 latency and metadata replication lag.
+- **Scheduling:** oldest queued age, completion rate, retries, CU usage, debt and admission decisions.
+- **Data plane:** read, write and commit failures and orphaned staging bytes.
+- **Isolation:** denied cross-tenant requests, policy propagation delay and grant failures.
+- **Recovery:** outbox backlog, index lag and restore drill results.
 
-- Control plane: Item API success rate, P99, Metadata replication delay.
-- Operation surface: The oldest waiting time of the queue, Operation success rate, Attempt retry rate.
-- Capacity: CU utilization, debt, throttle and reject.
-- Data plane: read and write error rate, submission failure, amount of staging orphan data.
-- Isolation: Cross-tenant denial, permission cache version delay, credential issuance failure.
-- Recovery: Outbox backlog, Search/Lineage lag, backup and recovery drill results.
-
-Each Trace carries at least `tenant_id`, `workspace_id`, `item_id`, `operation_id` and `workload_id`; Secret or original customer data cannot be written in the log.
+Correlate restricted traces by tenant, Workspace, Item, Operation and Workload IDs where available. Do not log secrets or raw customer data.

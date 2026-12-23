@@ -1,14 +1,10 @@
 # File Sync: Case Review
 
-## Conclusion
+## Design question
 
-The outline became a pressure-driven case. Kept from the outline: Multi-device State Sync archetype, durability → conflict correctness → privacy priority, files up to 100 GB with resumable chunked upload, RPO ≈ 0 for confirmed versions, 99% of online devices see metadata changes within 10 s, file-level optimistic concurrency with two explicit versions on conflict, and revocation blocking new metadata and signed URLs within 60 s with short-lived, object-scoped URLs.
+How can a device resume a large upload without losing an offline edit on another device?
 
-Default path:
-
-```text
-README → 01 Progressive Design Mainline → 02 Review and Practice → stop
-```
+[Scope](README.md) · [Worked design](01-file-sync-progressive-design-mainline.md) · [Practice](02-file-sync-review-and-practice.md)
 
 ## Core content
 

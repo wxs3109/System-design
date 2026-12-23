@@ -1,8 +1,8 @@
-# Why build the index first and not cut the feed immediately?
+# Why validate indexes before switching feed reads?
 
 ## Third edition restrictions
 
-Read Replica and Redis alleviate the pressure on the main library, but cache misses still require on-site execution of Follow JOIN Post. The next step involves organizing the data in advance.
+Read replicas and Redis relieve pressure on the primary database, but cache misses still join Follow and Post at request time.
 
 ## Why can’t I switch in one step?
 
@@ -13,18 +13,20 @@ At least two access directions are required before adding a FeedItem:
 
 Author Timeline is also required as a derived index for accessing Posts by author. If the indexes themselves lose data or are in the wrong order, FeedItem will only amplify the error.
 
-Isolation strategy for ## 04
+## Isolating index validation from live reads
 
-```text
-Online GET /feed ─────────→ Read Replica JOIN of 03
-
-Post / Follow + Outbox
-       ↓
-Events → Workers → Timeline / Following / Followers
-                         ↓
-Only do Shadow Validation (bypass verification)
+```mermaid
+flowchart TD
+    Q["GET /feed"] --> J["Read replica join"]
+    J --> R["Live response"]
+    O["Post or Follow plus outbox"] --> E["Event relay"]
+    E --> T["Timeline worker"]
+    E --> F["Follow index worker"]
+    T --> V["Compare at a common watermark"]
+    F --> V
+    J -. Sample .-> V
 ```
 
-Derived indexes have not yet entered the user critical path and can be safely replayed, flushed, rebuilt, and compared.
+Only the join serves readers. Workers can rebuild the timeline and both follow indexes without changing the live response.
 
-[Return to the fourth edition directory](README.md)
+[Back to the version guide](README.md)

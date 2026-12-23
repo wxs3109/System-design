@@ -1,33 +1,22 @@
-# Home page reading and attention semantics
+# Home feed reads and follow intervals
 
 ## Reading steps
 
-1. Get the candidate items from Feed Cache or FeedItem Store by Bob's `user_id`.
-2. Press `(rank_time, post_id)` to page in reverse order.
-3. Read Post Cache/Store in batches to obtain the text.
-4. Filter deleted Posts; and require that `follow_id` of FeedItem is still the current valid period.
-5. When there are less than 20 lines, continue to overscan backwards.
+1. Fetch candidates from the feed cache or FeedItem partition for Bob.
+2. Page in descending `(rank_time, post_id)` order and fetch posts in batches.
+3. Reject deleted posts and candidates whose `follow_id` no longer matches the active follow interval. A stale cache is not sufficient proof of visibility.
+4. If fewer than 20 items survive, scan older candidates within the request budget. Return a short page rather than bypassing visibility checks.
 
-Compared with the third version, there is no need to JOIN a large number of authors' Posts for each request.
+## New follows do not include older posts
 
-## New followers do not add history
+If Bob follows Alice at 12:00, only posts with `rank_time >= 12:00` qualify. Following does not scan Alice's earlier posts.
 
-Bob follows Alice at 12:00, and only the subsequent Post of `rank_time >= 12:00` will fan-out to Bob. The follow operation itself does not scan Alice's old posts.
+## Unfollowing an author
 
-## Unlock
+End the interval in the Follow store first. Then remove the matching index entries, invalidate Bob's feed cache and clean up candidates for that interval asynchronously. If Bob follows Alice again, the new interval has a different ID. Late cleanup must target the old ID only.
 
-To unblock, first change the Follow fact, and then asynchronously:
+## Post deletion
 
-- Remove Bob from Followers Index;
-- Invalid Bob’s Feed Cache;
-- Clean up existing Alice FeedItem.
+Mark the authoritative post deleted before acknowledging the request. Filter deleted posts on read while cache invalidation and physical cleanup run in the background.
 
-Cleanup may be delayed, so the read path cannot just trust the FeedItem. When the current relationship does not exist, or the current follow_id is inconsistent with FeedItem, filter immediately.
-
-## Delete post
-
-Post uses soft delete. Immediately make the Post fact invisible after the deletion is successful, and then asynchronously invalidate the cache and clean up the FeedItem.
-
-Independent follow_id distinguishes each follow-up period to avoid treating the time field as both business time and relationship identity.
-
-[Return to the fifth edition directory](README.md)
+[Back to the version guide](README.md)

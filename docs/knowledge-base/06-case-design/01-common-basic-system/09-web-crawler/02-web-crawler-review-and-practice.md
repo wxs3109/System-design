@@ -1,13 +1,13 @@
 # Web Crawler: review and practice
 
-Read the [Progressive Design Mainline](01-web-crawler-the-main-line-of-progressive-design.md) first, then practice closed-book.
+Read the [Progressive design](01-web-crawler-the-main-line-of-progressive-design.md) first, then practice closed-book.
 
 ## 1. A 45-minute interview walkthrough
 
 | Minute | What to do | What to say |
 |---|---|---|
 | 0–5 | Clarify | General web for search; HTML; output raw pages + events; obey `robots.txt`; freshness targets; no JS rendering in core |
-| 5–10 | Estimate | 100 k pages/s, 20 Gbit/s, 125 TB/day compressed, 20 B URLs, 5 M discovered links/s, ≤ 1 page per host every 2–11 s → 200 k–1 M hosts in rotation |
+| 5–10 | Estimate | 100 k pages/s, 20 Gbit/s, 125 TB/day compressed, 20 B URLs, 5 M discovered links/s, ≤ 1 page per host every 2–11 s → 200 k–1.1 M hosts in rotation |
 | 10–15 | Minimal BFS and its failures | Politeness, memory, durability, priority |
 | 15–25 | Frontier | Front priority queues, per-host back queues, ready-time heap, `robots.txt` caching and failure defaults |
 | 25–32 | Distribution | Partition by host with consistent hashing; persistent backlog; URL store as source of truth; leases |
@@ -31,7 +31,7 @@ Read the [Progressive Design Mainline](01-web-crawler-the-main-line-of-progressi
 
 **Bloom filter false positives?** New URLs wrongly marked seen are skipped; at 1% this is acceptable for low-priority sources; confirm against the store for important ones.
 
-**How do you handle JavaScript-heavy sites?** Separate rendering tier for a small, high-value subset with its own budget; much more CPU per page (parked).
+**How do you handle JavaScript-heavy sites?** Separate rendering tier for a small, high-value subset with its own budget; much more CPU per page (see the [Parking Lot](PARKING-LOT.md)).
 
 ## 3. Common mistakes
 

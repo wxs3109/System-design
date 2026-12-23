@@ -1,131 +1,63 @@
-# Event Ordering and Logical Clock
+# Event Ordering and Logical Clocks
 
-## 1. First ask “who needs and who needs to be in order”
+## Which events must be ordered?
 
-The global total order is very expensive, and most businesses only require local order:
+A total order across unrelated operations adds coordination. Choose the smallest scope that preserves the invariant.
 
-| Sequential ranges | Examples | Common implementations |
+| Scope | Example | Mechanism |
 |---|---|---|
-| Single entity | State transition of the same Payment | Version / Sequence |
-| Single user | Message or feed updates from the same user | `user_id` partition |
-| Single session | Client read-after-write | Session Token / Sticky Route |
-| Single partition | Same Kafka Partition event | Partition Offset |
-| Global | Strict global ledger sequence | Single Leader or consensus log, high cost |
+| Entity | Payment transitions | Version or sequence number |
+| User | Actions by one user | Ordered processing by user ID |
+| Session | Read-your-writes | Minimum version token |
+| Partition | Appended records | Log offsets |
+| Global | One shared ledger sequence | Serialized writer or consensus log |
 
-If two events are unrelated to each other, there is no need to establish a unified order for them.
+## Happens-before
 
-## 2. Happens-before
+Event A happens before B if A precedes B in the same process's execution order, A sends a message that B receives, or a chain of these relations connects A to B. If neither event happens before the other, they are concurrent in this model. Physical timestamps alone cannot prove a causal link.
 
-if:
+Suppose a user changes their avatar and then publishes a post. A consumer may see the post first. If the product wants the current avatar, look it up at display time. If it requires a particular version, carry that snapshot or dependency version and wait until it is available.
 
-- A occurs before B in the same process;
-- The message sent by A is received by B;
-- or the above relationship can be transitive;
+## Sequence numbers
 
-Then A happens-before B. Otherwise, two events may be concurrent, and causality cannot be asserted based on physical timestamps alone.
+A payment moves from `PROCESSING` at version 7 to `SUCCEEDED` at version 8. A late snapshot of version 7 must not reverse the transition. Use versions for stale-event rejection, gap detection and conditional updates. Recover missing prerequisite deltas rather than blindly skipping them. Offsets from different partitions do not define a shared order.
 
-Example: User updates avatar first, then publishes post. If the post consumer sees `PostCreated` first, it may read the old avatar. The solution is not to require all systems to be globally ordered, but to:
+## Logical clocks and version vectors
 
-- Post saves the author ID and reads the current avatar when displaying;
-- Or the event carries the required Snapshot/Version;
-- Or the same entity event is put into the same ordered partition;
-- or the Version that the consumer waits on.
+### Lamport clocks
 
-## 3. Sequence Number
-
-Each entity maintains an incremental version:
-
-```text
-Payment p1 version 7: PROCESSING
-Payment p1 version 8: SUCCEEDED
-```
-
-When the consumer has already processed version 8, late version 7 should be ignored. Sequence also helps:
-
-- Detect old events;
-- Found version gaps;
-- Implement condition updates;
-- Tell Cache to only accept newer versions.
-
-Sequence usually only makes sense within an entity or partition. Do not compare the offsets of different partitions.
-
-## 4. Lamport Clock and Vector Clock
-
-### Lamport Clock
-
-Each node maintains a logical counter, which is carried when sending and updated when receiving:
+Increment a local counter for each event and include it in outgoing messages. On receipt, advance the counter to:
 
 $$
 L_{new} = \max(L_{local}, L_{received}) + 1
 $$
 
-If A happens-before B, then $L(A) < L(B)$; the reverse is not necessarily true. It can construct a consistent ordering, but it cannot determine whether two writes are truly concurrent.
+If A happens before B, then $L(A) < L(B)$. The converse does not hold. A node ID can break ties for deterministic ordering, but the resulting order is not proof of causality.
 
-### Vector Clock / Version Vector
+### Vector clocks and version vectors
 
-Save version vectors for multiple write sources, you can determine:
+Track counters by participant. One vector dominates another if every component is at least as large and at least one is larger. Incomparable vectors indicate concurrent histories. Preserve or merge the conflicting values rather than assuming one supersedes the other. Metadata grows with the number of participants.
 
-- One version contains another version;
-- Two versions are concurrent and conflicts need to be merged or retained.
+## Last-write-wins and lost updates
 
-The trade-off is that the metadata grows with the number of write sources. Suitable for limited copies or offline synchronization, not suitable for saving huge vectors for massive temporary clients.
+With a deterministic tie-breaker, replicas can converge by keeping the largest timestamp. Clock skew can make an older edit win, and even perfectly synchronized clocks cannot preserve both concurrent edits. Use last-write-wins only when losing one value is acceptable, such as a replaceable display preference. Use ledger entries for balances, explicit merge rules for sets and conflict handling for document edits.
 
-## 5. The cost of Last-Write-Wins
+## Message ordering boundaries
 
-LWW keeps "newer" writes based on timestamps or comparable versions. The advantage is automatic convergence, but the disadvantage is that a concurrent write may be lost silently.
+Partition order is append order, not necessarily business order or completion order. Concurrent producers, retries, parallel consumers, ownership changes and dead-letter replay can reorder effects. Guard the state transition at the destination.
 
-Suitable:
+## A late update after deletion
 
-- Coverage semantics such as user preferences and last active time;
-- Losing one concurrent write is acceptable;
-- The product explicitly uses "last set" as a rule.
+The authoritative history is creation at version 1, update at version 2, deletion at version 3. The timeline consumer receives them in this order:
 
-Not suitable for:
+1. `PostCreated(version=1)` creates an entry.
+2. `PostDeleted(version=3)` hides it and retains a versioned tombstone.
+3. `PostUpdated(version=2)` arrives late. Ignore it because the tombstone is newer.
 
-- Balance, inventory, and like collection;
-- Edits on both sides must be retained;
-- The clock is not trusted and writes are concurrent.
-
-Balances should use ledgers or atomic increments; collections can use merge semantics; documents need version conflict prompts.
-
-## 6. Sequence boundaries of message systems
-
-The order of records can usually be guaranteed in the same Partition, but you should still pay attention to:
-
-- Multi-Producer concurrency;
-- Retry reinserts old messages;
-- Consumer completes order changes after parallel processing;
-- During Rebalance, the two Consumers are briefly handed over;
-- DLQ replays messages much later than new messages.
-
-The consumer must use an Entity Version or state machine to reject state regression and cannot just trust the arrival order.
-
-## 7. Case: Delete event late
-
-May appear in News Feed:
-
-```text
-PostCreated(version=1)
-PostDeleted(version=2)
-Late PostUpdated(version=1)
-```
-
-If the Timeline Consumer unconditionally Upserts in order of arrival, the post will be "resurrected". Correct handling:
-
-- The deletion status of the Post fact table is authoritative;
-- The event carries `post_id + version`;
-- Derived indexes only accept higher versions;
-- Visibility filtering is still performed before display;
-- Reconciliation fixes silent inconsistency.
+An unconditional upsert would resurrect the post. Keep the deletion version through the replay window, verify visibility before display and reconcile derived entries with the authoritative post record.
 
 Refer to [Deletion and Consistency](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/07-post-deletion-and-consistency.md).
 
-## 8. Trade-off
+## Cost of wider ordering
 
-```text
-Stronger, larger order
--> More coordination and single hotspots
--> Higher latency, lower availability and throughput
-```
-
-The correct strategy is not to pursue "global ordering", but to route business entities that must be ordered to the same authoritative sequence, and let cross-entity processes use state machines, idempotence, and reconciliation.
+A shared order adds coordination and can create a hot writer. Serialize only the entities that require it. Use state machines, idempotency and reconciliation for work that spans independent sequences.

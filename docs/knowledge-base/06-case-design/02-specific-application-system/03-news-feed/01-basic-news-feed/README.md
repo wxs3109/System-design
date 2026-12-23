@@ -1,22 +1,20 @@
-# 01 Basic: News Feed
+# News Feed: a single-database design
 
-> The smallest implementable version for about 100,000 DAU. Use a relational database to connect Follow and Post when reading the homepage, without pre-generating feeds.
+> At about 100,000 daily active users, start with a relational join between follows and posts. No precomputed feed is needed.
 
 ## Reading order
 
-1. [Scope and Scale](01-scope-and-scale.md)
-2. [Data Model and Table Structure](02-data-model-and-table-structure.md)
-3. [Write operation and SQL](03-write-operations-and-sql.md)
-4. [Home page reading and paging](04-home-page-reading-and-paging.md)
-5. [Interface and Exception](05-interfaces-and-exceptions.md)
-6. [Architecture and Evolution](06-architecture-and-evolution.md)
+1. [Scope and scale](01-scope-and-scale.md)
+2. [Data model and relational schema](02-data-model-and-table-structure.md)
+3. [Write operations and SQL](03-write-operations-and-sql.md)
+4. [Reading and paginating the home feed](04-home-page-reading-and-paging.md)
+5. [Feed APIs and error handling](05-interfaces-and-exceptions.md)
+6. [Basic feed architecture and its limits](06-architecture-and-evolution.md)
 
-## One sentence design
+## Design summary
 
-Posting and following are written directly into the relational database; when reading the homepage, Post is connected according to the current user's Follow relationship, deleted posts and posts posted before following are filtered, and then paging in reverse order according to `(created_at, post_id)`.
+Write posts and follows to the same relational database. On read, join current follows to posts, exclude deleted posts and anything published before the follow began, then page in descending `(created_at, post_id)` order. The next question is how to preserve acknowledged writes when the primary fails.
 
-This version strives for simplicity and achievability. The next step is to solve the single master database failure and confirmed write loss first, and then consider performance expansion.
-
-[Enter 02 data reliable version](../02-data-reliable-version-news-feed/README.md)
+[Next: News Feed: data durability and failover](../02-data-reliable-version-news-feed/README.md)
 
 [View News Feed evolution path](../README.md)

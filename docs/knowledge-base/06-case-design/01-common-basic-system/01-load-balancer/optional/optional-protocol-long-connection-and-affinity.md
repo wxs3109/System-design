@@ -1,6 +1,6 @@
-# Optional: protocol, long connection and affinity
+# Optional: protocols, long-lived connections and affinity
 
-Mainline derivation based on L7 HTTP/Unary gRPC's "select endpoint per request". This article only explains why protocol changes will change load units, fault semantics, and release methods, and does not expand on protocol implementation.
+An L7 proxy can choose an endpoint per request. Changing protocols can change the unit of load, the effect of a failure and how deployments drain traffic.
 
 ## 1. L4 and L7 are different contracts
 
@@ -14,21 +14,19 @@ Mainline derivation based on L7 HTTP/Unary gRPC's "select endpoint per request".
 
 If the requirement is high-throughput TCP, UDP or end-to-end TLS, you should re-estimate based on Connection/Flow as the main line instead of adding an L4 switch to the current design.
 
-## 2. Connection balance is not equal to Request balance
+## 2. Balanced connections can hide uneven request load
 
 HTTP/1.1 Keep-alive will reuse connections for multiple requests; HTTP/2 and gRPC can also concurrently send multiple streams on one connection. This results in three layers of distribution that are not necessarily consistent:
 
-```text
-Client Connection Distribution
-≠ Active Stream Distribution
-≠ Backend Work Distribution
-```
+- How many connections terminate on each proxy?
+- How many streams are active on each connection?
+- How much backend work does each stream generate?
 
 Least Connections is only a good sign if the number of connections correlates with the workload. For multiplexing, at least observe Active Request / Stream, byte rate and latency.
 
 Backend Connection Pool will also change the results: LB can send different requests to different Backend connections while the client connection remains unchanged; but once a WebSocket or bidirectional Stream is established, it is usually fixed to the same Backend during the life cycle.
 
-## 3. Long connection changes expansion and fault semantics
+## 3. Scaling and failures with long-lived connections
 
 - Expansion only affects new connections or new streams, and existing connections cannot be automatically migrated.
 - A single Data Plane failure will disconnect the client connections it holds, and Fleet can only accept reconnections.
@@ -40,20 +38,22 @@ Therefore, "LB cross-AZ high availability" means that the entrance can accept ne
 
 ## 4. Draining must have a deadline
 
-Planned offline is usually in the following order:
+During a planned shutdown:
 
-```text
-Stop receiving new Connection/Request/Stream
-→ Wait for existing work to be completed
-→ Send protocol level shutdown signal at deadline
-→ Forcefully close remaining connections
+```mermaid
+flowchart TD
+  n0["Stop admitting new work"]
+  n1["Signal graceful shutdown"]
+  n2["Wait until drained or deadline"]
+  n3["Close remaining connections"]
+  n0 --> n1 --> n2 --> n3
 ```
 
 Without a deadline, a never-ending WebSocket will block publishing. If the deadline is too short, a large number of simultaneous reconnections will be created. Release Cadence, Drain Deadline, Client Reconnect Backoff, and Fleet Headroom must be verified together.
 
 Draining is not a transaction barrier: forwarded write requests may complete, fail, or have unknown results; closing the connection cannot roll back the business side effects.
 
-## 5. Boundary of Sticky / Hash Routing
+## 5. Limits of session affinity and hash routing
 
 Affinity can be used for:
 
@@ -78,16 +78,12 @@ Critical Sessions should be external or have recovery protocols. If business cor
 | TLS Passthrough | Backend maintains end-to-end TLS | Typically has less L4/SNI capabilities |
 | Re-encryption after termination | L7 capabilities with internal encryption | Two-part handshake, certificates and CPU cost |
 
-If the original Client IP, Scheme or certificate identity is passed to Backend, LB must delete the header with the same name passed by the client and then write it to the controlled agent. Applications only trust values ​​from authorized proxies. The full certificate lifecycle belongs to the Parking Lot.
+When forwarding the original client IP, scheme or verified certificate identity, strip client-supplied copies of these headers. The backend should accept replacements only from an authenticated proxy.
 
 ## 7. When to stop
 
-Stop after you can explain the following questions:
-
-- Why connections, streams and requests are three different load units.
-- Why Fleet high availability does not mean long connections without interruption.
-- Why Draining requires agreement, headroom, and deadlines.
-- What can Sticky optimize and why it cannot save unique business status.
-- When the requirement has changed to L4 or full long connection platform design.
-
-Do not continue to expand HTTP/2 Frame, QUIC, Proxy Protocol, Certificate Rotation Implementation, or Kernel Socket Tuning.
+- When do connections, streams and requests represent different amounts of work?
+- Why can an available fleet still drop an established stream?
+- How do a drain deadline and spare capacity affect reconnection spikes?
+- Why is session affinity not durable storage?
+- When would the design need L4 routing or a dedicated connection gateway?

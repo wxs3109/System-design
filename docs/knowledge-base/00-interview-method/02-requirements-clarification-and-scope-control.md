@@ -2,7 +2,7 @@
 
 System design prompts are often a single sentence, such as "Design a video platform." The first step is not to draw services, but to turn that sentence into a set of verifiable goals. The output of requirements clarification should be a concise design contract: **who the system is for, what it supports, its scale, what it prioritizes, and what it will not address for now**.
 
-## 1. Why Clarification Must Come First
+## Why Clarification Must Come First
 
 The same product can imply entirely different systems:
 
@@ -13,9 +13,9 @@ The same product can imply entirely different systems:
 
 Without establishing these conditions first, subsequent choices about databases, caches, queues, and sharding lack a sound basis.
 
-## 2. Five Categories of Clarifying Questions
+## Clarifying users, features and load
 
-### 2.1 Users and Use Cases
+### Users and Use Cases
 
 First determine who uses the system and which end-to-end actions matter most.
 
@@ -28,7 +28,7 @@ One way to ask is:
 
 > First, I would like to confirm the primary users and critical paths. Which user actions must this system support?
 
-### 2.2 Functional Requirements
+### Functional Requirements
 
 Functional requirements describe what the system must do. In an interview, prioritize a few core flows instead of collecting a complete product specification.
 
@@ -40,7 +40,7 @@ Group requirements by priority:
 
 For example, a content system might treat publishing and reading as must-have capabilities, search as optional, and advertising settlement as out of scope.
 
-### 2.3 Scale and Access Patterns
+### Scale and Access Patterns
 
 Ask for the orders of magnitude that would change the architecture; calculate precise figures later during capacity estimation.
 
@@ -57,7 +57,9 @@ If the interviewer does not provide numbers, state assumptions:
 
 The point is not to guess real-world numbers exactly, but to keep the figures internally consistent and use them to make decisions.
 
-### 2.4 Non-Functional Requirements
+## Quality targets and scope
+
+### Non-functional requirements
 
 Non-functional requirements describe how well the system must operate. Do not merely say "high availability" or "high performance"; establish priorities and user-visible behavior.
 
@@ -75,9 +77,9 @@ Non-functional requirements describe how well the system must operate. Do not me
 
 A common way to express a tradeoff is:
 
-> For this read path, I will prioritize low latency and availability and accept eventual consistency on the order of seconds. However, create operations require durable persistence: once success is returned, the data must not be lost.
+> For this read path, I will prioritize low latency and availability and allow a few seconds of read lag under normal conditions. However, create operations require durable persistence: once success is returned, the data must not be lost.
 
-### 2.5 Scope and Constraints
+### Scope and constraints
 
 Clear boundaries are essential for managing time. Confirm the following:
 
@@ -88,7 +90,7 @@ Clear boundaries are essential for managing time. Confirm the following:
 
 Out of scope does not mean unimportant; it means treating the capability as an external system with a clear interface for this discussion.
 
-## 3. Condense the Answers into a Design Contract
+## Condense the Answers into a Design Contract
 
 At the end of clarification, summarize and confirm the contract in under a minute:
 
@@ -96,17 +98,15 @@ At the end of clarification, summarize and confirm the contract in under a minut
 
 Keep the following information in one corner of the whiteboard:
 
-```text
-Core:       Core capabilities A / B
-Scale:      Users, QPS, data volume, geography
-Priority:   Latency / availability / consistency / durability
-Out:        Explicit exclusions
-Assumption: Unconfirmed assumptions needed to continue the design
-```
+- **Core flows:** what the user must be able to do.
+- **Scale:** users, requests per second, data volume, geography.
+- **Priorities:** latency, availability, consistency, durability.
+- **Exclusions:** capabilities outside this design.
+- **Assumptions:** estimates or constraints still to confirm.
 
 Every important design decision that follows should be traceable to this contract.
 
-## 4. How to Limit Clarification Time
+## How to Limit Clarification Time
 
 Requirements clarification is not a product interview. Use the first few minutes to establish the facts that can materially change the architecture, then move on to estimation and design.
 
@@ -120,7 +120,7 @@ Signals that it is time to stop asking questions include:
 
 If the interviewer says, "You decide," state and record a reasonable assumption rather than repeatedly asking the same question.
 
-## 5. How to Handle Changing Requirements
+## How to Handle Changing Requirements
 
 When an interviewer introduces a constraint midway through the discussion, they are usually testing the ability to evolve an architecture. Handle it in this order:
 
@@ -132,7 +132,7 @@ When an interviewer introduces a constraint midway through the discussion, they 
 
 For example, "The service must now be global" does not merely mean adding more servers. It also affects routing, data placement, replication latency, failover, and consistency choices.
 
-## 6. Common Mistakes
+## Common Mistakes
 
 ### Asking for Too Many Product Details
 
@@ -154,7 +154,7 @@ Assumptions are unavoidable, but they must be explicit. Hidden assumptions make 
 
 Adding every adjacent feature as it appears leads to a design in which no primary path is explained clearly. Complete the core loop first, then expand if time permits.
 
-## 7. Practice Checklist
+## Practice Checklist
 
 Given a new prompt, try to write the following within three minutes:
 

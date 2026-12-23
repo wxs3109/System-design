@@ -1,325 +1,186 @@
-# Data Inventory, Source of Truth and Access Pattern
+# Data inventory, sources of truth and access patterns
 
-Data design must first answer three questions:
+Before choosing storage, answer three questions: what data exists, which copy resolves a conflict, and how do requests read and change it?
 
-1. What data of different natures are there in the system;
-2. When there are multiple copies of the same business information, which copy has the final say;
-3. Request how to actually read and modify this data.
+## What belongs in a data inventory?
 
-If these three points are not clear, database selection, Schema and indexing are just guesses.
+Table names alone do not explain the design. For each kind of data, record:
 
-## 1. Data Inventory is not a list of table names
-
-Just listing `users`, `posts`, `orders` is not enough. The data inventory needs to document its role in the business:
-
-| Field | Question to answer |
+| Field | Question |
 |---|---|
-| Name | What is this type of data |
-| Type | Entity, Event, Blob or Derived View |
-| Purpose | Which business operation creates and consumes it |
-| Owner | Which service or business domain is allowed to modify it |
-| Source of Truth | Which copy shall prevail in the event of discrepancy |
-| Identity | What is the stable ID and business unique key |
-| Scale | Single size, increment, total amount and hot data ratio |
-| Lifecycle | Retention, archiving, deletion and auditing requirements |
-| Recovery | Is it possible to rebuild and where to rebuild |
+| Name and role | Is it an entity, event, blob or derived view? |
+| Purpose | Which operations create and consume it? |
+| Owner | Which service can change it? |
+| Source of truth | Which record resolves discrepancies? |
+| Identity | What are the stable ID and business uniqueness rules? |
+| Scale | What are the record size, daily growth, total volume and hot fraction? |
+| Lifecycle | What retention, archiving, deletion and audit rules apply? |
+| Recovery | Can the data be rebuilt? From which inputs? |
 
-"A lot of posts" is not a usable scale description; "about 100 million new posts are added every day, the average text size is 500 B, and the home page mainly reads the last seven days" will affect the design. The specific conversion method is the responsibility of `01-Back-of-the-Envelope`.
+“Many posts” tells you little. At 100 million new posts per day and 500 bytes of text per post, seven days of text alone occupy 350 GB. Use [storage estimates](../../01-Back-of-the-Envelope/03-storage-capacity-estimate.md) to account for indexes and replication.
 
-## 2. Four common data roles
+## Four common data roles
 
-### 2.1 Entity: Current business status
+### Entity: current state
 
-Entity represents a business object that has an identity and changes, for example:
+A user, post, reservation, workspace or video has an identity that survives updates. Record its ID, state, creation time and version. One entity may span several database rows or storage objects.
 
-- `User`；
-- `Post`；
-- `Reservation`；
-- `Workspace`；
-- `Video`。
+### Event: a fact that occurred
 
-It typically requires the stable ID, current state, creation time, and version information.
+`VideoPlayed`, `PaymentAuthorized`, `ItemPermissionChanged` and `PostPublished` describe past actions. An event usually includes an ID, type, occurrence time, actor or subject ID, and payload version. Append events rather than overwriting history. A database row update is not necessarily a meaningful business event. See [reliable delivery and idempotent consumption](../../02-core-concepts/05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md).
 
-Entity is not equal to a row in the database. A complex business object can be split into multiple tables or multiple storage objects; the concern here is whether it has an independent identity and life cycle.
+### Blob: content accessed by key
 
-### 2.2 Event: the fact that has happened
+Applications often read images, videos, documents and model files as whole objects or byte ranges. Store queryable metadata such as owner, permissions, status, key, size, checksum and version in the database. Store the bytes in object storage when transfer costs, scale or lifecycle differ from those of the metadata.
 
-Event means "something happened", for example:
+### Derived view: a representation for a specific read
 
-- `VideoPlayed`；
-- `PaymentAuthorized`；
-- `ItemPermissionChanged`；
-- `PostPublished`。
+Search indexes, feed timelines, rankings, daily play counts and thumbnails are usually derived. Ask whether the result can be rebuilt from retained authoritative inputs and transformation rules. If not, find out which original fact or version would be lost.
 
-Events should at least:
+## Source of truth and ownership
 
-```text
-event_id
-event_type
-occurred_at
-actor / subject ID
-payload version
+The post service owns the authoritative text, visibility and deletion status. A cache, search engine, timeline and analytics warehouse can all hold copies. Edit the authoritative record first. If search returns an old version, check current permissions and deletion status before showing it. Rebuild missing entries from the source and compare versions to verify coverage.
+
+The business owner defines valid changes. A database administrator operating the payment database does not thereby own payment state transitions. Keep the write path explicit, even if reads normally use derived copies.
+
+## Query types and access paths
+
+Describe filters, ordering, result size and latency rather than just saying “query posts.”
+
+### Point lookup
+
+```sql
+SELECT video_id, title, state
+FROM videos
+WHERE video_id = :video_id;
 ```
 
-Events typically append rather than overwrite, but not all database row changes deserve to be considered business events. Stable event contracts are only required for facts that need to be understood, tracked, or replayed downstream. Reliable delivery and consumption idempotence belong to `02-Core Concepts` and will not be discussed here.
+A unique index on `video_id` identifies at most one candidate. Check access rights before returning it.
 
-### 2.3 Blob: opaque object with large content
+### Range query
 
-Blobs include images, videos, compressed packages, documents and model files. Applications generally do not query its internal bytes through SQL conditions, but access them as a whole or segmented through Object Key.
+For the next page of an author's posts, pass both sort fields from the last row of the previous page:
 
-Usually two parts are separated:
-
-```text
-Database: owner, permissions, status, object_key, size, checksum, version
-Object storage: actual byte content
-```
-
-The reason is not that "databases absolutely cannot save binary", but that the transmission, expansion, life cycle and access methods of large objects are obviously different from small business records.
-
-### 2.4 Derived View: Data generated for reading
-
-Derived data is calculated from other authoritative facts, such as:
-
-- Search index;
-- News Feed Timeline；
-- Popular list;
-- Daily play volume aggregation;
-- Report model;
-- Thumbnails and transcoded files.
-
-To determine whether it is derived data, you can ask:
-
-> If this data is lost in its entirety, can it be correctly reconstructed using only other authoritative data?
-
-If you can, it's usually derived data. If not, it must be revisited to see if it preserves irreplaceable original facts.
-
-## 3. Source of Truth: Who do you listen to when there is a conflict?
-
-A Post may exist simultaneously in:
-
-- Post Database；
-- Redis cache;
-- search engine;
-- User Timeline;
-- Analyze warehouse.
-
-This does not mean there are five equal data sources. generally:
-
-```text
-Post in Post Database = authoritative fact
-The other four = copies or derivatives targeting different read paths
-```
-
-After clarifying the authoritative facts, the following questions can be answered:
-
-- Where to modify first when editing the text;
-- What is displayed when the search results conflict with the details page;
-- Which status prevents further access when deleting a post;
-- Where to rebuild the Timeline when it is damaged;
-- How to judge whether Backfill is complete.
-
-### Source Owner is not equal to the storage administrator
-
-Source Owner is the business boundary. For example, Payment Service has payment status; although Database Platform Team operates and maintains the underlying Instance, it cannot interpret the meaning of payment at will.
-
-A business domain can put different data into different physical storages, but the modification entry should still be clear. Multiple services writing directly to the same record can obscure status rules and recovery responsibilities.
-
-### Source of Truth does not mean that it will always be read synchronously.
-
-Just because the homepage can be read from Timeline for low latency does not mean that Timeline becomes the authoritative source for Post. Removal or permission determination may still require newer authoritative status or specialized filtering data.
-
-## 4. Access Pattern determines data organization
-
-The access mode cannot just write "query posts". It should at least spell out filtering, sorting, result size, and latency requirements.
-
-### Check
-
-```text
-GET Video by video_id
-```
-
-A primary key or unique index on `video_id` supports this lookup. The filter is highly selective: at most one video matches, even in a table with millions of rows.
-
-### Range and sorting query
-
-```text
-GET posts by author_id
-WHERE created_at < cursor_time
+```sql
+SELECT post_id, created_at, content
+FROM posts
+WHERE author_id = :author_id
+  AND deleted_at IS NULL
+  AND (created_at, post_id) < (:cursor_time, :cursor_id)
 ORDER BY created_at DESC, post_id DESC
-LIMIT 20
+LIMIT 20;
 ```
 
-Features: Equivalent prefix plus ordered range. The order of composite indexes should be close to filtering and sorting, rather than just throwing all fields in randomly.
+Omit the cursor predicate on the first page. Use non-null sort fields and a unique, stable `post_id`. If the page ends at time T with ID 42, a post at T with ID 41 still qualifies. A time-only predicate would skip it. An ordered index on `(author_id, created_at DESC, post_id DESC)` matches the equality prefix and descending range.
 
-### Relationship query
+### Relationship lookup
 
-```text
-List people I follow
-List people who follow me
-```
+“Whom do I follow?” starts with `(follower_id, followee_id)`. “Who follows me?” starts with `(followee_id, follower_id)`. One relationship often needs two index directions.
 
-These are two directions. `(follower_id, followee_id)` supports the first direction; the second direction usually also requires a reverse index. The data is the same, but the access direction is different, and the organization may be different.
+### Full-text search
 
-### Full text search
-
-```text
-Search for posts that contain keywords and are visible to the current user
-```
-
-Full-text retrieval requires word segmentation, relevance and inversion capabilities, often using derived search indexes. The authoritative database still maintains text and visibility status.
+Find posts matching keywords that the viewer may read. An inverted index can retrieve and rank candidates. The post service still owns the text and visibility rules.
 
 ### Geospatial query
 
-```text
-Find stores open within 3 km of your current location
-```
+Find open stores within 3 km. Retrieve nearby candidates, check distance and opening hours, and confirm volatile facts such as price or inventory with their owners.
 
-It requires distance or area filtering capabilities. After returning to the candidate location, volatile business status such as inventory and price may still need to be confirmed by the corresponding authoritative service.
+### Graph traversal
 
-### Graph relationship query
-
-```text
-Find relationships between two people with up to three hops
-```
-
-Multi-hop traversal is different from a simple one-hop watch list. Only when the multi-hop relationship itself is the core high-frequency query, special graph query capabilities are needed; do not use the graph database by default just because the data is "relationship".
+Find paths of up to three hops between two people. Consider specialized graph support when multi-hop traversal dominates the workload, not merely because records are related.
 
 ### Aggregation query
 
-```text
-Statistics of play time in the past year by region and day
-```
+Sum playback time by day and region over the past year. Isolate the historical scan from short online transactions and specify how fresh the totals must be.
 
-It scans and aggregates large amounts of historical data and generally should not directly occupy the main resources of an online transaction database. Data freshness can often be lower than online detail queries.
+## News Feed access patterns
 
-## 5. An executable Access Pattern table
+| Operation | Filter and result | Load | Correctness and freshness |
+|---|---|---|---|
+| Post details | One visible, undeleted `post_id` | High read QPS | Enforce current access and deletion state |
+| Author page | `author_id`, newest 20 posts | Online | Allow brief indexing lag |
+| Home feed | `viewer_id`, 20 ranked entries | Highest read QPS | Allow stale ranking but enforce permissions |
+| Search | Keywords and language, top 20 by relevance | Online | Aim for visibility within one minute |
+| Post count | Aggregate by region and time | Background | Hourly updates may suffice |
 
-Take News Feed as an example:
+Treat these as example targets. Define measurable freshness separately from [consistency and session guarantees](../../02-core-concepts/03-cap-and-consistency-model/03-consistency-model-and-session-guarantee.md).
 
-| Operations | Positioning & Filtering | Sorting/Scaling | Peaks & Latency | Freshness/Correctness |
-|---|---|---|---|---|
-| Get post details | `post_id`, not deleted and visible | 1 item | Gaodu QPS, online | Deletions and permissions must take effect in a timely manner |
-| Author home page | `author_id` | Reverse chronological order, 20 per page | Online | Acceptable short indexing delays |
-| Home Feed | `viewer_id` | Rank/reverse time order, 20 per page | Highest read QPS, online | Timeline can be slightly older, permissions cannot be bypassed |
-| Search posts | Keywords, language, visibility | Relevance, 20 per page | Online | Seconds to minutes indexing latency acceptable |
-| Count the number of posts | Time, region | Aggregation results | Backend/Analysis | Hourly freshness may be enough |
+## One record, several read paths
 
-"Can be slightly older" must ultimately be within a range that is acceptable to the business, such as "search for new content to be visible within one minute." How the consistency model provides this semantics, linked to `02-Core Concepts/03-CAP and Consistency Model`.
+Use the authoritative post for updates by ID, an ordered index for author pages, an inverted index for keyword relevance and a materialized view for a reader's timeline if the workload warrants it. Each copy needs a purpose, source and freshness contract.
 
-## 6. The same data may serve multiple reads, but do not force one layout to handle them all.
+## Latency and resource budgets
 
-Authoritative records for Post are suitable for:
+- **Online:** a person waits for a login, a detail page or a seat hold. Bound scans and page sizes and keep dependencies short.
+- **Background:** transcoding and index backfills need throughput limits and resumable progress so they do not crowd out online requests.
+- **Analytical:** revenue and retention reports may scan long periods. Isolate compute and define how old the inputs can be.
 
-- Press `post_id` to update and check;
-- Maintain author, text, visibility and deletion status.
-
-But the following read shapes are different:
-
-- Pagination by author and time;
-- Sort by keyword relevance;
-- Pre-generated Timeline for each reader;
-- Aggregated by day and region.
-
-These queries can be served using an Index, Materialized View, or a standalone Derived Store. The key is not "there can only be one database" but that each copy has a clear purpose, Source of Truth, and Freshness Contract.
-
-## 7. Online, background and analysis are not at the same latency level
-
-### Online request
-
-The user is waiting, such as logging in, opening details, and locking the base. Features are:
-
-- Strict latency targets;
-- A single read should have an upper bound;
-- Too many dependencies will increase tail latency;
-- Returning too much data requires paging or truncation.
-
-### Background tasks
-
-For example, transcoding, generating thumbnails, and indexing Backfill. Features are:
-
-- A single task can run for a long time;
-- Pay more attention to throughput, recoverable progress and resource budget;
-- Can be processed in batches;
-- Should not crowd the main online link.
-
-### Analysis query
-
-Such as monthly revenue and user retention. Features are:
-
-- Large scanning span and aggregation volume;
-- Usually accepts older data;
-- Need to isolate resources from online transactions;
-- The output may be a new derived dataset.
-
-Latency category is a part of the access pattern that directly affects whether different data copies and storage types are required.
-
-## 8. How to list data in three cases
+## Data inventories for three systems
 
 ### Ticket Booking
 
-| Data | Personas | Authoritative Facts | Primary Visits |
+| Data | Data role | Source | Primary access patterns |
 |---|---|---|---|
 | Show, Seat | Entity | Catalog / Inventory Store | List seats by show |
 | Reservation | Entity | Reservation Store | Query by reservation ID, user, status |
-| Payment | Entity / State Machine | Payment Store | Query by payment ID, business unique key |
+| Payment | Entity / State Machine | Payment Store | Query by payment ID, business key |
 | Payment Callback | Event | Original receipt record | Deduplication and auditing by provider event ID |
-| Available seat count | Derived View | Derived from seat status | Quick display, not used as the basis for final deduction |
+| Available seat count | Derived View | Derived from seat status | Display only, not a guarantee of availability |
 
-The "cannot oversell" mechanism is not implemented in the data list, but the data list will indicate that the inventory record must be authoritatively conditionally modified.
+Prevent overselling by claiming a seat conditionally in authoritative inventory, never by decrementing a displayed availability estimate.
 
 ### YouTube
 
-| Data | Personas | Authoritative Facts | Primary Visits |
+| Data | Data role | Source | Primary access patterns |
 |---|---|---|---|
-| Video Metadata | Entity | Metadata Store | `video_id` Check, paging by owner |
-| Original video | Blob | Source Object | Upload, segmented reading, transcoding input |
-| Transcoded file | Derived Blob | Generated from specified source version | Play by definition |
+| Video Metadata | Entity | Metadata Store | Lookup by `video_id`, pagination by owner |
+| Original video | Blob | Source Object | Upload, range reads, transcoding input |
+| Transcoded file | Derived Blob | Generated from specified source version | Select a rendition by resolution and bitrate |
 | Search Document | Derived View | Derived from Metadata | Keyword search |
-| Play Event | Event | Appendable Event Recording | Analysis Ingestion |
-| Play statistics | Derived View | Play Event aggregation | Display and reports |
+| Play Event | Event | Append-only event log | Analytics ingestion |
+| Play statistics | Derived View | Aggregated playback events | Display and reports |
 
 ### Multi-tenant data platform
 
-| Data | Personas | Authoritative Facts | Primary Visits |
+| Data | Data role | Source | Primary access patterns |
 |---|---|---|---|
-| Workspace, Item | Entity | Metadata Store | Always check and enumerate with `tenant_id` |
-| Item Definition | Versioned Blob/Document | Definition Store | Read by Item and version |
-| Operation, Attempt | Entity / Event-like state | Operation Store | Query by status, item, time |
-| User files and tables | Blob/Table | Shared Data Storage | Access after authorization by Item |
-| Logs and Metrics | Event / Time Series | Telemetry Store | Query by Tenant, Operation and Time |
+| Workspace, Item | Entity | Metadata Store | Look up and list within `tenant_id` |
+| Item Definition | Versioned Blob/Document | Definition Store | Read by item and version |
+| Operation, Attempt | Entity / Execution record | Operation Store | Query by status, item, time |
+| User files and tables | Blob/Table | Shared Data Storage | Check item authorization before access |
+| Logs and Metrics | Event / Time Series | Telemetry Store | Filter by tenant, operation and time |
 
-The core here is not to back database products, but to allow Tenants, Items, Operations and large-scale data to have different and clear uses and life cycles.
+Item metadata, execution attempts and user content have different retention and access rules even when they share the same tenant boundary.
 
-## 9. Hidden risks in access patterns
+## Access pattern pitfalls
 
 ### Unbounded query
 
-"List all posts by a user" will grow over time. Change to stable paging and limit the size of each page.
+"List all posts by a user" will grow over time. Use a stable order and cap each page.
 
 ### Low selectivity filtering
 
-Just querying by `status = ACTIVE` may match most records. More efficient prefixes such as Tenant, Owner, Time, or Task Queue Grouping are often also required.
+If most records match `status = ACTIVE`, narrow the scan by tenant, owner, queue or time range as appropriate.
 
 ### Unstable paging
 
 Records can share the same `created_at`. Break ties with a stable unique ID and include both fields in the cursor. See [Stable Ordering and Cursor Pagination](../../02-core-concepts/10-time-ordering-and-unique-id/04-stable-ordering-and-cursor-pagination.md).
 
-### Filter permissions in memory after reading
+### Filtering after retrieval
 
-If you first fetch 10,000 items and then filter to 20 items at the application layer, the delay and risk of data exposure will increase. It should be clear whether permissions can enter the query path and how derived indexes carry verifiable access information.
+Fetching 10,000 items to find 20 authorized results increases latency. Apply scope and visibility filters as early as possible and enforce current authorization before returning any data.
 
-### Treat counting as an absolute fact
+### Treating counts as guarantees
 
-The accuracy requirements for likes, plays and available seats are different. The first two may accept aggregation delays; final seat deductions cannot rely on stale counts. Don’t use the same data semantics just because the fields are all called count.
+Like and play counts may tolerate aggregation lag. A seat purchase requires a successful inventory update, not a positive cached count.
 
-## 10. Complete the checklist
+## Access pattern checklist
 
-- [ ] not only lists the table name, but also records the data role, owner and life cycle;
-- [ ] An authoritative source can be pointed out for each derived data;
-- [ ] Core queries are clearly written with filtering, sorting, scaling and paging;
-- [ ] distinguishes between online, backend and analytical access;
-- [ ] Indicate freshness and permission requirements, rather than generally saying "eventually consistent";
-- [ ] identified the forward/reverse relationship query and stable sorting requirements;
-- [ ] No replication, sharding, message retries or storage engine algorithms are discussed in this article.
+- [ ] Record the role, owner and lifecycle of each data type.
+- [ ] Identify the authoritative inputs for each derived view.
+- [ ] Specify filters, ordering, result limits and pagination for core queries.
+- [ ] Distinguish online, background and analytical work.
+- [ ] Define freshness targets and permission checks separately.
+- [ ] Check both relationship directions and test ties at page boundaries.
 
-[Return to the table of contents of this chapter](../README.md)
+[Data and storage overview](../README.md)

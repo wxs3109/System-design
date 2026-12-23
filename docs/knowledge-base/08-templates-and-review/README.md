@@ -1,6 +1,6 @@
-# Template and review
+# Templates and review
 
-A structure for unifying case notes and mock interviews.
+Use these reference tools during a case or mock interview. Choose the form that fits the exercise and keep the answers in your own notes.
 
 - [System design case template](system-design-template.md)
 - [Capacity estimation template](back-of-envelope-template.md)

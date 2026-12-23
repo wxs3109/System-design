@@ -1,13 +1,13 @@
 # URL Shortener: Review and practice
 
-This article adds no new knowledge. Read the [main line](01-url-shortener-the-main-line-of-progressive-design.md), close it, and rebuild the design in 45 minutes.
+Read the [main line](01-url-shortener-the-main-line-of-progressive-design.md), close it, and rebuild the design in 45 minutes.
 
 ## 1. A 45-minute interview walkthrough
 
 | Minute | What to do | What to say |
 |---|---|---|
 | 0–5 | Requirements | Create, redirect, custom alias, expiry, disable. Out: editing targets, analytics product, branded domains. Ask: is the mapping immutable? Do we need per-click stats? |
-| 5–10 | Estimates | 1 M redirects/s, 10 k creates/s, 100:1; 150 B links × 500 B ≈ 75 TB; 7 Base62 chars ≈ 3.5 T codes; hot set ~10 GB fits in memory |
+| 5–10 | Estimates | 1 M redirects/s, 10 k creates/s, 100:1; 150 billion records × 500 bytes per record ≈ 75 TB; 7 Base62 chars ≈ 3.5 T codes; hot set ~10 GB fits in memory |
 | 10–15 | API + data model | `POST /links` with Idempotency-Key, `GET /{code}` → 302; one table keyed by code; status and expiry on the row |
 | 15–20 | Minimal design | Stateless service + one table; show the create and redirect flows |
 | 20–28 | Code generation | Compare hash-truncate / random / counter ranges; pick counter ranges with permutation or random + conditional insert; aliases via conditional insert |
@@ -18,7 +18,7 @@ This article adds no new knowledge. Read the [main line](01-url-shortener-the-ma
 
 ## 2. Follow-up questions with model answers
 
-**Why not use MD5 of the URL as the code?** Truncating to 42 bits makes collisions likely at 150 B links (birthday bound ~2^21 ≈ 2 M links), so a collision path is mandatory anyway; and identical URLs from different owners would share a code, breaking per-owner delete and stats. Hashing only helps if deduplication is a product requirement.
+**Why not use MD5 of the URL as the code?** Truncating to 42 bits makes collisions likely at 150 billion links (birthday bound $2^{21} \approx 2$ million links), so a collision path is mandatory anyway; and identical URLs from different owners would share a code, breaking per-owner delete and stats. Hashing only helps if deduplication is a product requirement.
 
 **How do you avoid two servers issuing the same code?** Each server leases a disjoint block of integers from an allocator that updates `next_block` with compare-and-set. Blocks are never reissued, so a crash only wastes IDs.
 
@@ -34,7 +34,7 @@ This article adds no new knowledge. Read the [main line](01-url-shortener-the-ma
 
 **How do you expire links?** Check `expires_at` on every redirect, so correctness does not depend on cleanup. A background job deletes expired rows later to reclaim storage; codes are not reused.
 
-**How would you go multi-Region?** Reads first: asynchronous replicas of the Link Store and caches in each Region; creates stay in one Region of record (or each Region owns a disjoint ID range). Disable propagation via the deny list event. Multi-writer for aliases is the hard part — see the [Parking Lot](PARKING-LOT.md).
+**How would you go multi-Region?** Reads first: asynchronous replicas of the Link Store and caches in each Region; creates stay in one Region of record (or each Region owns a disjoint ID range). Disable propagation via the deny list event. Multi-writer for aliases is the hard part — see the [Parking Lot](PARKING-LOT.md#2-multi-region-reads-and-writes).
 
 **What if the database is down?** Redirects for cached codes continue; misses fail fast with 503 rather than timing out; creates fail explicitly. Idempotency keys make the client retry safe.
 

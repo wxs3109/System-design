@@ -2,15 +2,19 @@
 
 A content delivery network (CDN) caches content at sites near users. Each site, called a point of presence (PoP), can serve a cache hit without contacting the original server (the origin). This reduces latency, origin bandwidth, and repeated reads at the origin.
 
-```text
-Client -> DNS / Anycast -> Edge PoP -> Origin Shield (optional) -> Origin
-                              | hit
-                              +----> response
+```mermaid
+flowchart TD
+  C[Client] -. lookup .-> D[DNS resolver]
+  D -. address .-> C
+  C -->|request| E[Edge PoP]
+  E -->|response| C
+  E -->|miss| S[Optional origin shield]
+  S -->|miss| O[Origin]
 ```
 
-This section uses a CDN only as an external component: how requests hit the edge, which configurations alter caching and security semantics, and how failures surface. How objects are organized at the origin belongs in [Large Objects and Object Storage](../../03-data-and-storage/06-large-object-and-object-storage/). Complete video-upload, transcoding, and playback flows belong in [Case Studies](../../06-case-design/).
+For the origin data model, see [Large Objects and Object Storage](../../03-data-and-storage/06-large-object-and-object-storage/README.md). For a worked example, see [video streaming](../../06-case-design/02-specific-application-system/05-video-streaming/README.md).
 
-## The Immediate Problem It Solves
+## When a CDN reduces latency and origin load
 
 A CDN is appropriate for workloads where:
 
@@ -31,7 +35,7 @@ It does not automatically optimize responses that are uncacheable, unique to eve
 5. Response headers and CDN rules determine whether and how long the edge caches the response.
 6. Later requests with the same cache key may hit that copy.
 
-“The same request” is determined entirely by cache-key configuration, not by a natural-language judgment. A CDN accepting a purge does not mean that every edge node worldwide deletes the object at the same instant.
+A matching cache key identifies a candidate, not permission to serve it. Check authorization, response reuse rules and freshness before serving a hit. A CDN accepting a purge does not mean that every edge node worldwide deletes the object at the same instant.
 
 ## Cache Keys Are Central to Correctness
 
@@ -56,16 +60,16 @@ Do not add every header, cookie, and query parameter to the key. Include only di
 
 ## TTL, Cache-Control, and Stale Content
 
-Edge retention may be influenced simultaneously by the origin's Cache-Control header, CDN behavior rules, default TTL, minimum and maximum TTL, and error-caching policy. Determine who has final authority.
+Distinguish storage from freshness: a stored response may require revalidation, and a fresh response may be evicted. Check the interaction between the origin's Cache-Control header, CDN behavior rules, default TTL, minimum and maximum TTL, and error-caching policy. Determine who has final authority.
 
 Operational meanings of common response directives:
 
 | Directive | Meaning in use |
 |---|---|
-| max-age | How long a browser or shared cache may use the response; exact interpretation depends on context |
-| s-maxage | Specifies retention for a shared cache |
-| no-store | The response should not be stored |
-| private | A shared cache should not reuse the response for other users |
+| max-age | Freshness lifetime in seconds, unless a more specific directive applies |
+| s-maxage | Shared-cache freshness lifetime in seconds; overrides max-age and Expires in shared caches, not private caches |
+| no-store | Caches must not store the response |
+| private | Unqualified private prohibits shared caches from storing the response. A private cache may store it subject to other rules. |
 | stale-while-revalidate | Allows a stale response briefly while refreshing it in the background |
 | stale-if-error | Allows stale content for a bounded period when the origin fails |
 
@@ -98,7 +102,7 @@ Actively ask the CDN to delete or bypass an old object. This suits content that 
 
 Versioned URLs are the default update mechanism. Purging is a control operation that requires observation and origin protection. They can be combined.
 
-## Origin and Origin Protection
+## Protecting the origin during traffic spikes
 
 Reducing normal traffic does not mean the origin can be provisioned for nearly zero traffic. All of these events can suddenly raise the origin-fetch rate:
 
@@ -110,7 +114,7 @@ Reducing normal traffic does not mean the origin can be provisioned for nearly z
 - a miss on a popular object;
 - CDN bypass, partial failure, or a provider switch.
 
-An origin shield lets multiple edge PoPs fetch through one shared caching layer, reducing duplicate requests for the same object to the origin. It still has finite capacity. The application should also configure origin-fetch timeouts, concurrency limits, request coalescing, bandwidth budgets, and overload degradation.
+Without a shield, the edge fetches directly from the origin. An origin shield lets multiple edge PoPs fetch through one shared caching layer, reducing duplicate requests for the same object to the origin. It still has finite capacity. The application should also configure origin-fetch timeouts, concurrency limits, request coalescing, bandwidth budgets, and overload degradation.
 
 Where possible, the origin should accept requests only from the trusted CDN, preventing an attacker from bypassing the edge and directly attacking a public address. Options include a private network connection, origin access identity, mutual TLS (mTLS, where the CDN and origin verify each other's certificates), signed headers, or firewall allowlists.
 
@@ -134,7 +138,7 @@ Answer:
 
 - who issues an access capability and whether it binds an object, user, tenant, or path scope;
 - the token lifetime, clock skew, and replay window;
-- whether the CDN validates authorization before or after the cache lookup;
+- how the CDN verifies authorization before serving any cached or fetched response;
 - whether cached objects may be shared among authorized users;
 - how long old tokens and edge copies remain usable after a user's permission is revoked;
 - whether the origin rejects access that bypasses the CDN.
@@ -171,7 +175,7 @@ At minimum, estimate and observe:
 
 A high request hit rate but low byte-hit ratio may mean small files hit while large videos continually cause origin fetches. Conversely, hits on a few large objects may save substantial bandwidth. Examine both metrics.
 
-## Common Product Forms
+## Selecting a CDN and planning failover
 
 CloudFront, Cloudflare, Fastly, Azure Front Door/CDN, and Google Cloud CDN all provide edge delivery, but differ in routing entry points, purging, logging, edge computing, private origin access, WAF, price, and geographic coverage.
 
@@ -187,7 +191,7 @@ When selecting a product, focus on:
 
 Do not select a provider solely by its claimed number of PoPs. Test with your own object sizes, geographies, hit rates, and origin paths.
 
-## Is Multi-CDN Necessary?
+### When is a second CDN worth the cost?
 
 Multiple CDNs can improve provider-level fault isolation, coverage in particular geographies, and pricing leverage, but add:
 
@@ -197,9 +201,9 @@ Multiple CDNs can improve provider-level fault isolation, coverage in particular
 - cold-cache pressure on the origin after failover;
 - configuration drift and harder troubleshooting.
 
-Introduce multi-CDN only when the failure risk or geographic differences of one CDN exceed these costs. The corresponding topic in this chapter owns the DNS and global-entry contract.
+Introduce multi-CDN only when the failure risk or geographic differences of one CDN exceed these costs. See [DNS and global traffic entry](../01-dns-and-global-traffic-entry/README.md) for routing and failover limits.
 
-## Remaining Application Responsibilities
+## CDN configuration and access-control responsibilities
 
 - Decide which responses may be shared and which must be private or no-store.
 - Design a stable and secure cache key.
@@ -219,11 +223,3 @@ Introduce multi-CDN only when the failure risk or geographic differences of one 
 - [ ] Estimated hit rate, byte-hit ratio, origin-fetch bandwidth, and cost.
 - [ ] Considered cold caches, purge storms, origin failure, and geographic errors.
 - [ ] Introduced multi-CDN only for an explicit provider-level requirement.
-
-## Not Covered in Depth Here
-
-- internal CDN routing, cache eviction, and consistency protocols;
-- object-store data models and lifecycle;
-- complete architectures for video upload, transcoding, recommendation, and playback;
-- detailed contracts for DNS, load balancers, and API gateways;
-- designing a CDN itself as a globally distributed system.

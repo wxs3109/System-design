@@ -1,29 +1,29 @@
-# Design Recommendation System
+# Designing a recommendation system
 
 ## Case positioning
 
-This case trains an end-to-end closed loop of personalized recommendations, rather than just discussing a certain machine learning model. The main chain is fixed as:
+Design the whole recommendation service, not just its ranking model. Trace one request through serving and feedback:
 
-> Candidate Generation → Feature Retrieval → Ranking → Serving → Feedback Loop → Experimentation
+> Retrieve candidates and features, rank eligible items, then serve the results. Record feedback against the original experiment assignment.
 
-The focus is on how to combine multiple candidates and features with different degrees of age under strict online deadlines to obtain recommendation results that are downgradeable, interpretable, and experimentally verifiable; while ensuring that behavioral feedback, experimental attribution, privacy, and policy filtering are not destroyed by system links.
+The serving path must combine candidates and features of different ages within a strict deadline. Define a safe fallback, explain the ranking and preserve the evidence needed to evaluate it.
 
 ## Case portrait
 
 | Dimensions | Focus |
 |---|---|
 | Primary Archetype | Personalized Retrieval and Multi-stage Ranking |
-| Core invariants | Do not return content that you are not authorized to display or that violates policies; the experimental bucketing of a request is stable and traceable; the attribution of exposure, clicks, and conversions cannot be contaminated by duplication or stringing |
-| Design Drivers | Relevance、P99 Latency、Freshness、Availability、Experiment Integrity、Cost |
-| Traffic / Data Shape | High read traffic, multi-channel parallel candidates, online feature checking, high-frequency behavioral events, coexistence of offline and real-time pipelines |
-| Failed policy | Downgrade by deadline after candidate source or feature times out; policy filtering Fail-closed; return safe non-personalized results when personalization is not available |
-| Security Boundary | Consent, PII, user portrait access, content security, brush volume and sorting manipulation, experimental data isolation |
+| Core invariants | Serve only authorized items. Keep experiment assignment stable and traceable. Tie each impression, click and conversion to the correct request without counting duplicates. |
+| Design Drivers | Relevance, P99 Latency, Freshness, Availability, Experiment Integrity, Cost |
+| Traffic / Data Shape | High read traffic, parallel candidate retrieval, online feature lookups, frequent behavioral events, offline and real-time pipelines |
+| Failure strategy | Drop slow candidate sources before the deadline. Fall back to non-personalized results when needed, but omit any item whose eligibility is unknown. |
+| Security Boundary | Consent, PII, access to user profiles, content security, artificial engagement and ranking manipulation, experimental data isolation |
 
 ## Scenario and scope
 
 ### Scope
 
-- Generate multiplex candidates for users and contexts, merge, deduplicate and control the budget of each source.
+- Retrieve candidates from multiple sources for each user and context. Set a budget for each source, then merge and deduplicate the results.
 - Obtain online/near-line features, perform rough and fine sorting, and return results within deadline.
 - Perform qualification, permissions, content security, frequency control and business policy filtering before final response.
 - Record Request, Experiment Assignment, Exposure, Click, Conversion and other events to support training, evaluation and experiment attribution.
@@ -45,45 +45,40 @@ Suppose `GET /recommendations?limit=10` has a 100 ms deadline. Assign the user t
 4. **Serve (30 ms).** Check current visibility and policy even on fallback. Return up to ten eligible items; omit items whose eligibility is unknown. Log the ordered IDs, rule version and fallback reason.
 5. **Learn asynchronously.** Log an exposure only when an item is shown. Join clicks to exposures by request and item ID, deduplicate by event ID, and update topic counts for later requests where consent allows. Compare clicks per exposure between groups alongside latency and fallback rate. A returned but unseen item is not a negative example.
 
-## Must answer main chain
+## Recommendation Pipeline: Six Design Decisions
 
 ### 1. Candidate Generation
 
-- Do candidates come from collaborative filtering, content similarity, attention relationships, Trending, rule recall or retrieval systems?
-- How to define the Recall, Latency, Freshness, cost and quantity budget of each candidate?
-- How to deal with multi-channel parallel timeout, insufficient results, duplicate content and single source crowding?
+- Which sources contribute items: similar content, collaborative filtering, followed accounts, trends or rules?
+- Set recall, latency, freshness, cost and candidate-count targets for each source. What happens if one source times out, returns duplicates or crowds out the others?
 
 ### 2. Feature Retrieval
 
-- Who owns the user, content, context and cross-features respectively? How are online and offline features consistently defined?
-- How are Feature Freshness, Missing Values, Default Values, Versions and Point-in-time Correctness expressed?
-- When the Feature Store slows down or returns partial results, which features can be downgraded and which policy fields must be Fail-closed?
+- Who owns user, item, context and interaction features? How do training and serving share definitions and versions without leaking future information into training?
+- Which missing or stale features have safe defaults? Which missing policy fields require excluding an item?
 
 ### 3. Ranking
 
-- What goals are optimized for rough ranking, fine ranking and re-ranking, and how much Deadline and Compute Budget are allocated?
-- How to deal with multi-objective trade-offs, content diversity, new content exploration, frequency control and policy constraints?
-- How to bind Model / Feature / Rule Version and reproduce the results once?
+- How much time and compute can each ranking stage use? How do you trade relevance against diversity, exploration and repetition limits?
+- Which model, feature and rule versions must you retain to reproduce a decision?
 
 ### 4. Serving
 
-- How are request-level deadlines propagated along candidate sources, features, and model calls and canceling overdue work?
-- What is the fallback level for insufficient candidates, model failure, old features, or system overload?
-- Can the cache cache candidates, embeddings, features or final results? How do personalization and permissions enter the Cache Key?
+- How do you propagate the request deadline, cancel overdue work and select a fallback when a dependency fails?
+- Which candidates, embeddings, features or final results can you cache? How do permissions and personalization affect the cache key?
 
 ### 5. Feedback Loop
 
-- What stable IDs are used to associate Request, Candidate, Rank, Exposure, Click, and Conversion?
-- How does duplicate, late, out-of-order, bot or missing exposure affect labels and metrics?
-- How to avoid Position Bias, Selection Bias, Feedback Loops and only reinforce existing popular content?
+- Which IDs connect requests, candidate positions, impressions, clicks and conversions? How do late, duplicated or missing events affect labels?
+- How do you measure position and selection bias instead of reinforcing only the most popular items?
 
 ### 6. Experimentation
 
-- Bucketing by User, Session or Request; how to handle cross-device, anonymous-to-login and experiment mutual exclusion?
-- How is Assignment consistent and auditable across request paths, logs, and downstream metrics?
-- What are Guardrail Metric, Sample Ratio Mismatch, Novelty Effect, Delayed Conversion and Rollback Conditions?
+- Should assignment be stable per user, session or request? How will retries, multiple devices and caches affect group membership?
+- Distinguish assignment from actual exposure. Compare group sizes, latency and fallback rates before attributing a change in engagement to the model.
+- Which guardrail metrics and thresholds trigger rollback? How do you account for novelty effects and delayed conversions? How do you keep mutually exclusive experiments from enrolling the same user?
 
-## Issues that must be quantified and accepted
+## Measurements and acceptance criteria
 
 - Break down the end-to-end P95/P99 Latency Budget and define the minimum quality of results that can still be returned after a timeout.
 - Simultaneously measure online Relevance, Coverage, Diversity, Freshness, user long-term value and system cost, and cannot just give a single CTR.
@@ -98,17 +93,17 @@ Suppose `GET /recommendations?limit=10` has a 100 ms deadline. Assign the user t
 | Adjacent Cases | Main Question of the Case | Differences in Recommendation |
 |---|---|---|
 | [News Feed](../03-news-feed/) | Content production, following relationships, Fan-out and Timeline derivation | Recommend recall from multiple sources and optimize personalized sorting, without requiring content to come from following relationships |
-| [Search / Autocomplete](../11-search-and-autocomplete/) | Index retrieval, Fan-out and Ranking under user explicit Query | Recommendations usually do not have explicit Query and rely more on user portraits, exploration and feedback closed loops |
-| [Ads / Clickstream Analytics](../13-ads-clickstream-analytics/) | Event-time aggregation, reporting and billing verification of behavioral events | Recommended consumption behavior signals to improve online decision-making, the core is low-latency service and experimentation, not billing facts |
+| [Search / Autocomplete](../11-search-and-autocomplete/) | Retrieve and rank results for an explicit query | Recommendations usually lack an explicit query and rely more on user profiles, exploration and feedback loops |
+| [Ads / Clickstream Analytics](../13-ads-clickstream-analytics/) | Event-time aggregation, reporting and billing verification of behavioral events | Recommendation consumes behavior signals to improve online decisions. It prioritizes low-latency serving and experimentation rather than billing accuracy. |
 
-## Pre-knowledge and dependency contracts
+## Prerequisites and dependency contracts
 
 It is recommended to complete [News Feed](../03-news-feed/), [Search / Autocomplete](../11-search-and-autocomplete/), [Ads / Clickstream Analytics](../13-ads-clickstream-analytics/) and [Message Queue / Event Stream](../../01-common-basic-system/11-message-queue-event-stream/). When expanding, you must write down the freshness, deadline, failure, version, and responsibility boundaries of Feature Store, Model Serving, Event Stream, Cache, and policy services respectively.
 
-## Review Question
+## Review questions
 
 - Will more real-time features definitely improve results; what online dependencies and costs does it add?
 - How does the system ensure deadline, minimum result volume and diversity after a candidate source times out?
 - Why is recording a click not enough to form a reliable training label?
 - If the experiment is bucketed correctly, but the Exposure Event is lost, how will it contaminate the conclusion?
-- Fallback Why must permissions, policies, and privacy filtering continue?
+- Why must permission, policy and privacy filtering still apply during fallback?

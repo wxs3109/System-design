@@ -1,94 +1,59 @@
 # Data and query plane domain
 
-This field answers: **Where do the customer's files and tables actually exist? How does the computing engine read and write with high throughput? How does it ensure that readers only see the fully submitted version of the data? **
+**How can engines read and write large datasets without exposing partial results?**
 
-It handles truly large-scale data and should not forward terabytes of data to a normal API Gateway, Item Service, or Operation Service.
+The data plane owns namespaces, files, tables, partitions, manifests and snapshots. It enforces scoped access and handles staging, integrity checks, replication, backup, retention and cleanup. The control plane stores references rather than forwarding bulk data. The data plane does not edit Item definitions, grant Workspace roles or make admission decisions.
 
-## 1. Business boundaries
-
-Responsible:
-
-- Allocate data namespace for Data Store Item;
-- Files, tables, partitions, Snapshots and commit versions;
-- Staging Write, checksum atomic Commit;
-- Implementation of data access Endpoint and short-term Token;
-- Data replication, backup, retention and physical cleanup;
-- Provides scanning and query interfaces for SQL, BI and other runtimes.
-
-Not responsible for:
-
-- Manage common Item names, Owners and ETags;
-- Save Pipeline, Notebook or Report Definition;
-- Maintain Workspace Role;
-- Determine whether the Operation obtains Capacity Admission;
-- Implement the business semantics of all upper-layer Workloads.
-
-## 2. Authoritative object
+## Authoritative records
 
 ```text
 DataNamespace(tenant_id, item_id, namespace_id, region, state)
-Table(table_id, namespace_id, schema_version, current_snapshot_id)
-Partition(table_id, partition_key, data_files)
-Snapshot(snapshot_id, parent_snapshot_id, manifest_uri, committed_at)
-StagingWrite(operation_id, attempt_id, path, fencing_token, state)
-RetentionPolicy(resource_id, retention_class, purge_after)
+Table(tenant_id, table_id, namespace_id, schema_version, current_snapshot_id)
+Partition(tenant_id, table_id, partition_key, data_files)
+Snapshot(
+  tenant_id, table_id, snapshot_id, parent_snapshot_id,
+  operation_id, manifest_uri, committed_at
+)
+StagingWrite(tenant_id, operation_id, attempt_id, path, fencing_token, state)
+RetentionPolicy(tenant_id, resource_id, retention_class, purge_after)
 ```
 
-The data plane is the authoritative source of committed files, tables, and snapshots. Catalog only saves the association between Data Store Item and `namespace_id`, and does not copy all file lists.
+The catalog references `namespace_id` for a Data Store Item. It does not copy the file inventory. Start with object storage and a transactional table metadata service rather than building a distributed file system.
 
-## 3. Internal capabilities
-
-| Ability | Responsibility |
-|---|---|
-| Namespace Service | Data Store Item to data namespace mapping |
-| Table Metadata Service | Schema, Partition, Manifest, and Snapshot |
-| Object / File Storage | Save real data blocks |
-| Commit Coordinator | Verify fencing token and publish new Snapshot atomically |
-| Data Access Gateway | Verifies short-term token and path range, does not proxy big data |
-| Query Endpoint | Provides scanning, filtering, and result streaming for interactive queries |
-| Replication / Backup | Replication, backup, retention and recovery |
-
-The first version can use mature object storage plus a Table Metadata/Commit Service, without the need to implement the underlying distributed file system by yourself.
-
-## 4. Write and commit
+## Write and commit
 
 ```mermaid
 sequenceDiagram
-    participant W as Workload Worker
-    participant S as Staging Storage
-    participant C as Commit Coordinator
-    participant T as Table Metadata
-    participant O as Operation Service
-
-    W->>S: Write staging/op-100/attempt-2
-    W->>C: Commit manifest + fencing token
-    C->>C: Validate current Attempt and files
-    C->>T: Atomically publish new snapshot
-    T-->>C: snapshot-99 committed
-    C-->>W: Commit succeeded
-    W->>O: Complete Operation with snapshot-99
+    participant W as Worker
+    participant S as Staging
+    participant C as Commit service
+    participant T as Table metadata
+    participant O as Scheduler
+    W->>S: Write files for this Attempt
+    W->>C: Submit manifest, base version and token
+    C->>C: Validate staged files
+    C->>T: Conditional snapshot transaction
+    T-->>C: Committed snapshot ID
+    C-->>W: Return commit receipt
+    W->>O: Report Attempt and snapshot ID
+    O->>C: Verify commit for Operation
+    C-->>O: Confirm committed snapshot
 ```
 
-Readers always read `current_snapshot_id`. The Staging data left by the Worker crash is not visible and can be cleaned up by the background based on the Operation status and retention time.
+Enforce one commit per tenant, table and Operation. Return an existing receipt on retry. For a new commit, check the active lease, fencing epoch and expected base snapshot atomically with publishing the pointer, receipt and outbox record. A separate check before the transaction leaves a race. Advance the commit guard before allowing a replacement Attempt to write.
 
-## 5. Reading and querying
+Readers pin a committed snapshot. Unpublished staging files are invisible. Reclaim them only after checking active Attempts, manifest references and retention.
 
-There are two main ways to access:
+## Reading and querying
 
-```text
-Batch Processing Worker -> Directly read files, tables and Partitions
-Interactive Query Runtime -> Read Table Metadata -> Parallel Scan -> Streaming Return Results
-```
+| Path | Data access |
+|---|---|
+| Batch worker | Resolve a snapshot and read its files and partitions directly. |
+| Interactive runtime | Resolve table metadata, scan partitions in parallel and stream the authorized result. |
 
-The key of the result cache contains at least:
+Check current authorization before cache reuse. Include the tenant, effective access scope, policy version, query fingerprint, parameters and snapshot IDs in the cache key. A policy version alone cannot distinguish two users with different row filters.
 
-```text
-tenant_id + query_fingerprint + data_snapshot + permission_version
-```
-
-Otherwise, old and unauthorized results may be returned after the data is updated or the user revokes their rights.
-
-## 6. Main interface
+## API examples
 
 ```http
 POST /data-namespaces
@@ -100,40 +65,38 @@ POST /queries
 DELETE /data-namespaces/{namespaceId}
 ```
 
-Large file uploads from external clients usually use pre-signed URLs or chunked upload sessions, and the data does not pass through the control plane API instance.
+Large file uploads from external clients usually use pre-signed URLs or chunked upload sessions, and data bypasses the control plane API.
 
-## 7. Published and consumed events
+## Published and consumed events
 
-release:
+**Publishes:**
 
-- `DataNamespaceCreated`、`DataNamespacePurged`
+- `DataNamespaceCreated`, `DataNamespacePurged`
 - `TableSnapshotCommitted` (table, snapshot and Operation IDs; stable `event_id` on redelivery), `TableSchemaChanged`
 - `DataReplicationLagChanged`
 - `StagingCleanupFailed`
 
-Consumption:
+**Consumes:**
 
-- `ItemCreated` for a Data Store Item (filter by `item_type`), `ItemDeleting`;
-- `OperationCancelRequested`；
-- `CredentialRevoked`；
+- `ItemCreated` for a Data Store Item (filter by `item_type`), `ItemDeleting`, `ItemRestored`
+- `OperationCancelRequested`
+- `CredentialRevoked`
 - Retention and disaster recovery policy changes.
 
-## 8. Cooperation with other domains
+## How domains collaborate
 
-```text
-Asset Domain: Owns Data Store Item, references namespace_id
-Connection domain: Issuance of data access token with limited scope
-Workload domain: Worker and Query Runtime read and write data
-Operation field: Provide the current Attempt and fencing token, and receive the submission results
-Capacity field: Receive raw usage events such as scan bytes, CPU, IO, etc.
-Access domain: Define data permissions for users and operations
-```
+| Domain | Responsibility |
+|---|---|
+| Asset | Own the Data Store Item and reference its namespace. Coordinate deletion and restoration. |
+| Connection | Issue limited-scope data credentials. |
+| Workload | Read committed inputs and stage outputs per Attempt. |
+| Scheduling | Supply lease and fencing information and verify the commit receipt. |
+| Capacity | Meter reported usage, including scan bytes and I/O. |
+| Access | Define permissions for users and Operations. |
 
-## 9. When will the service be dismantled again?
+## When to split this service
 
-- Table Metadata QPS and object read and write throughput are scaled separately when they grow independently.
-- When interactive query and background batch processing compete for resources, split the Query Pool and Batch Pool.
-- When cross-Region data sovereignty requires different replication strategies, follow the Tenant/Data Classification route.
-- When a metadata hotspot occurs in a very large table, fragment the manifest by table or partition.
-
-The key contracts for this domain are: the control plane only manages location and permissions, data flows directly through the high-throughput path, and all visible results must come from submitted Snapshots.
+- Scale table metadata independently when request rate and object throughput diverge.
+- Separate interactive and batch pools when scans compete for resources.
+- Route replication by tenant and data class when regional residency policies differ.
+- Partition large manifests when table metadata becomes a hot spot.

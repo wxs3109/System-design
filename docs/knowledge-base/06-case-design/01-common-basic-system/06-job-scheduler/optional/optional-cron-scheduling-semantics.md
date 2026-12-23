@@ -1,6 +1,6 @@
 # Optional: Cron scheduling semantics
 
-Read after the one-time reliability mainline when the requirements include recurring jobs. Cron is responsible for continuously generating Executions, but does not change the reliable execution core of Execution → Attempt → Lease.
+Start with the [execution state machine](../01-job-scheduler-progressive-design-mainline.md#7-unified-state-machine-and-invariants). Cron generates occurrences; each one uses the same claim and retry protocol.
 
 ## 1. Occurrence Identity
 
@@ -14,13 +14,12 @@ The unique constraint guarantees that a Coordinator retry or repeated scan will 
 
 ## 2. Time zone and DST
 
-Cron expressions must be bound to an explicit time zone and cannot rely on the Coordinator native time zone. Products need to be predefined:
+Use the schedule’s explicit time zone rather than the coordinator’s local clock. Define how to handle daylight saving transitions:
 
-- Whether the local time skipped by daylight saving time will be run back;
-- Whether the local time of daylight saving time repetition is executed once or twice;
-- Use UTC Instant when saving `scheduledAt` while preserving the time zone and schedule version for interpretation.
+- **Spring forward:** skip a nonexistent local time or move it to the next valid instant?
+- **Fall back:** run a repeated local time once or twice? If once, choose which offset applies.
 
-This is a user-visible contract and cannot be left to some Cron Library's default behavior.
+Store `scheduledAt` as a UTC instant and retain the time zone and schedule version so the occurrence remains explainable.
 
 ## 3. Misfire Policy
 
@@ -41,10 +40,10 @@ When the last Execution has not yet ended:
 | Strategy | Behavior | Cost |
 |---|---|---|
 | Allow | New occurrences are queued normally | The same business status may be modified concurrently |
-| Queue | Wait until the previous one ends before joining the queue | Delay may continue to accumulate |
+| Queue | Wait until the previous execution ends before enqueueing | Delay may continue to accumulate |
 | Skip | This occurrence enters `SKIPPED` | Explicitly discard a plan execution |
 
-Overlap is Job-level scheduling semantics and should not be implemented through accidental preemption of Workers.
+Define overlap per job. Competition between workers for one execution does not decide whether two different occurrences may run together.
 
 ## 5. Modify, pause and resume
 
@@ -55,4 +54,4 @@ Overlap is Job-level scheduling semantics and should not be implemented through 
 
 ## 6. Stopping point
 
-Can interpret occurrence uniqueness, DST, Misfire, Overlap and version modification semantics before stopping. No further work on the Cron Parser implementation, all calendar boundaries, or the product UI.
+Explain how the scheduler identifies an occurrence, handles daylight saving time, applies misfire and overlap policies, and responds to a schedule change.

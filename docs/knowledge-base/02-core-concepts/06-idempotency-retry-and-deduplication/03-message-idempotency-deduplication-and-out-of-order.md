@@ -1,43 +1,33 @@
-# Message Idempotency, Deduplication and Out-of-order
+# Idempotent Consumption, Deduplication and Out-of-Order Events
 
-Message systems commonly use "at least once" delivery: the consumer processes successfully but crashes before confirming the message, and the Broker will deliver again. Consumers must accept duplication as normal.
+With at-least-once delivery, a consumer can commit its work and crash before acknowledging the message. Redelivery is normal. Choose a guard that protects the actual business effect.
 
-## 1. Solution A: Use business unique key directly
+## Use a natural business key
 
-News Feed's Fan-out Worker can be used:
+For a feed worker, `UNIQUE(user_id, post_id)` prevents a second entry even if the same post arrives under two event IDs. A deduplication table keyed only by event ID would not detect that case.
 
-> `UNIQUE(user_id, post_id)`
+## Use an inbox for incremental updates
 
-Repeated insertion does not create a second FeedItem when the same event is replayed. This is usually simpler than maintaining an additional "processed message table" because it directly protects the business invariants.
+An account summary must apply each credit once. Require a non-null unique key on `(consumer_name, event_id)` in the inbox and a primary key on `account_id` in the summary. This **transaction pseudocode** checks affected rows explicitly:
 
-## 2. Option B: Inbox / Processed Events
-
-When the business write does not have a natural unique key, `event_id` is saved in the consumer database:
-
-```sql
-BEGIN;
-
-INSERT INTO processed_event(consumer_name, event_id, processed_at)
-VALUES (:consumer, :event_id, CURRENT_TIMESTAMP)
-ON CONFLICT (consumer_name, event_id) DO NOTHING;
-
--- Business updates within the same transaction will only be performed if the insertion is successful.
-UPDATE account_summary SET ...;
-
-COMMIT;
+```pseudocode
+begin transaction
+claimed = insert_inbox_if_absent(consumer_name, event_id)
+if claimed == 0:
+    rollback
+    acknowledge(message)
+    return duplicate
+changed = increment_balance(account_id, amount)
+if changed != 1:
+    rollback
+    return unresolved
+commit
+acknowledge(message)
 ```
 
-"Record Processed" and "Business Write" must be in the same transaction. If you write the deduplication first and then write the business, processing will be missed after the crash; if you write the business first and then separately log the duplication, the processing will be repeated after the crash.
+The claim returns one on insertion and zero only for a previously committed duplicate. A duplicate needs no new write: its original effect already committed. Roll back on any database error and do not acknowledge an uncertain commit. If the account is missing, investigate or retry within budget. Committing the inbox alone would suppress needed work; committing the increment alone would allow a second credit. The event ID must remain stable across retries.
 
-The correct order is usually:
-
-1. Receive message;
-2. Remove duplication and submit business results in a local transaction;
-3. Confirm the message after the transaction is successful.
-
-## 3. Solution C: State machine and version condition writing
-
-For stateful objects such as orders and tasks, use legal state migration:
+## Guard state transitions with versions
 
 ```sql
 UPDATE orders
@@ -47,53 +37,37 @@ WHERE order_id = :order_id
   AND version = :expected_version;
 ```
 
-Duplicate `PaymentSucceeded` will not be migrated again. Versions also prevent old messages from overwriting new status.
+One changed row means the transition succeeded after commit. For zero rows, read the current order. The same payment may already be recorded, a prerequisite may be missing, or a different payment may conflict. Do not treat every mismatch as a harmless duplicate.
 
-## 4. How to choose the deduplication window
+## Size the deduplication window
 
-The retention time of deduplicated records covers at least:
+Keep the guard at least as long as the latest possible duplicate. If broker retention, retries and manual replay can run consecutively, a conservative bound including clock error is:
 
 $$
-T_{dedupe} \ge T_{broker-retention}+T_{max-retry}+T_{max-replay}+T_{clock-skew}
+T_{\text{dedupe}} \ge T_{\text{retention}} + T_{\text{retry}} + T_{\text{replay}} + T_{\text{skew}}
 $$
 
-If messages are retained for 7 days and the DLQ may be replayed within 30 days, there is no point in retaining only 24 hours of deduplication records. In high-risk businesses such as financial transactions, unique business keys or ledger identities should often be retained permanently instead of relying on expired cache keys.
+Seven days of broker retention and a further 30 days for dead-letter replay make a 24-hour guard inadequate. For unbounded financial replay, keep durable ledger identities. A short-lived cache entry can reduce duplicate work but cannot replace a constraint committed with the effect.
 
-Redis `SETNX` can absorb short-term duplication, but it cannot alone guarantee strong business idempotence if Redis loses data, TTL expires, or writes are decoupled from business transactions.
+## Where exactly-once processing ends
 
-## 5. Why is Exactly Once usually only a partial guarantee?
+A stream transaction might cover both the input offset and output record. An external payment or email is outside that boundary. Combine at-least-once delivery with an idempotent effect and reconciliation for unknown outcomes.
 
-Broker's Exactly Once often only covers specific boundaries, such as consumption and production within the same stream processing engine. Whenever processing also involves external databases, mail services, or payment gateways, the crash point reappears.
+## Handle out-of-order delivery separately
 
-A more reliable end-to-end goal is:
+If `OrderPaid(version=3)` arrives before `OrderPending(version=2)`, applying both in arrival order regresses the order. Deduplication does not help: these are distinct events.
 
-> At least once delivery + Idempotent effect + Reconciliable recovery
+- Route an aggregate to one ordered partition and preserve processing order where required.
+- Use monotonic versions for complete snapshots. Reject stale versions, including updates older than a deletion marker.
+- For dependent deltas, pause on a gap and fetch missing events or rebuild from the source. Skipping the gap can lose a legitimate credit.
+- If operations commute, apply them in either order but still deduplicate non-idempotent increments.
 
-The transport layer can be repeated, and the final effect of the business only appears once. For actions that are not naturally idempotent, use business ledgers, state machines, compensation, and manual review to maintain correctness.
+## Selection guide
 
-## 6. In addition to duplication, we also need to deal with disorder
-
-Deduplication does not prevent old events from arriving late. For example:
-
-1. `OrderPaid(version=3)` comes first;
-2. `OrderPending(version=2)` will arrive later.
-
-If the consumer only overrides status in order of arrival, the order will be regressed. Common processing methods:
-
-- The same aggregate ID is fixed to the same ordered partition;
-- Events carry monotonic versions or sequence numbers;
-- Conditional writing only accepts higher versions;
-- When a version gap is found, pause, make up for it, or rebuild from the source;
-- Use commutative operations when the business is naturally commutative, rather than writing the last win.
-
-## 7. Selection Guide
-
-| Scenario | Preferred Mechanism |
+| Scenario | Preferred mechanism |
 |---|---|
-| There is a clear business unique relationship | Database unique key |
-| There is no natural unique key, but consumption is written to the same database | Inbox and business write the same transaction |
-| Event update of stateful entities | State machine + version condition writing |
-| External side effects | Opposite idempotent key + local ledger/Outbox |
-| High-frequency short-term repetitions that can expire | Durable constraints plus cache deduplication |
-
-[Return to detailed directory](README.md)
+| Unique business relationship | Database uniqueness constraint |
+| Increment without a natural key | Inbox and business update in one transaction |
+| Entity transition | State and version checks |
+| External effect | Provider idempotency key, local ledger and reconciliation |
+| Frequent short-term duplicates | Cache in front of durable guards |

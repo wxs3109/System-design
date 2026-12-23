@@ -1,112 +1,74 @@
-# Idempotent API and External Side Effect
+# Idempotent APIs and External Side Effects
 
-## 1. What is idempotence?
+## What makes a request idempotent?
 
-An operation performed once and performed multiple times has the same final business effect on the system, which is called idempotent. It does not require that every response be exactly the same, nor does it mean that the request is costless.
+Repeating one logical operation has the same intended effect as executing it once. The response can differ and each attempt still costs resources.
 
-| Operation | Is it usually idempotent | Reason |
+| Example | Idempotent? | Why |
 |---|---|---|
-| `GET /users/42` | Yes | Do not modify business status |
-| `DELETE /users/42` | Yes | In the end, the target does not exist; subsequent responses may become 404 |
-| `PUT /profiles/42` sets the complete state | usually | repeatedly sets to the same target state |
-| `POST /payments` Deduction | Default No | Each call may generate new deductions |
-| `POST /payments` + server-side idempotent key | Can be done | Multiple requests are mapped to the same business operation |
-| `balance = balance + 100` | No | Repeated execution will accumulate |
+| `GET /users/42` | Yes | Reads the profile without modifying it. |
+| `DELETE /users/42` | Yes | The target remains absent even if a retry returns 404. |
+| `PUT /profiles/42` | Yes, for replacement | Reapplying the same representation sets the same state. |
+| `POST /payments` | Not by default | Each call could create a new payment. |
+| `POST /payments` with enforced idempotency | Within the key's scope and lifetime | Attempts map to one operation. |
+| `balance = balance + 100` | No | Each execution adds another 100. |
 
-The HTTP method is just a protocol layer prompt and is not enough to prove the security of the business implementation. A `GET` if written as a side effect, a `PUT` if appending new records each time may still produce duplicate results.
+Check the implementation, not just the method name. A unique payment row does not by itself prevent a second charge or receipt. Check request handling, database writes and external effects separately.
 
-There are also three levels to distinguish:
+## Scope the key to one intent
 
-- **Request Idempotence**: The same logical request only creates one business result.
-- **Data writing is idempotent**: Repeated writing will not produce a second record.
-- **Side effects are idempotent**: External actions such as emails, text messages, and refunds are not repeated.
-
-## 2. The client generates stable idempotent keys
-
-The client generates an unpredictable and unique key for a logical operation and reuses it when the result is unknown:
+Generate a unique key before the first attempt and persist it across retries and restarts:
 
 ```http
 POST /payments HTTP/1.1
 Idempotency-Key: 01J5M7...
 Content-Type: application/json
 
-{"order_id": "order-123", "amount": 5000, "currency": "CAD"}
+{"order_id": "order-123", "payee": "shop-7", "amount": 5000, "currency": "CAD"}
 ```
 
-When the user clicks again, the client restarts, or the network retries, the original key must be used as long as it is still the same logical payment. Really new payments use new keys. Keys should have explicit scope:
+Use the same key for another attempt at this payment, not for a new purchase. Require non-null values and enforce uniqueness on `(scope, idem_key)`, where `scope` identifies the authenticated tenant, caller and operation. Authorize access before replaying a result. The key is not a credential.
 
-> `(tenant_id, operation_type, idempotency_key)`
+## Bind the key to a request fingerprint
 
-## 3. Bind request fingerprint
+Fingerprint the normalized order, payee, amount and currency. Here amounts are in cents. Specify defaults and field ordering. Exclude per-attempt timestamps and trace IDs. Reject a different fingerprint under the same key, for example with `409 Conflict`. Otherwise a request for CAD 80 might replay a success for CAD 50.
 
-The server saves a hash of the normalized request, such as order, amount, currency, and payee. Same key but different fingerprints should return a conflict:
+## Claim the key atomically before writing
 
-> `409 Idempotency-Key reused with different request`
+A separate lookup followed by an unconditional insert lets two callers race. Make the unique constraint choose the winner. Store the fingerprint, status, resource ID, replayable response and expiry alongside the key.
 
-Otherwise a client bug could submit an 80 CAD request with a 50 CAD paid key, only for the system to return the old success result. Do not put fields that change each time such as timestamps and Trace IDs into business fingerprints; you must also specify the normalization method for JSON field order, default values, and amount units.
+This **transaction pseudocode** creates a local pending payment, not a successful charge. `insert_if_absent` returns the affected-row count for the unique key and raises on other errors.
 
-## 4. Place atoms before side effects
+```pseudocode
+begin transaction
+claimed = insert_if_absent(scope, key, hash, IN_PROGRESS)
+if claimed == 0:
+    rollback
+    return resolve_existing(scope, key, hash)
 
-Typical idempotent records include:
-
-| Field | Purpose |
-|---|---|
-| `scope` + `idempotency_key` | Unique constraint |
-| `request_hash` | Detecting different requests for the same key |
-| `status` | `IN_PROGRESS`、`SUCCEEDED`、`FAILED_FINAL` |
-| `resource_id` | Associated payment, order and other business objects |
-| `response_code/body` | Replay completed results |
-| `created_at/expires_at` | Lifecycle and Cleanup |
-
-In the same database, idempotent records and business writes should be placed in one transaction:
-
-```sql
-BEGIN;
-
-INSERT INTO idempotency_request(scope, idem_key, request_hash, status)
-VALUES (:scope, :key, :hash, 'IN_PROGRESS')
-ON CONFLICT (scope, idem_key) DO NOTHING;
-
---Only the executor who successfully inserted the placeholder creates a business record.
-INSERT INTO payment(payment_id, order_id, amount, status)
-VALUES (:payment_id, :order_id, :amount, 'AUTHORIZED');
-
-UPDATE idempotency_request
-SET status = 'SUCCEEDED', resource_id = :payment_id, response_code = 201
-WHERE scope = :scope AND idem_key = :key;
-
-COMMIT;
+insert_payment(payment_id, order_id, payee, amount, currency, PENDING)
+insert_outbox(ChargeRequested, payment_id)
+result = accepted(202, payment_id)
+save_result(scope, key, SUCCEEDED, result)
+commit
+return result
 ```
 
-Concurrent requests that do not obtain a placeholder should read existing records:
+Here `SUCCEEDED` describes **creation of the payment request**. The payment itself remains `PENDING`. Roll back on errors before commit. If the commit outcome is unknown, resolve it using the same key.
 
-- `SUCCEEDED`: Returns the saved result;
-- `IN_PROGRESS`: Wait briefly, return `202`, or prompt to query later;
-- Same key but different `request_hash`: return `409`;
-- Clearly non-retryable business failures: return to the saved final state.
+Read the existing record in a fresh transaction. Check the fingerprint first, then replay `SUCCEEDED` or a stored `FAILED_FINAL` result. For a separately committed `IN_PROGRESS` claim, wait briefly or return a status link. If no committed record is visible, retry the claim within budget; never bypass it.
 
-There will be a race condition if only "check first to see if there is any, then insert"; two requests may not be found and executed at the same time. The unique executor must be determined using unique constraints, conditional writing, or compare-and-set.
+## External side effects
 
-## 5. External side effects cannot be wrapped by local transactions
+1. Publish the committed charge command through the [transactional outbox](../05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md#transactional-outbox).
+2. For this single-charge example, use the payment ID as the stable provider key. If a payment has several distinct provider operations, persist a separate key per operation and reuse it for every transport retry. After a timeout, query its status or retry only under the provider's idempotency contract.
+3. Deduplicate callbacks by provider event ID and guard payment state transitions.
+4. Reconcile unresolved outcomes with provider records. Without safe retry or a reliable status query, escalate for review rather than issuing another charge.
 
-The local database cannot override the external payment gateway with normal transaction atomicity. Common practices:
+## Design checklist
 
-1. Local transactions save business status and Outbox commands;
-2. Relay sends the command at least once;
-3. When calling the external gateway, use the stable business ID as the other party's idempotent key;
-4. The callback is deduplicated according to the external event ID and updated with state machine conditions;
-5. Regularly query or reconcile unknown status.
-
-If the other party does not support idempotent keys, automatic retry has a real risk of repeated side effects. At this time, you should query the status, switch to manual processing, or introduce an adaptation layer that provides idempotent semantics instead of blindly retrying.
-
-## 6. Checklist
-
-- Who generates stable business identities, and under what circumstances are they reused or renewed?
-- How to detect different requests for the same key?
-- Does the unique constraint really cover concurrency races?
-- Are business records and idempotent records submitted atomically?
-- Who will take over or inquire after `IN_PROGRESS` is stuck?
-- Does the external system accept the same idempotent key, and is the callback deduplicated?
-- After the deduplication record expires, are business invariants still protected by a permanent unique key?
-
-[Return to detailed directory](README.md)
+- Which attempts share a key, and when does a new intent require a new key?
+- Which fields determine whether two requests match?
+- Does one transaction commit the claim, business write, outbox row and replayable result?
+- Who resolves stalled requests or unknown provider outcomes?
+- What prevents a second charge after the key expires?

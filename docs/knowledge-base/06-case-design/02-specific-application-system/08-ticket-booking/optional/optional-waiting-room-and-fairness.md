@@ -1,6 +1,6 @@
 # Optional: Waiting Room and Fairness
 
-Deepens section 9 of the [Progressive Design Mainline](../01-ticket-booking-progressive-design-mainline.md).
+Review [admission control](../01-ticket-booking-progressive-design-mainline.md#9-pressure-100000-hold-attempts-per-second-on-a-few-thousand-seats) before this exercise.
 
 ## 1. Queue policies
 

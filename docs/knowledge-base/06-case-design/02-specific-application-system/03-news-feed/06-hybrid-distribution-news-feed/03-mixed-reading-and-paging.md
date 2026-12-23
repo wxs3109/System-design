@@ -1,21 +1,21 @@
-# Mixed reading and paging
+# Merging and paginating a hybrid feed
 
-## Two candidates
+## Two candidate sources
 
 `GET /feed` parallel acquisition:
 
 1. FeedItem: all WRITE Post;
-2. Author Timeline: Currently focusing on the author’s Posts in the relevant READ interval.
+2. Author Timeline: READ posts by currently followed authors, limited to relevant intervals.
 
 Both paths use the same sort key `(rank_time, post_id)`, then merge, dedupe, and fact filtering.
 
 ## Why do we need to remove duplicates?
 
-Normally Posts come from only one source, but deployment, mode switching, Backfill (historical data supplementation) and retries may overlap briefly. Deduplication by post_id prevents the same Post from being displayed twice.
+Normally Posts come from only one source, but deployment, mode switching, Backfill and retries may overlap briefly. Deduplication by post_id prevents the same Post from being displayed twice.
 
 ## Cursor
 
-First page fixed `snapshot_time`. Each page candidate needs to meet:
+Fix `snapshot_time` on the first page. Apply both predicates to later pages:
 
 ```text
 rank_time <= snapshot_time
@@ -35,4 +35,4 @@ Cursor contains at least snapshot_time, last_rank_time, last_post_id and signatu
 
 Feed Query should not read all READ authors serially one by one. It must be read in batches or in parallel, and the number of authors participating in a pull request must be limited; when the budget is exceeded, it is downgraded to a smaller candidate window instead of bringing down the entire service.
 
-[Return to the sixth edition directory](README.md)
+[Back to the version guide](README.md)

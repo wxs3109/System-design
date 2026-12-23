@@ -1,17 +1,17 @@
-# Why expand reading after the data is reliable?
+# Why scale reads after protecting writes?
 
 ## Observed stress from the first version
 
-The second version has protected the factual data, and the next main pressure is to focus on the homepage reading:
+After protecting acknowledged writes, the next bottleneck is computing a personalized feed on every read:
 
 - The number of feed reads is usually much higher than the number of posts.
 - Home page query needs to check Follow and Post, CPU and disk reading increase with the amount of data.
-- The main database is responsible for both write transactions and complex read queries. Slow queries will affect posts and attention.
-- The first page of the home page is opened repeatedly and has a certain cache value.
+- Slow read queries compete with posts and follow updates on the primary database.
+- Readers often refresh the first page, so caching it briefly can help.
 
 ## Why not go to the message queue immediately?
 
-The problem at this time is that the Primary reading resources are insufficient, and "Feed must be pre-generated" cannot be directly launched. Adding independent Read Replica and cache changes are smaller:
+The current pressure is read contention on the primary. A replica and cache are smaller changes than materializing every home feed:
 
 - Fact table and SQL semantics remain unchanged;
 - The write path does not introduce asynchronous consistency;
@@ -22,13 +22,13 @@ The problem at this time is that the Primary reading resources are insufficient,
 
 | Goals | Judgment methods |
 |---|---|
-| Writing is not hindered by slow queries on the homepage | Main library CPU, number of connections and writing P99 stable |
+| Writing is not hindered by slow queries on the homepage | Primary database CPU, number of connections and writing P99 stable |
 | Home page capacity can be increased horizontally | Throughput increases after adding API instances and read replicas |
 | Cache failure can be tolerated | Limit Origin QPS when Redis fails to prevent traffic from overwhelming the database |
 | Pagination remains stable | Using `(created_at, post_id)` cursor |
 
-## Keeping restrictions
+## Remaining limits
 
 The first page is still calculated at request time. Adding copies can only increase resources, but cannot eliminate the workload of each JOIN.
 
-[Return to the third edition directory](README.md)
+[Back to the version guide](README.md)

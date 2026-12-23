@@ -1,4 +1,4 @@
-# Load Balancer：Parking Lot
+# Load Balancer: Parking Lot
 
 The following topics are not required for completion of this case. Reopen only when real demand or measurement bottlenecks arise.
 
@@ -26,7 +26,7 @@ Then compare:
 - Kernel Proxy, eBPF, DPDK / Kernel Bypass and hardware offloading.
 - Source IP, Port Exhaustion, MTU, Fragmentation and Flow Affinity.
 
-These details change the data surface model and should be learned as independent variants rather than being shoehorned into the current L7 mainline.
+These details change the data plane model and should be learned as independent variants rather than being shoehorned into the current L7 mainline.
 
 ## 3. Complete protocol and certificate platform
 
@@ -62,11 +62,4 @@ API authentication, business authorization, Rate Limit and Request Transformatio
 
 ## 6. Reopening rules
 
-The Parking Lot theme will enter the main design line only if it meets the following conditions:
-
-1. Real demand or measurement bottleneck occurs.
-2. It changes the architecture, invariants, dominant capacity, fault semantics, or call contract.
-3. Can explain the specific scenario in which it will fail if you don’t do it.
-4. Set new completion standards and stopping points for it.
-
-Otherwise, the Parking Lot status remains.
+Name a new requirement, failure or measured bottleneck. Explain where the current design fails and which guarantee or capacity limit changes. Define a test that would show the extension is sufficient.

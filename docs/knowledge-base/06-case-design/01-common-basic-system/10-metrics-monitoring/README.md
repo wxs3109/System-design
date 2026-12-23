@@ -1,14 +1,10 @@
 # Design a Metrics Monitoring System
 
-This case trains how to start from a single time-series database that scrapes a few services, and let ingestion volume, label cardinality, query cost, alert latency and the monitoring system's own failures force the next component: a write path with replicated ingesters, a two-tier store with downsampling, per-tenant limits, a separate alert evaluation path and an independent dead-man signal. It does not try to rebuild a specific monitoring product.
+Start with one time-series database. As ingestion and label cardinality grow, isolate tenants, keep dashboard queries off the alert path and monitor the system from outside it.
 
-The default learning path has three documents:
+Start with the assumptions here. Follow the [design walkthrough](01-metrics-monitoring-progressive-design-mainline.md), then try the [closed-book exercises](02-metrics-monitoring-review-and-practice.md).
 
-1. This article: learning contract, scope, external semantics, architecture map and completion conditions.
-2. [Progressive Design Mainline](01-metrics-monitoring-progressive-design-mainline.md): from one scraper plus one TSDB to a multi-tenant regional metrics platform.
-3. [Review and Practice](02-metrics-monitoring-review-and-practice.md): a 45-minute interview walkthrough, follow-ups, common mistakes and closed-book checks.
-
-Stop after the exercises. Optional: [Cardinality Control and Query Limits](optional/optional-cardinality-control-and-query-limits.md) and [Storage Encoding and Downsampling](optional/optional-storage-encoding-and-downsampling.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.
+Optional: [Cardinality Control and Query Limits](optional/optional-cardinality-control-and-query-limits.md) and [Storage Encoding and Downsampling](optional/optional-storage-encoding-and-downsampling.md). See the [Parking Lot](PARKING-LOT.md) for when to extend the design.
 
 ## Interview guide
 
@@ -26,7 +22,7 @@ Stop after the exercises. Optional: [Cardinality Control and Query Limits](optio
 | Dimension | Agreement in this case |
 |---|---|
 | Primary archetype | Write-heavy, append-only time-series ingestion with aggregate reads (General Basic System) |
-| Core invariants | An acknowledged sample is queryable by its tenant and time range until retention expires; one alert condition produces one deduplicated notification stream per state change |
+| Core invariants | An acknowledged sample is queryable by its tenant and time range until retention expires; grouping suppresses duplicate notifications in normal operation, but partitions may cause repeats |
 | Quality-attribute priority | Ingestion availability → Alert freshness → Query latency → Long-term storage cost |
 | Traffic / data shape | 10,000,000 samples/s steady, small values (timestamp + float), very high write/read ratio; reads are range aggregates dominated by the last hours |
 | Failure strategy | Agents buffer and retry on ingest failure; partial data is labelled partial, never silently presented as complete; alerting has its own path and is monitored from outside |
@@ -69,14 +65,17 @@ These numbers drive reasoning; they are not a product SLA.
 ## 4. External semantics
 
 ```text
-Write(tenant, [series{name, labels}, (timestamp, value)...]) → ACK | RETRYABLE_ERROR | REJECTED(limit)
-Query(tenant, expression, start, end, step)                 → matrix + {partial: bool, warnings}
-Rule(tenant, expr, for, labels)                             → alert state: inactive → pending → firing → resolved
+Write(tenant, samples)
+    → ACK | RETRYABLE_ERROR | REJECTED(limit)
+Query(tenant, expression, start, end, step)
+    → matrix, partial flag, warnings
+Rule(tenant, expression, for_duration, labels)
+    → inactive | pending | firing | resolved
 ```
 
 - `ACK` means the sample is in the WAL of a write quorum (2 of 3 replicas; durable against power loss only if the WAL group commit fsyncs before acknowledging, which this case assumes) and will be visible to queries within ~1 second.
 - `RETRYABLE_ERROR` means nothing is promised; the agent retries with the same samples. Duplicate samples (same series, same timestamp, same value) are idempotent.
-- `REJECTED(limit)` is not retried: series or rate limit exceeded, invalid labels, or a sample too old or too far in the future.
+- `REJECTED(limit)` is not retried: permanent rejection such as invalid labels, a new-series cap or a timestamp outside the allowed window. Temporary rate throttling is retryable with backoff.
 - A query result is either complete or explicitly `partial`; it is never silently missing a shard.
 
 ## 5. Core invariants
@@ -92,46 +91,31 @@ Rule(tenant, expr, for, labels)                             → alert state: ina
 ## 6. Target architecture map
 
 ```mermaid
-flowchart LR
-    App[Services / Agents] -->|remote write, batched| GW[Write Gateway: auth, limits]
-    GW --> Dist[Distributor: hash series → replicas]
-    Dist --> I1[Ingester 1: WAL + head]
-    Dist --> I2[Ingester 2]
-    Dist --> I3[Ingester N]
-    I1 -->|2h blocks| OS[(Object Storage)]
+flowchart TB
+    App["Services / Agents"] -->|remote write, batched| GW["Write Gateway: auth, limits"]
+    GW --> Dist["Distributor: hash series → replicas"]
+    Dist --> I1["Ingester 1: WAL + head"]
+    Dist --> I2["Ingester 2"]
+    Dist --> I3["Ingester N"]
+    I1 -->|2h blocks| OS[("Object Storage")]
     I2 --> OS
     I3 --> OS
-    OS --> Comp[Compactor: merge, dedup, downsample, retention]
+    OS --> Comp["Compactor: merge, dedup, downsample, retention"]
     Comp --> OS
-    U[Dashboards / API] --> QF[Query Frontend: split, cache, limits]
-    QF --> Q[Querier]
+    U["Dashboards / API"] --> QF["Query Frontend: split, cache, limits"]
+    QF --> Q["Querier"]
+    Q --> I2
+    Q --> I3
     Q --> I1
-    Q --> SG[Store Gateway]
+    Q --> SG["Store Gateway"]
     SG --> OS
-    Rules[Rule Evaluator] --> Q
-    Rules --> AM[Alert Manager: dedup, group, silence]
-    AM --> Notify[Pager / Chat / Email]
-    External[External probe] -.->|watchdog heartbeat expected| AM
-```
-
-This map must be re-derivable along the pressure chain:
-
-```text
-One scraper + one TSDB
-→ 10M samples/s and 200M series exceed one node
-→ Shard by series hash, replicate x3, quorum write
-→ Ingester crash loses memory
-→ WAL + block flush to object storage
-→ 15 days raw + 13 months history too costly
-→ Compaction, downsampling, retention
-→ One tenant adds a user_id label
-→ Per-tenant series and query limits
-→ 30-day dashboard scans billions of samples
-→ Query splitting, rollups, result cache
-→ Alerts must fire in 30 s even when queries are slow
-→ Separate rule evaluation, HA alert manager with dedup
-→ The monitoring system itself fails
-→ External dead-man signal
+    Rules["Rule evaluator"] -->|recent data| I1
+    Rules --> I2
+    Rules --> I3
+    Rules -->|older data| SG
+    Rules --> AM["Alert Manager: dedup, group, silence"]
+    AM --> Notify["Pager / Chat / Email"]
+    AM -.->|watchdog heartbeat| External["External receiver"]
 ```
 
 ## 7. Core topics
@@ -155,15 +139,4 @@ Without the documents, you can:
 - Explain why alert evaluation must not share fate with dashboard queries, and how two evaluator replicas avoid double paging.
 - Explain how you would know the monitoring system is down.
 
-## 9. Directory
-
-```text
-README.md
-01-metrics-monitoring-progressive-design-mainline.md
-02-metrics-monitoring-review-and-practice.md
-optional/
-  optional-storage-encoding-and-downsampling.md
-  optional-cardinality-control-and-query-limits.md
-PARKING-LOT.md
-REVIEW.md
-```
+For a worked failure analysis, see the [design review](REVIEW.md).

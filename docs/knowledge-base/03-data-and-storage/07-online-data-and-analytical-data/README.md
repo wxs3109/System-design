@@ -1,125 +1,94 @@
-# Online data and analytical data
+# Online and analytical data
 
-Online requests and analytical queries face the same business, but have different access modes. The design goal is not to stuff all data into a "universal database", but to make the transaction path stable and low-latency, and the analysis path can scan and aggregate large amounts of historical data**.
+An order confirmation and a monthly revenue report use related facts but need different access paths. **Keep transactions fast and predictable while allowing analytical queries to scan and aggregate history.**
 
-This section only compares data roles, storage forms, and application-visible trade-offs. Reliable links for ETL, CDC, and streaming batch processing belong to [Common Design Pattern](../../05-general-design-patterns/).
+## OLTP and OLAP workloads
 
-## The difference between OLTP and OLAP
-
-| Dimensions | Online Transaction Processing (OLTP) | Online Analytical Processing (OLAP) |
+| Dimension | Online transaction processing (OLTP) | Online analytical processing (OLAP) |
 |---|---|---|
-| Typical operations | Create orders, update posts, read user homepages | Summarize revenue by month, funnel analysis, training features |
-| Single visits | A small number of rows or a business aggregation | A large number of rows, columns, or historical partitions |
-| Latency target | Milliseconds to lower seconds | Seconds, minutes, or more, depending on the scenario |
-| Concurrency form | A large number of short requests | Few but resource-consuming queries |
-| Writing | High-frequency small transactions | Batch import, streaming append or periodic merge |
-| Main correctness | Current business status and transaction invariants | Complete data, stable caliber, and interpretable time range |
+| Operations | Create an order, update a post, read a profile | Summarize revenue, analyze a funnel, compute features |
+| Data per request | A few rows or one bounded aggregate | Many rows or historical partitions, often selected columns |
+| Latency target | Typically milliseconds to a few seconds | Seconds to minutes or longer, depending on the use case |
+| Concurrency | Many short requests | Often fewer, more resource-intensive queries |
+| Writes | Small transactions | Bulk loads, streamed appends or periodic merges |
+| Correctness | Current state and transaction invariants | Complete inputs, consistent definitions and explicit time windows |
 
-The problem with reports directly querying the main production database is not just "SQL is slow". Large scans, complex joins, and aggregations compete for CPU, memory, I/O, and number of connections, making the tail latency of transaction requests unpredictable.
+A large report can compete with checkouts for CPU, memory, I/O and connections on the primary database. The effect may appear in transaction tail latency before average throughput changes.
 
-## Row-oriented and Columnar Storage just need to know the purpose
+## Row versus column storage
 
-- **Row storage** puts the fields of a row together, suitable for reading or modifying complete business objects by primary key, and is also suitable for short transactions.
-- **Column storage** makes data in the same column more suitable for batch scanning, compression and aggregation, and is suitable for analytical queries that only read a few columns but cover a large number of records.
+Row-oriented storage groups a record's fields, often reducing work for a point lookup or short update. Columnar storage groups values of a field, allowing a report to scan and compress just the columns it needs. Neither layout guarantees performance without suitable partitioning, indexes and workload measurements.
 
-This is just a performance bias, not a guarantee independent of data volume, indexes, partitions, queries, and product configurations. The application design does not require expanded page layout, vectorized implementation, or compression algorithms.
+## Warehouse, data lake and lakehouse
 
-## Warehouse, Lake and the role of Lakehouse
-
-| Form | What is more suitable | Main limitations | Represent product or technology |
+| Form | Good fit | Trade-off | Examples |
 |---|---|---|---|
-| Data Warehouse | Governed structured tables, stable BI queries and high-concurrency reports | Data import and modeling are costly, and the original format has low flexibility | Snowflake, BigQuery, Redshift, Fabric Warehouse |
-| Data Lake | Save raw or multi-format large-scale data at low cost | Only files do not mean transaction, governance and fast query capabilities | Data files on S3, ADLS, GCS |
-| Lakehouse | Adds table format, version and query management to object storage data | Components and operation and maintenance boundaries are more complex, and capabilities depend on specific engines | Delta Lake, Apache Iceberg, Fabric Lakehouse |
+| Data warehouse | Governed tables and repeatable reporting | Loading and modeling take work, especially as formats change. | Snowflake, BigQuery, Redshift, Fabric Warehouse |
+| Data lake | Retaining raw files in multiple formats | Files alone provide neither transactional updates nor query governance. | Files on S3, ADLS or GCS |
+| Lakehouse | Managed tables, versions and queries over object storage | Guarantees depend on the table format, engine and catalog working together. | Delta Lake, Apache Iceberg, Fabric Lakehouse |
 
-Product names are not a substitute for needs analysis. Before selecting, you still need to specify the data size, query concurrency, freshness, update method, governance requirements and cost limit.
+Compare query concurrency, data volume, freshness, update patterns, governance and cost before choosing.
 
-## Three types of common data
+## Which data is authoritative?
 
-| Data | Examples | Common authority relationships |
-|---|---|---|
-| Current business status | Current order status, post visibility, Item definition | Online business stores are often authoritative sources |
-| Immutable business events | OrderPaid, VideoPlayed, JobCompleted | Event records describe the facts that have occurred; producers and event versions need to be defined |
-| Analysis model | Daily activity, revenue summary, recommendation features, semantic indicators | Usually recalculated derived results |
+- **Current state:** the order service owns order status and the post service owns visibility.
+- **Business events:** records such as `OrderPaid` and `VideoPlayed` describe occurrences. Specify the producer, event identity and schema version.
+- **Analytical models:** daily activity, revenue summaries and recommendation features usually derive from retained inputs.
 
-Whether a table in the analysis platform is authoritative must be judged according to the data contract and cannot be called a copy. For example, an approved financial settlement ledger might be the authoritative record, while the monthly statements generated by it are still derivatives.
+The contract determines authority, not the storage platform. An approved settlement ledger may be authoritative while its monthly statements remain derived.
 
-## Data Freshness should be written as a clear time goal
+## Measurable freshness targets
 
-Instead of just saying "real-time" or "eventually consistent", write:
+Record event time and ingestion time separately. Set a deadline for query visibility, a lateness window and a correction policy. Define how backfills replace or deduplicate a partition, which batch a dashboard displays and when source corrections and deletions must appear.
 
-- What are the event occurrence time and platform reception time;
-- How long will it take for 99% of the data to be queried;
-- How long is late data allowed and how to correct it after the window is closed;
-- Whether Backfill covers the same partition, and how to remove duplicates from the result;
-- Which time point or batch of data does the Dashboard display?
-- How long does it take for the analysis results to be updated after the source data is corrected or deleted.
+For example, target 99% of paid orders on the operations dashboard within five minutes of payment and 99.9% within thirty minutes. Close the financial report the next day and publish versioned revisions for later arrivals. These targets are more useful than “real time.”
 
-For example: "Enter the operation dashboard within 5 minutes after the order is paid, and 99.9% is completed within 30 minutes; the financial report is closed the next day, and late records are processed through revision batches." This is more constraining on the design than "use real-time stream processing".
+## Isolating the transaction path
 
-## Boundary between online and analytical
-
-The recommended approach is:
-
-```text
-Online business storage -> changes or business events -> analysis storage -> semantic model/report
-     |                                      |
-Transaction requests only rely on scanning, aggregation and historical queries here
+```mermaid
+flowchart TD
+  A[Client] -->|1 Submit| B[Order service]
+  B -->|2 Commit| C[Primary database]
+  B -->|3 Confirm| A
+  C -.->|Committed changes| D[Analytics store]
+  E[Report] -->|Scan history| D
 ```
 
-The following rules need to be clarified:
+Confirm the transaction after its durable commit, without waiting for report ingestion. A [batch or streaming pipeline](../../05-general-design-patterns/07-batch-and-streaming-data-pipeline/README.md) delivers committed changes independently.
 
-- Users should not wait for report updates if their transactions are successful;
-- Analytical queries should not directly compete for key resources of the production main database;
-- Event fields have stable meanings and versions, and internal row changes in the database cannot be directly regarded as complete business semantics;
-- The analysis data is organized according to common filter conditions such as tenant and date to avoid full scanning every time;
-- PII, permissions and deletion requirements follow the data into the analytics layer, rather than being copied and lost to governance;
-- When writing the analysis results back to the online system, treat it as a new derived input and define version and expiration rules.
+- Define versioned event semantics. A row change alone may not explain the business action.
+- Organize analytical data by common predicates such as tenant and date.
+- Carry authorization, personal data protections, retention and deletion requirements into every copy.
+- Treat results sent back to the online service as versioned inputs with expiration rules.
 
-## When is it not necessary to analyze the platform separately?
+## When to separate analytics infrastructure
 
-In early systems, if the amount of data is small, reports are few, and queries are controllable, read-only copies, scheduled exports, or simple summarization within the database can be used. Separate after the following signals appear:
+For small, bounded reports, try a summary table, scheduled export or read replica first. Consider separate analytical storage and compute when scans harm transaction latency, history exceeds economical online retention, several sources must be joined, or reporting needs independent scaling and deployment.
 
-- Report scanning affects the tail delay of online requests;
-- Historical data exceeds the economic retention range of the online database;
-- Multiple business sources need to be analyzed uniformly;
-- Queries require large-scale aggregation, long-term history, or columnar capabilities;
-- Analytics teams and online services require independent capacity and change cadence.
+## Case: multi-tenant data platform
 
-## Case: Multi-tenant data platform
+The [multi-tenant data platform](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/README.md) separates three workloads:
 
-In [Multi-tenant Data Platform](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/), it is possible to distinguish:
-
-| Plane | What to save | Typical operations |
+| Workload | Data | Typical operations |
 |---|---|---|
-| Control plane metadata | Tenant, Workspace, Item, Operation, Permissions and Capacity configuration | Small transactions, enumeration and status changes |
-| User data plane | File, table, Snapshot and commit metadata | Large object reading and writing, table reading and computing input and output |
-| Operational analysis surface | Usage, auditing, job indicators and aggregate reports | Historical scans, aggregation and capacity trends |
+| Control plane | Tenants, workspaces, items, operations, permissions, capacity settings | Short transactions, lists and status changes |
+| User data plane | Files, tables, snapshots and commit metadata | Large reads, writes and computation |
+| Operational analytics | Usage, audit events, job metrics and reports | Historical scans, aggregation and capacity trends |
 
-Capacity Manager can read Usage summaries within the latency tolerance range for planning purposes, but cannot blindly trust a lagging daily report for quota deductions or security denials. Whether to enter the online decision-making path determines how strong the freshness and correctness guarantee of the data is.
+A daily usage report can inform capacity planning. It is too stale to authorize access or atomically reserve quota. Use the authoritative policy and quota records for those decisions.
 
-## Common out-of-control points
+## OLTP/OLAP pitfalls and review
 
-- Think of the data lake as "putting files in and they can be queried naturally";
-- Let BI queries directly access the production master database;
-- Does not distinguish between event occurrence time and processing time, resulting in window statistics that cannot be interpreted;
-- Each team defines different `active_user` or `revenue` calibers;
-- Analysis copies retain deleted or revoked data;
-- Introducing expensive stream processing in pursuit of "real-time" without the goal of business freshness.
+A file collection is not automatically a queryable data platform. A stream is not automatically fresh or complete. Decide whether the problem is query latency, data freshness or inconsistent definitions before adding infrastructure. Agree on the meaning of metrics such as `active_user` and `revenue` and the time window each uses.
 
-## Do not expand in this section
+- [ ] Separate transaction latency targets from report freshness targets.
+- [ ] Verify that transactions can complete during an analytics outage.
+- [ ] Identify authoritative records, events and derived results.
+- [ ] Define late arrivals, corrections, backfills and deduplication.
+- [ ] Check resource isolation under a large report scan.
+- [ ] Propagate tenant boundaries, permissions, retention and deletion requirements.
+- [ ] Justify the [storage choice](../03-storage-type-and-selection/README.md#transactional-and-analytical-storage) against the workload.
 
-- Single product contracts such as Kafka, Event Hubs, Warehouse, etc.: See [Infrastructure Components](../../04-Infrastructure-Components/) and storage selection in this chapter;
-- CDC, batch processing, stream processing, Checkpoint and Backfill links: see [General Design Pattern](../../05-general-design-patterns/);
-- Column encoding, query optimizer, execution engine and tabular internal algorithms;
-- End-to-end design of complete platforms such as Microsoft Fabric.
+### Related topics
 
-## Checklist
-
-- [ ] The access patterns and latency targets of online requests and analytical queries have been separated;
-- [ ] The transaction path does not rely on unnecessary analysis result updates;
-- [ ] The authoritative relationship between the current status, business events and analysis model is clear;
-- [ ] Data freshness, lateness, revision and Backfill have time contracts;
-- [ ] There is resource isolation between report query and production system;
-- [ ] Tenant, permissions, PII, retention and deletion requirements extend to analytical copies;
-- [ ] Selection of Warehouse, Lake or Lakehouse is based on access patterns, not product popularity.
+See [event streaming platforms](../../04-Infrastructure-Components/07-event-streaming-platforms/README.md) for stream contracts and [data pipelines](../../05-general-design-patterns/07-batch-and-streaming-data-pipeline/README.md) for change capture, checkpoints and backfills.

@@ -1,4 +1,4 @@
-# Long connections, large files and Direct Data Path
+# Long-lived connections and direct file transfers
 
 "All traffic goes through API Gateway" looks uniform, but in fact it will cause expensive byte streams and long connections to occupy ordinary API resources.
 
@@ -28,8 +28,12 @@ Signing credentials should limit Bucket, Object Key, Method, Size, Content Type,
 
 Common paths are:
 
-```text
-Client -> CDN -> Object Storage / Media Origin
+```mermaid
+flowchart LR
+  n0["Client"]
+  n1["CDN"]
+  n2["Object Storage / Media Origin"]
+  n0 --> n1 --> n2
 ```
 
 Gateway is only involved in generating short-lived Signed URLs, Signed Cookies, or playback authorizations. Video fragments, images, and map tiles are cached by the CDN and do not go through the ordinary API Gateway.
@@ -49,7 +53,7 @@ It can share the authentication and routing control plane with the ordinary requ
 ## SSE and long polling
 
 - SSE is a long response from the server to the client. It is necessary to turn off the ordinary short request timeout and configure the heartbeat.
-- Long polling will occupy the connection for a long time, and the number of concurrencies per user should be limited.
+- Long polling holds connections open. Limit concurrent requests per user.
 - No matter which method is used, perform Connection Draining when deploying and scaling down.
 
 ## gRPC
@@ -60,6 +64,6 @@ Gateway needs to understand HTTP/2, multiplexing, streaming and deadline propaga
 
 1. Does this link mainly transmit business control information or large volumes of data?
 2. Does Gateway need to inspect the complete content before making an authorization decision?
-3. Is it possible to authorize first and then issue short-term certificates with limited scope?
+3. Can the gateway authorize access first and issue a short-lived, narrowly scoped credential?
 
 If the primary cost is byte transfer and the ability to securely issue short-lived credentials, a CDN, Object Storage, or dedicated connection portal should be preferred.

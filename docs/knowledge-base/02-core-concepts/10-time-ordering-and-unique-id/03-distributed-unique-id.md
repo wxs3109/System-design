@@ -1,103 +1,79 @@
-# Distributed unique ID
+# Distributed Unique IDs
 
-## 1. What does ID need to meet?
+## Requirements for an identifier
 
-Different systems have different requirements for IDs:
+- Must IDs be globally unique or only unique within one tenant?
+- Does the application need approximate time order or offline generation?
+- Are identifiers predictable? Do they reveal creation time, worker identity or traffic volume?
+- How large are the index entries, and will routing by ID spread the load?
 
-- Is it unique globally or unique within the Tenant;
-- Whether it is roughly in order according to time;
-- Can it be generated offline;
-- Whether it can be guessed and enumerated by users;
-- Length and indexing costs;
-- Whether time, machine or business size is exposed;
-- Whether it is uniform when used as a sharding key.
-
-No one ID is best in all dimensions at the same time.
-
-## 2. Common solutions
+## Comparing ID generation strategies
 
 | Solution | Advantages | Disadvantages | Suitability |
 |---|---|---|---|
-| Database auto-increment | Simple, compact, orderly | Single point allocation, enumerable, cross-sharding trouble | Single database internal primary key |
-| Range Allocation | Reduce center calls | Node collapse leaves holes | Write more nodes but allow discontinuity |
-| UUID v4 | Locally generated, evenly distributed, hard to guess | 16-byte, randomly indexed Write Amplification | Public Resource ID |
-| UUID v7 / ULID | Roughly ordered by time, locally generated | The same millisecond order requires additional processing, including time information | Logs, events, general objects |
-| Snowflake class 64-bit | Compact, increasing trend, high throughput | Relies on clock and Worker ID management | Internal high QPS ID |
-| Hash / content addressing | The same content and the same ID, easy to remove duplicates | The content changes and the ID changes, not suitable for variable objects | Blob, Definition Version |
+| Database sequence | Compact, simple allocation | Requires coordinated allocation, can reveal volume and does not imply commit order | Internal primary keys |
+| Range allocation | Fewer calls to a central allocator | Node failure leaves gaps | Multiple writers where gaps are acceptable |
+| Random UUID (v4) | Local generation, difficult to predict with a secure random source | Random inserts can increase index costs | Public resource IDs |
+| Time-prefixed IDs such as UUIDv7 or ULID | Local generation and approximate time order | Expose time and do not guarantee event order within a millisecond | Logs and events |
+| Snowflake-style 64-bit ID | Compact, roughly time-ordered, high throughput | Requires clock and worker ID management | High-volume internal keys |
+| Content addressing | Identical bytes yield the same identifier for deduplication | Editing the content changes the identifier | Immutable blobs and definition versions |
 
-## 3. Snowflake class structure
+## Snowflake-style identifiers
 
-Conceptual structure:
+Combine a time field, a worker identifier and a per-time-unit sequence. This permits local generation with a compact index and approximate time ordering.
 
-```text
-timestamp bits | worker bits | per-millisecond sequence bits
-```
+- Keep worker assignments unique across live generators and safe across restarts.
+- If the clock moves backward, pause or advance a durable logical time instead of reusing a previous range.
+- When the sequence is exhausted, wait for the next time unit rather than wrapping.
+- Hash the ID for routing if range partitioning concentrates all new writes on one shard.
 
-Advantages: No need to access the central database every time, 64-bit index is compact, sorted roughly by generation time.
+## Public and internal IDs
 
-Must deal with:
+Sequential public IDs can reveal business volume and make resources easy to enumerate. A random public ID can coexist with a compact internal key. Neither replaces tenant and authorization checks.
 
-- Worker ID cannot be repeated;
-- Pause, use logical time or switch Epoch when clock is set back;
-- Wait for the next millisecond when the single millisecond Sequence is exhausted;
-- ID exposure creation time and traffic trends;
-- Trending increasing ID as shard key may make Range Shard hot-tailed.
+## Resource IDs and idempotency keys
 
-"Generating uniqueness" and "distributing evenly" are two issues. You can use ID as a stable identity and then perform Hash routing on the ID.
+| Identifier | Meaning |
+|---|---|
+| `resource_id` | The object being created or updated |
+| `idempotency_key` | One logical request or business intent, scoped to the caller, tenant and operation; not the caller's identity |
+| `event_id` | One recorded change, stable across redelivery |
+| `operation_id` | One logical operation, potentially spanning multiple executions |
+| `attempt_id` | One execution attempt |
 
-## 4. Public ID and internal ID
+Within the API's retention window, retry a creation with the original scoped key and matching payload to recover the same resource ID. Each worker execution gets a new attempt ID. Authenticate the caller separately.
 
-Public APIs should not expose continuously increasing IDs:
+## Choosing a short code for a URL
 
-- Easily enumerate other people’s resources;
-- Leaking business volume;
-- It is easy for crawlers to scan the entire table.
+For the [URL shortener](../../06-case-design/02-specific-application-system/01-url-shortener/README.md), choose a code that meets these requirements:
 
-You can use random Public IDs while retaining compact Internal IDs. But random IDs are not an authorization mechanism; services must still verify tenants and permissions.
-
-## 5. ID is not equal to idempotent key
-
-```text
-resource_id: the identity of the resource being created
-idempotency_key: The identity of the caller for a business intent
-event_id: The identity of a change of fact or event
-operation_id: the identity of a logical operation
-attempt_id: The identity of an execution attempt
-```
-
-They can sometimes be related, but have different semantics. For example, an Operation can generate multiple Attempts; retrying the same creation request should reuse the Idempotency Key and return the same Resource ID.
-
-## 6. Case: short link
-
-Refer to [Short Link System](../../06-case-design/02-specific-application-system/01-url-shortener/README.md). Short code requirements:
-
-- short enough;
-- Collision controllable;
-- High concurrent generation;
-- Not easy to enumerate;
-- Can be routed evenly.
+- Fit the allowed URL length;
+- Prevent collisions from overwriting existing mappings;
+- Support concurrent generation at peak load;
+- Resist enumeration if required;
+- Spread requests across shards.
 
 Common choices:
 
-- Auto-increment ID + Base62: short and collision-free, but predictable, requiring center or number segment;
-- Random Base62: can be generated in a distributed manner, but collisions must be checked. When the capacity approaches the upper limit of space, collisions will increase;
-- Hash long URL: The same URL can be deduplicated, but truncation will cause collision, and the product may allow multiple short links to be built with the same URL.
+- **Sequence encoded in Base62:** compact and predictable. Use one allocator or disjoint ranges to avoid collisions.
+- **Random Base62:** generate locally, insert conditionally and retry collisions. Collisions become more frequent as the namespace fills.
+- **Truncated URL hash:** handle collisions explicitly and decide whether the same URL can have several short codes.
 
-## 7. Case: Platform Operation
+## Identifying operations and worker attempts
 
-In [From Item to Operation](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/08-from-item-to-operation-define-how-to-become-a-run.md):
+In [From Item to Operation](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/08-from-item-to-operation-define-how-to-become-a-run.md#triggers-and-submission-keys):
 
-- `operation_id` stable means a logical operation;
-- `attempt_id` changes with each Worker retry;
-- `idempotency_key` allows repeated triggering to return the same Operation;
-- Definition uses the content Hash to identify the immutable version;
-- All IDs along with `tenant_id` go into storage keys, messages and traces.
+- `operation_id` identifies one logical operation across executions;
+- `attempt_id` identifies one worker execution;
+- A scoped `idempotency_key` lets a retried submission return the same operation;
+- A content hash can identify an immutable definition version;
+- Scope lookups by tenant and propagate only the correlation IDs needed for diagnostics.
 
-## 8. Checklist
+## Identifier design checklist
 
-- What are the range and probability requirements for uniqueness?
-- Does it need to be roughly ordered, or strictly ordered?
-- What should I do if there is a conflict between clock rollback and Worker ID?
-- Will ID cause sharding hotspots or B-Tree random writes?
+- Within which namespace must IDs be unique, and what happens on collision?
+- Is approximate time order enough, or is an explicit sequence required?
+- How does the generator handle clock rollback, sequence exhaustion and worker ID reuse?
+- Will the ID cause shard hotspots or random B-tree inserts?
 - Will external exposure reveal information or facilitate enumeration?
 - Are different identities used for a business intent, resource, event, and execution attempt?

@@ -2,7 +2,7 @@
 
 ## 1. What problem this solves
 
-HTTP is stateless, so every request must carry proof of who sent it. The design question is not "cookie or JWT" in the abstract but: **where does the proof of identity live, how expensive is it to verify, and how quickly can it be taken away?**
+HTTP is stateless, so each authenticated request needs a way to establish caller identity. The design question is not "cookie or JWT" in the abstract but: **where does the proof of identity live, how expensive is it to verify, and how quickly can it be taken away?**
 
 ## 2. Principal types
 
@@ -14,7 +14,7 @@ HTTP is stateless, so every request must carry proof of who sent it. The design 
 | Third-party integration | OAuth client credentials, API Key | Key months; Token minutes | Scope it to one tenant |
 | Operator / support | Corporate SSO + just-in-time elevation | Minutes–hours | Must be audited separately |
 
-Never let one credential type serve two principal types. A "service account" that humans also log in with makes audit and revocation meaningless.
+Do not share one credential between distinct principals. A "service account" that humans also log in with makes audit and revocation meaningless.
 
 ## 3. Server-side Session
 
@@ -25,44 +25,44 @@ sequenceDiagram
   participant S as Session Store
   B->>A: POST /login (password + MFA)
   A->>S: create session {user, tenant, mfa_at, expires}
-  A-->>B: Set-Cookie: sid=random; HttpOnly; Secure; SameSite=Lax
+  A-->>B: Set-Cookie: sid=random#59; HttpOnly#59; Secure#59; SameSite=Lax
   B->>A: GET /orders (Cookie sid)
   A->>S: lookup sid
   S-->>A: user, tenant
 ```
 
 - The cookie holds only a random, high-entropy ID (≥128 bits). Everything else stays on the server.
-- **Revocation is instant**: delete the row. "Log out of all devices" is a delete by user ID.
-- Cost: a Session Store lookup on every request. It is usually a replicated key-value store with a local cache of a few seconds. This is exactly the "Session external" pattern from [Stateless Scaling and Session external](../../02-core-concepts/04-stateless-and-stateful-service/02-stateless-scaling-and-session-external.md).
-- Cookie flags: `HttpOnly` (no JavaScript access), `Secure`, `SameSite=Lax` or `Strict` (CSRF mitigation), a `__Host-` prefix to pin it to the origin. State-changing requests still need CSRF protection when `SameSite` is not enough (OWASP CSRF Prevention Cheat Sheet).
+- **Revocation:** invalidate the record in the authoritative store. For logout on all devices, invalidate every session for that user. A fresh authoritative lookup sees the change after commit, but a replica or local cache may still accept the old session.
+- **Cost:** [external session storage](../../02-core-concepts/04-stateless-and-stateful-service/02-stateless-scaling-and-session-external.md#three-ways-to-manage-sessions) adds a lookup. A five-second local cache can add up to five seconds of stale access even with a consistent backing store. Bound the total delay and require fresh checks for sensitive actions.
+- **Cookies:** set `HttpOnly`, `Secure` and an appropriate `SameSite` policy. A `__Host-` cookie uses `Path=/` and no `Domain` attribute. Protect state-changing requests against CSRF.
 - Rotate the session ID on login and on privilege change (session fixation defence).
 - Two timeouts: **idle timeout** (e.g. 30 min) and **absolute timeout** (e.g. 12 h or 30 days with re-auth for sensitive actions).
 
 ## 4. Self-contained Tokens (JWT)
 
-A JWT (RFC 7519) is a signed JSON claim set. RFC 9068 defines a profile for OAuth access Tokens in JWT format: `iss`, `sub`, `aud`, `exp`, `iat`, `jti`, `client_id`, `scope`.
+JWT is a format for claims. In this design the API accepts signed JWT access tokens with claims such as `iss`, `sub`, `aud`, `exp`, `iat`, `jti`, `client_id`, `scope`.
 
-Verification is local: check signature against the issuer's public key (fetched from a JWKS endpoint and cached), then `iss`, `aud`, `exp`, `nbf`. No network call per request — this is why JWTs suit high-fan-out microservices.
+Verification is local: check signature against the issuer's public key (fetched from a JWKS endpoint and cached), then check `iss`, `aud`, `exp` and any `nbf` constraint. No network call per request — this is why JWTs suit high-fan-out microservices.
 
-Mandatory hygiene (RFC 8725, JWT Best Current Practices):
+Verification checklist for this signed-token design:
 
 - Pin allowed algorithms (`RS256`, `ES256`, `EdDSA`); reject `alg: none` and never let the Token choose between symmetric and asymmetric verification.
 - Always check `aud`, so a Token minted for service A cannot be replayed to service B.
-- Keep claims small and non-sensitive: JWTs are signed, not encrypted, and they end up in logs.
+- Keep claims small and non-sensitive: a signature alone does not hide claims. Never log tokens.
 - Use `kid` to support key rotation; the JWKS publishes old and new keys during overlap.
 
 ### The revocation problem
 
-A JWT is valid until `exp`. Options, from cheapest to strongest:
+A locally verified token can remain usable until expiry unless a verifier checks revocation state. Compare these options:
 
 | Technique | Revocation latency | Cost |
 |---|---|---|
 | Short access Token lifetime (5–15 min) + refresh Token | ≤ Token lifetime | Refresh traffic to the auth server |
 | Denylist of `jti` or `sub` checked at the gateway | Seconds (propagation) | A replicated set; must hold entries until their `exp` |
 | "Tokens issued before T are invalid" per user (`iat` < `revoked_at[sub]`) | Seconds | One small lookup per user, cacheable |
-| Opaque Token + introspection (RFC 7662) | Immediate | A call per request, usually cached for seconds |
+| Opaque Token + introspection (RFC 7662) | Next fresh check plus propagation delay | A call per request unless cached, which adds staleness |
 
-The usual production answer: **short-lived JWT access Tokens + server-tracked refresh Tokens**. The refresh Token is the revocable, stateful part; it is rotated on every use and refresh-Token reuse detection revokes the whole family (a stolen refresh Token used twice reveals the theft).
+The usual production answer: **short-lived JWT access Tokens + server-tracked refresh Tokens**. The refresh Token is the revocable, stateful part; it is rotated on every use and refresh-Token reuse detection revokes the whole family (reuse can also indicate a concurrent retry).
 
 ### Stale claims
 
@@ -72,8 +72,8 @@ Putting `roles` into a 1-hour JWT means a demoted admin stays admin for up to an
 
 A bearer Token works for anyone who holds it. Sender-constraining binds it to a key the client holds:
 
-- **mTLS-bound Tokens** (RFC 8705): the Token contains the client certificate thumbprint.
-- **DPoP** (RFC 9449): the client signs each request with a private key; the Token contains the key thumbprint.
+- **mTLS-bound Tokens** (RFC 8705): the resource server checks the presented client certificate against the certificate binding of the access token.
+- **DPoP** (RFC 9449): the client signs a proof for each request. The resource server verifies the proof against the key bound to the access token.
 
 Use them where Token theft from logs, proxies or browser storage is a realistic threat (financial APIs, FAPI profiles).
 
@@ -92,14 +92,12 @@ An API Key is a long-lived bearer secret. Make it survivable:
 | Storage | XSS exposure | CSRF exposure | Recommendation |
 |---|---|---|---|
 | `HttpOnly` cookie | Not readable by script | Needs `SameSite` / CSRF Token | Preferred for first-party web |
-| `localStorage` | Readable by any injected script | None | Avoid for long-lived Tokens |
-| Memory only + Backend-for-Frontend (BFF) | Token never reaches the browser | Cookie to BFF | Preferred for SPAs per the IETF browser-based apps BCP |
+| `localStorage` | Readable by any injected script | Not automatically sent by the browser | Avoid for long-lived Tokens |
+| Server-side backend for frontend (BFF) | Browser scripts cannot read server-held tokens but can still send requests | Protect the session cookie against CSRF | First-party web apps |
 
 ## 8. Failure modes
 
-- **Session store outage** logs everyone out or blocks all requests. Decide per path: read-only browsing may Fail Open on a cached session; payments must Fail Closed.
+- **Session store outage** logs everyone out or blocks all requests. Decide per path: allow only explicitly bounded cached reads and fail closed for payments.
 - **JWKS fetch failure** during key rotation: verifiers reject all Tokens signed with the new key. Cache keys, refresh on unknown `kid` with rate limit, publish new keys before signing with them.
 - **Clock skew** makes fresh Tokens "not yet valid". Allow a small leeway (≤60 s).
 - **Token in URL** leaks via Referer and access logs. Never put credentials in query strings.
-
-[Return to the entrance of this chapter](README.md) · [Next section: OAuth 2.0, OpenID Connect and PKCE](02-oauth2-openid-connect-and-pkce.md)

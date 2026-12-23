@@ -4,7 +4,7 @@
 
 OAuth 2.0 (RFC 6749) is a **delegated authorization** protocol: a user lets a client application act on their behalf against a resource server, without giving the client their password. OpenID Connect (OIDC) adds an **authentication** layer on top: an ID Token that tells the client who the user is.
 
-Keep the two straight:
+Distinguish three token types by their intended recipient:
 
 - **Access Token** — for the resource server (API). Audience is the API.
 - **ID Token** — for the client. Proves the login event. Never send it to an API as an access Token.
@@ -23,68 +23,71 @@ Keep the two straight:
 
 | Client type | Flow | Why |
 |---|---|---|
-| Server-side web app (confidential) | Authorization Code + PKCE | Code exchanged with client secret on the back channel; PKCE now recommended for all clients |
+| Server-side web app (confidential) | Authorization Code + PKCE | The server authenticates during the code exchange and proves possession of the verifier |
 | SPA / mobile / desktop (public) | Authorization Code + PKCE | No client secret can be kept; PKCE binds code to the instance that started the flow |
 | Backend service, no user | Client Credentials | Machine identity, scoped to the service |
 | TV, CLI, IoT without browser | Device Authorization Grant (RFC 8628) | User approves on a second device |
 | Service calling downstream on behalf of a user | Token Exchange (RFC 8693) | Narrow audience and scope per hop |
-| ~~Implicit~~, ~~Resource Owner Password~~ | Deprecated | Omitted from the OAuth 2.1 draft; RFC 9700 says implicit SHOULD NOT and password grant MUST NOT be used |
 
-RFC 9700 (OAuth 2.0 Security Best Current Practice, 2025) and the OAuth 2.1 draft consolidate the rules: use Authorization Code with PKCE, exact redirect URI matching, no Tokens in URL fragments, refresh Token rotation or sender-constraining for public clients.
+For new interactive clients, choose the authorization code flow rather than implicit or password grants. Use PKCE, registered redirect URIs and refresh token rotation or sender constraints where appropriate.
 
 ## 4. Authorization Code + PKCE
 
-PKCE (RFC 7636) defends against **authorization code interception**: on mobile, a malicious app can register the same custom URL scheme and receive the code; in browsers, codes can leak via logs or Referer.
+PKCE binds an authorization code to a verifier held by the initiating client. For each login, generate a fresh random `code_verifier` and derive `code_challenge` using `S256`. Keep the verifier out of the redirect.
+
+A malicious app registered for the same custom URL scheme could intercept the authorization code. The code could also leak through logs or a `Referer` header. PKCE prevents anyone who intercepts the code from redeeming it without the verifier.
+
+The authorization request includes `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, `code_challenge` and `code_challenge_method=S256`. For this OIDC example include `openid` in the scope and send a fresh `nonce`.
 
 ```mermaid
 sequenceDiagram
-  participant U as User Agent
+  participant U as Browser
   participant C as Client
-  participant AS as Authorization Server
-  participant RS as Resource Server
-  C->>C: code_verifier = random(43-128 chars)<br/>code_challenge = BASE64URL(SHA256(verifier))
-  C->>U: redirect to /authorize?response_type=code&client_id&redirect_uri&scope&state&code_challenge&code_challenge_method=S256
-  U->>AS: user logs in, consents
-  AS-->>U: redirect to redirect_uri?code=X&state
-  U->>C: code=X, state
-  C->>AS: POST /token code=X, code_verifier
-  AS->>AS: SHA256(verifier) == stored challenge?
-  AS-->>C: access_token, id_token, refresh_token
-  C->>RS: Authorization: Bearer access_token
+  participant AS as Auth server
+  participant RS as API
+  C->>C: Save verifier, state and nonce
+  C->>U: Redirect to authorization endpoint
+  U->>AS: Sign in and consent
+  AS-->>U: Redirect with code and state
+  U->>C: Return code and state
+  C->>C: Validate state
+  C->>AS: Exchange code with verifier
+  AS->>AS: Recompute and compare challenge
+  AS-->>C: Return tokens
+  C->>C: Validate ID token
+  C->>RS: Send access token
 ```
 
-An attacker who steals `code=X` does not have `code_verifier`, so the exchange fails. Always use `S256`, never `plain`.
+The server compares the derived challenge, not a raw hash, with the challenge bound to the code. A confidential client also authenticates at the token endpoint. The response can include a refresh token. An OAuth-only flow does not imply an ID token.
 
 Other mandatory checks:
 
-- `state` (or PKCE itself, per RFC 9700) defends against CSRF on the redirect; OIDC `nonce` binds the ID Token to the session.
+- Validate the session-bound `state` on return and check the OIDC `nonce` in the ID token against the original login request.
 - **Exact redirect URI matching** — wildcard or prefix matching turns the AS into an open redirector that leaks codes.
-- Validate the ID Token: signature, `iss`, `aud` = client ID, `exp`, `nonce`.
+- Validate the ID Token: signature, `iss`, `aud` includes the client ID, `exp`, `nonce`.
 
 ## 5. Scopes vs permissions
 
 A scope (`orders:read`) limits what the **client** may do on the user's behalf. It does not grant anything the **user** cannot do. The effective permission is the intersection:
 
-```text
-allowed = user_permissions(resource) ∩ client_scopes ∩ tenant_policy
-```
+**Allow only if** the user has the resource permission, the client has the required scope and tenant policy permits the action.
 
-A common bug is checking only the scope: "Token has `orders:read`, so return order 123" — without checking that order 123 belongs to this user's tenant. That is Broken Object Level Authorization, #1 in the OWASP API Security Top 10.
+A common bug is checking only the scope: "Token has `orders:read`, so return order 123" — without checking that order 123 belongs to this user's tenant. That is broken object-level authorization.
 
 ## 6. Token Exchange across a call chain
 
 ```mermaid
 flowchart LR
-  U[User Token<br/>aud=gateway] --> G[Gateway]
-  G -- exchange: aud=orders, scope narrowed --> O[Orders Service]
-  O -- exchange: aud=payments, act=orders --> P[Payments Service]
+  U["User Token<br/>aud=gateway"] --> G[Gateway]
+  G -->|orders token| O[Orders Service]
+  O -->|payments token| P[Payments Service]
 ```
 
-Forwarding the user's original broad Token to every downstream service means any compromised service can call any other with full user power. Token Exchange mints a new Token per hop with a narrow `aud`, and the `act` claim records the delegation chain for audit.
+At each hop the caller asks the authorization server for a token restricted to the next API and required scopes. A delegation token can identify the acting service in `act`. Do not forward a gateway-only token to downstream services.
 
 ## 7. Federation and enterprise SSO
 
-B2B products must accept customers' own IdPs (OIDC or SAML 2.0), map external groups to internal roles, and provision users (SCIM, RFC 7644). Design implications:
+B2B products may need to accept customers' own IdPs (OIDC or SAML 2.0), map external groups to internal roles, and provision users (SCIM, RFC 7644). Design implications:
 
 - The **tenant is resolved before login** (by domain, subdomain or explicit choice) so the right IdP is used.
 - Deprovisioning in the customer's IdP must reach you: SCIM delete, or short session lifetime plus re-check against the IdP.
@@ -99,5 +102,3 @@ B2B products must accept customers' own IdPs (OIDC or SAML 2.0), map external gr
 | Open redirect on client | Code or Token leaks to attacker | Exact redirect URI match; no open redirects anywhere on the domain |
 | Mix-up across multiple AS | Code sent to wrong AS | `iss` parameter in authorization response (RFC 9207) |
 | Consent phishing | User grants broad scopes to malicious app | Admin consent policies, verified publishers, scope review |
-
-[Previous section: Identities, Sessions and Tokens](01-identities-sessions-and-tokens.md) · [Return to the entrance of this chapter](README.md) · [Next section: Service-to-Service Identity and mTLS](03-service-to-service-identity-and-mtls.md)

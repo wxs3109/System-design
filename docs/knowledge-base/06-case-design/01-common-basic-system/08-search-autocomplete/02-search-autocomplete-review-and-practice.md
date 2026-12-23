@@ -1,13 +1,13 @@
 # Search Autocomplete: review and practice
 
-Read the [Progressive Design Mainline](01-search-autocomplete-the-main-line-of-progressive-design.md) first, then practice closed-book.
+Read the [Progressive design](01-search-autocomplete-the-main-line-of-progressive-design.md) first, then practice closed-book.
 
 ## 1. A 45-minute interview walkthrough
 
 | Minute | What to do | What to say |
 |---|---|---|
 | 0–5 | Clarify | Prefix completion from popular queries; top 10; locale/region; trends 5 min; removals 60 s; latency target |
-| 5–10 | Estimate | 1 M QPS peak; index 10–30 GB per large locale fits in memory; server count from QPS; build takes hours → need streaming path |
+| 5–10 | Estimate | 1 M QPS peak; ~2.5 GB of raw strings per large locale; measure the compressed index and confirm that two snapshots fit in memory; server count from QPS; build takes hours → need streaming path |
 | 10–13 | API | `GET /suggest?q&locale&region&limit`; normalization shared with build; empty is valid |
 | 13–20 | Data structure | Why `LIKE` fails; trie with top-K per node; hash-map alternative |
 | 20–28 | Build pipeline | Logs → aggregate with decay and threshold → build → validate → snapshot → pointer flip |

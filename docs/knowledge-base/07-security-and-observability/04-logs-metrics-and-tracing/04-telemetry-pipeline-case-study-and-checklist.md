@@ -3,18 +3,18 @@
 ## 1. The pipeline
 
 ```mermaid
-flowchart LR
+flowchart TB
   subgraph Node
-    APP[App + OTel SDK] -- OTLP --> AG[Collector agent<br/>batch, resource attrs]
+    APP["App + OTel SDK"] -- OTLP --> AG["Collector agent<br/>batch, resource attrs"]
   end
-  AG --> GWC[Collector gateway tier<br/>redact, tail sample,<br/>cardinality limits, routing]
+  AG --> GWC["Collector gateway tier<br/>redact, tail sample,<br/>cardinality limits, routing"]
   GWC --> M[(Metrics TSDB)]
   GWC --> T[(Trace store)]
   GWC --> L[(Log store hot)]
   L --> COLD[(Object storage cold)]
-  GWC --> SIEM[(Security / SIEM)]
+  GWC --> SIEM[("Security / SIEM")]
   M --> AL[Alerting]
-  M & T & L --> UI[Dashboards / explore]
+  M & T & L --> UI["Dashboards / explore"]
 ```
 
 Design points:
@@ -30,29 +30,30 @@ Design points:
 
 ```mermaid
 flowchart TB
-  A[Symptom alert: checkout SLO burn] --> B[Dashboard: RED by region / version / route]
-  B --> C{Correlates with a change?}
-  C -- yes --> R[Roll back / disable flag]
-  C -- no --> D[Exemplar or trace search:<br/>slow / failed checkout traces]
-  D --> E[Critical path: which span?]
-  E --> F[USE metrics of that dependency]
-  E --> G[Logs filtered by trace_id]
-  F & G --> H[Hypothesis -> mitigation -> verify via SLI]
+  A[Checkout SLO burn] --> B[Scope by region and version]
+  B --> C{Safe change to revert?}
+  C -->|yes| R[Roll back or disable flag]
+  C -->|no| D[Find slow or failed traces]
+  D --> E[Inspect critical spans]
+  E --> F[Check resource metrics and logs]
+  F --> M[Apply mitigation]
+  R --> H[Verify recovery with the SLI]
+  M --> H
 ```
 
-The pattern: **metrics to detect and scope, traces to locate, logs and profiles to explain**, and the SLI again to verify recovery. Incident handling itself is in [Incident Response, Runbooks and Mitigation](../06-alerting-and-incident-response/02-on-call-incident-response-and-runbooks.md).
+The pattern: **metrics to detect and scope, traces to locate, logs and profiles to explain**, and the SLI again to verify recovery. Incident handling itself is in [Incident Response, Runbooks and Mitigation](../06-alerting-and-incident-response/02-on-call-incident-response-and-runbooks.md#6-recovery-verification).
 
 ## 3. Case: observability for an e-commerce checkout
 
-Context: ~20 services, 5k checkout requests/s peak, Kafka between order and fulfilment, third-party payment provider. See [E-commerce order system](../../06-case-design/02-specific-application-system/14-ecommerce-order-system/README.md).
+Context: ~20 services, 5k checkout requests/s peak, Kafka between order and fulfilment, third-party payment provider. Optional design prompt: [E-commerce order system](../../06-case-design/02-specific-application-system/14-ecommerce-order-system/README.md).
 
 | Concern | Decision |
 |---|---|
 | Instrumentation | OpenTelemetry SDK + auto-instrumentation in all services; shared semantic attribute list incl. `tenant.tier`, `checkout.step`, `payment.provider` |
 | Propagation | W3C `traceparent` over HTTP/gRPC and Kafka headers; fulfilment consumer creates new trace with link to producer span |
 | Metrics | RED per route; histograms (exponential); USE for DB pools, Kafka consumer lag + oldest message age; business: orders/min, payment success rate per provider |
-| Logs | JSON, OTel log bridge adds trace IDs; INFO for lifecycle events, rate-limited ERROR; PII allowlist; 14 days hot, 90 days cold |
-| Traces | Head 10% + tail policy: 100% errors, 100% > 1 s, 100% for tenants flagged for debug; 7 days |
+| Logs | JSON, OTel log bridge adds trace IDs; INFO for lifecycle events, rate-limited ERROR; safe-field allowlist; 14 days hot, 90 days cold |
+| Traces | Send all candidate spans to the tail sampler. Prioritize errors, traces over 1 s and approved investigations. Keep 10% of other traces. Retain for 7 days. |
 | Exemplars | Enabled on duration histograms for metric → trace jumps |
 | Cost | Per-team telemetry cost dashboard; cardinality limit 50k series per service |
 | Diagnosis drill | Monthly game day: inject PSP latency, check that alert, dashboard, trace and logs find it within 10 min |
@@ -61,7 +62,7 @@ Example finding the design enables: payment success rate for `psp-a` drops 3% in
 
 ## 4. Common mistakes
 
-| Presentation | Missing question | Should be added |
+| Claim | Missing question | What to add |
 |---|---|---|
 | "We log everything" | Can you find it, and what does it cost? | Structured schema, sampling, retention tiers |
 | "Average latency is 80 ms" | What about p99 and per route? | Histograms, percentiles |
@@ -77,7 +78,7 @@ Example finding the design enables: payment success rate for `psp-a` drops 3% in
 - [ ] Histograms for latency; bounded label sets; cardinality limits enforced.
 - [ ] Structured logs with semantic conventions, `trace_id`/`span_id`, consistent severities.
 - [ ] W3C Trace Context across HTTP, RPC, queues, workflows; propagation tested end-to-end.
-- [ ] Sampling: head + tail with error/slow retention; sampling rate recorded.
+- [ ] Sampling stage, loss limits and error retention defined. Measure drops before the tail decision.
 - [ ] Redaction in SDK and collector; no secrets/PII in logs, spans or baggage.
 - [ ] Non-blocking export; telemetry drop metrics monitored.
 - [ ] Retention and cost per signal; owners and budgets.
@@ -90,5 +91,3 @@ Example finding the design enables: payment success rate for `psp-a` drops 3% in
 - A new service is added that uses a custom HTTP client. How would you notice broken traces?
 - Which three dashboards would the on-call open first, and what does each answer?
 - What is your monthly telemetry cost per 1k requests, and what is the biggest line item?
-
-[Previous section: Distributed Tracing and Context Propagation](03-distributed-tracing-and-context-propagation.md) · [Return to the entrance of this chapter](README.md)

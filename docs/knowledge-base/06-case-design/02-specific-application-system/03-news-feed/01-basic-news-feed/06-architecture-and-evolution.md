@@ -1,8 +1,15 @@
-# Architecture and Evolution
+# Basic feed architecture and its limits
 
 ## Basic implementation diagram
 
-- [Editable Draw.io source file](assets/news-feed-architecture.drawio)
+```mermaid
+flowchart LR
+    C["Client"] --> A["Stateless feed API"]
+    A -->|Post or follow| D[(Relational database)]
+    A -->|Join follows and posts| D
+```
+
+[Editable Draw.io source](assets/news-feed-architecture.drawio)
 
 The first version can start with the following components:
 
@@ -27,19 +34,19 @@ The homepage must connect Follow and Post every time. As the number of user foll
 - After Post is sharded, it is difficult to continue executing cross-shard JOIN.
 - Celebrity Account makes the candidate set of Fan-out on Read too large.
 
-## The next step is to solve the problem of data reliability.
+## Why durability comes before read scaling
 
 Don’t jump directly from a single repository to cached or asynchronous feeds. The next version will keep the data model, write path and JOIN when reading unchanged, and only add:
 
-1. Synchronize Standby and Primary Failover;
+1. Synchronous standby and Primary Failover;
 2. WAL archiving, backup and point-in-time recovery;
 3. RPO, RTO and recovery drills;
-4. Idempotent retry when the submission result is uncertain.
+4. Idempotent retry when the commit outcome is uncertain.
 
 After data security standards were met, Read Replica and Redis were added in the third version; asynchronous indexing, FeedItem, hybrid distribution, sharding and recovery platforms were added step by step.
 
-[Enter 02 data reliable version](../02-data-reliable-version-news-feed/README.md)
+[Next: News Feed: data durability and failover](../02-data-reliable-version-news-feed/README.md)
 
 [View the complete evolution route](../README.md)
 
-[Return to the first version directory](README.md)
+[Back to the version guide](README.md)

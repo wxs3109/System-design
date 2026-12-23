@@ -1,102 +1,47 @@
-# Data and Storage
+# Data and storage
 
-This chapter answers one main question: **How should the data in the system be organized, queried and stored?**
+**How should the system organize, query and store data?** Start with the [load estimates](../01-Back-of-the-Envelope/README.md) and [correctness constraints](../02-core-concepts/README.md). Turn them into records, queries, storage decisions and lifecycle rules.
 
-It takes the scale and semantic requirements identified in the previous chapters and produces data manifests, access patterns, schemas, indexes, storage options, and lifecycle rules. This is not a refresher on CAP, replication protocols, sharding governance, asynchronous reliability, or disaster recovery.
+## Learning sequence
 
-## Position in the entire set of notes
+Work through the first five topics in order. Then choose the remaining topics according to your case.
 
-| Chapter | Responsible Issues | Relation to this Chapter |
-|---|---|---|
-| 01-Back-of-the-Envelope | QPS, data volume, bandwidth and capacity | Provides order of magnitude input |
-| 02-Core concepts | Consistency, availability, transactions, asynchronous, sharding and recovery semantics | Provide correctness and operational constraints |
-| 03-Data and Storage | How to model, query and store data | Responsibilities of this chapter |
-| 04-Infrastructure components | Capability and failure contracts for individual off-the-shelf components | Verification that specific products meet requirements |
-| 05-General Design Patterns | How multiple components form reliable read and write links | Implement the data relationships defined in this chapter |
-| 06-Case Design | How the complete system evolves step by step | Use the data design method in this chapter |
-
-## Learning boundaries
-
-### Must master
-
-- Whether the data belongs to Entity, Event, Blob or Derived View;
-- Which copy is the Source of Truth, and which copies can be rebuilt after being lost;
-- Under what conditions are the main requests read and written, and how much data is returned;
-- How to design primary keys, business unique keys, references and necessary indexes;
-- Whether storage is suitable for enumeration, range, full text, multi-hop relationships or historical aggregation;
-- How data volume, read-write ratio, object size and retention time affect selection;
-- How Schema changes, migrations, deletions, and archiving keep data correct.
-
-### Just understand the purpose
-
-| Noun | Uses and tendencies that only need to be mastered |
+| Topic | Design question |
 |---|---|
-| B-Tree / B+ Tree | Commonly used in ordered indexes, supporting point searches and range queries; indexes will increase writing costs |
-| Hash Index | Suitable for exact matching, usually does not support ordered range queries |
-| Inverted Index | Supports full-text search; typically reconstructable derived data |
-| Log-structured merge tree (LSM tree) | Suits sustained writes, but one lookup may need several storage reads (read amplification). Background merging also costs space and I/O. |
+| [Data design process](00-data-design-process/README.md) | How does an operation translate into a data contract? |
+| [Inventory and access patterns](01-data-inventory-source-of-truth-and-access-pattern/README.md) | Which copy is authoritative and how is it used? |
+| [Data models, primary keys and schemas](02-data-model-primary-key-and-schema/README.md) | Which objects have independent identities and which changes must commit together? |
+| [Storage selection](03-storage-type-and-selection/README.md) | Which storage capabilities match these requirements? |
+| [Indexes and query paths](04-index-and-query-path/README.md) | How many rows does a query read to return one page? |
+| [Sources of truth and derived views](05-source-of-truth-and-derived-view/README.md) | Which copies can lag or be rebuilt? |
+| [Large objects](06-large-object-and-object-storage/README.md) | How do metadata and content versions stay consistent? |
+| [Online and analytical data](07-online-data-and-analytical-data/README.md) | How do reports avoid interfering with transactions? |
+| [Multi-tenant data layout](08-multi-tenant-data-layout/README.md) | How does tenant scope affect keys, queries, placement and deletion? |
+| [Schema evolution and data lifecycle](09-schema-evolution-and-data-life-cycle/README.md) | How can old and new versions coexist safely? |
 
-These are selection intuitions, not performance guarantees separated from products, configurations, data distribution and hardware.
+## Data design deliverables
 
-### Not expanded in this chapter
+1. **Inventory:** describe each object, purpose, owner, authority, size, growth and retention period.
+2. **Access patterns:** record predicates, sorting, pagination, frequency, latency and result size.
+3. **Storage decisions:** identify required capabilities, candidate stores and accepted limitations.
+4. **Schema and index sketch:** show primary keys, business uniqueness, references, indexes and derived copies.
 
-- B-Tree node splitting, page layout and search code;
-- MemTable, SSTable, Bloom Filter and Compaction algorithms;
-- WAL, MVCC, Buffer Pool, query optimizer and Join algorithm implementation;
-- Raft, Paxos, replicated logs and database internal architecture;
-- Cross-system mechanisms such as CAP, sharding, retry, and disaster recovery.
+## Index and storage vocabulary
 
-For the internal design of a storage system, continue with the [general infrastructure case studies](../06-case-design/01-common-basic-system/).
+| Term | Design implication |
+|---|---|
+| B-tree or B+ tree | Ordered indexes support point and range queries but increase write costs. |
+| Hash index | Exact lookups do not imply support for ordered scans. |
+| Inverted index | A derived mapping from terms to documents enables full-text search. |
+| Log-structured merge tree | A storage organization that can favor sustained writes but adds compaction work and may amplify reads. |
 
-## Table of Contents and Learning Sequence
+These are starting points, not throughput guarantees. Verify the actual access path and measure it with representative data.
 
-| Sequence | Topics | Problems solved |
-|---|---|---|
-| 00 | [Data Design Process](00-data-design-process/) | How to get executable data design from business operations |
-| 01 | [Data list, fact boundaries and access mode](01-data-inventory-source-of-truth-and-access-pattern/) | What data is there, who has the final say, and how to use it in the request |
-| 02 | [Data Model, Primary Key and Schema](02-data-model-primary-key-and-schema/) | How objects, relationships, constraints and stable identifiers are organized |
-| 03 | [Storage type and selection](03-storage-type-and-selection/) | How to select storage according to data form and access mode |
-| 04 | [Index and query path](04-index-and-query-path/) | Why is the query fast or slow? How to verify the index |
-| 05 | [Source of Truth and Derived View](05-source-of-truth-and-derived-view/) | Why the same business appears in multiple storages |
-| 06 | [Large Objects and Object Storage](06-large-object-and-object-storage/) | How to save pictures, videos and business metadata separately |
-| 07 | [Online Data and Analysis Data](07-online-data-and-analytical-data/) | Why trading and analysis require different data paths |
-| 08 | [Multi-tenant data layout](08-multi-tenant-data-layout/) | How Tenant enters keys, indexes, routing and life cycles |
-| 09 | [Schema Evolution and Data Life Cycle](09-schema-evolution-and-data-life-cycle/) | How old and new Schemas coexist, and how data is migrated and exited |
+## Practice by case
 
-**Core path: 00 → 01 → 02 → 03 → 04.** Within 02, read its three lessons in order. Then choose from 05–09 only as needed for derived data, large objects, analytics, multi-tenancy, or migration.
+- [News Feed](../06-case-design/02-specific-application-system/03-news-feed/README.md): distinguish authoritative posts and follows from timelines and search results.
+- [Ticket booking](../06-case-design/02-specific-application-system/08-ticket-booking/README.md): identify the transaction boundary for inventory, reservations and payment references.
+- [Video streaming](../06-case-design/02-specific-application-system/05-video-streaming/README.md): separate metadata, source bytes, renditions and playback events.
+- [Multi-tenant data platform](../06-case-design/03-platform-system/01-multi-tenant-data-platform/README.md): scope items, operations, artifacts and audit records to a tenant.
 
-## Fixed output of this chapter
-
-When studying any case, the data part uniformly produces four things:
-
-1. **Data list**: object, purpose, Source of Truth Owner, size, growth and retention time;
-2. **Access mode table**: under what conditions read and write, frequency, delay target and return scale;
-3. **Storage decision table**: Where to place each type of data, why, and what restrictions are accepted;
-4. **Schema and index sketch**: Primary Key, Unique Key, necessary Index and Source/Derived relationship.
-
-These four items are sufficient to support application-level System Design and do not require learning to implement a database first.
-
-## Usage in the case
-
-- News Feed: distinguish between Post, Follow, Timeline and search index to indicate who is the authority;
-- Booking: Define different transaction and query boundaries for inventory, reservation and payment;
-- YouTube: Save video metadata, object content, transcoding results and playback events separately;
-- Google Maps: distinguish between basic map data, Tiles, road maps and real-time traffic;
-- Multi-tenant data platform: Let Tenant boundaries enter the Item, Operation, Artifact and audit models.
-
-These examples only verify the data design and do not redraw the complete architecture in this chapter.
-
-## You should be able to answer after studying
-
-- Why is this data placed in this storage?
-- Which is the authoritative fact and which data can be reconstructed?
-- How much data is read by what key or index for each main query?
-- Does the model fit operations that must be completed atomically into the bounds of what the storage can guarantee?
-- Why do large objects, online data, and analytical data need different placements?
-- How do Schema, retention, deletion and migration keep business data correct?
-
-If the answer begins to explain in detail replication, sharding, asynchrony, retries, disaster recovery, or component internal algorithms, stop and jump to the responsible section.
-
-## Terminology convention
-
-This chapter retains English terms commonly used in the industry. The meaning will be explained when it first appears, and English will be used directly thereafter, such as `Source of Truth`, `Derived View`, `Backfill`, `Replay`, `Watermark` and `Read/Write Amplification`. Avoid using rigid translations that do not easily correspond to product documentation.
+For each case, explain one write, one read and one recovery. Use [infrastructure components](../04-Infrastructure-Components/README.md) to check individual capabilities and [design patterns](../05-general-design-patterns/README.md) to connect them. For storage internals, try the [infrastructure cases](../06-case-design/01-common-basic-system/README.md).

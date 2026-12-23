@@ -13,9 +13,11 @@ stateDiagram-v2
   Restricted --> Suspended: repeated violation
   Suspended --> UnderAppeal: user appeals
   UnderAppeal --> Active: appeal granted
-  UnderAppeal --> Banned: appeal denied
+  UnderAppeal --> Suspended: suspension upheld
+  UnderAppeal --> Banned: ban upheld
   Suspended --> Banned: severe violation
-  Banned --> [*]
+  Banned --> UnderAppeal: eligible appeal
+  Suspended --> Active: temporary suspension expires
 ```
 
 Design points:
@@ -23,15 +25,15 @@ Design points:
 - **Graduated actions**: rate cap → feature restriction → temporary suspension → permanent ban. Most abuse is stopped by the cheaper steps with fewer false-positive casualties.
 - **Scope**: account, device, payment instrument, IP range, content item, tenant. Banning only the account lets the actor sign up again; banning an IP range hits innocent neighbours.
 - **Reason codes** for each action (policy, evidence, actor: rule ID, model version, or reviewer).
-- **Takedown of content** is separate from account action: remove, restrict visibility, or label. Legal takedowns (copyright notices, court orders) may require specific timelines and transparency reports. Under the EU Digital Services Act, hosting providers must give a statement of reasons for any content removal or restriction (Art. 17), and online platforms must offer an internal complaint-handling (appeal) system for at least six months after the decision, with decisions not taken solely by automated means (Art. 20).
-- **Propagation**: enforcement state cached at gateway and services; active sessions revoked (see [Identities, Sessions and Tokens](../01-authentication-and-authorization/01-identities-sessions-and-tokens.md)); events published so search, feeds and notifications stop serving the content.
+- **Takedown of content** is separate from account action: remove, restrict visibility, or label. Define notice, appeal and review obligations for the service and jurisdiction. Record the reason and deadline for each decision.
+- **Propagation**: enforcement state cached at gateway and services; active sessions revoked (see [Identities, Sessions and Tokens](../01-authentication-and-authorization/01-identities-sessions-and-tokens.md#3-server-side-session)); events published so search, feeds and notifications stop serving the content.
 - **Audit**: every enforcement and reversal logged with actor and reason.
 
 ## 2. Appeals
 
 - The user gets a notice with category and how to appeal, without revealing detection details.
 - Appeals go to a human review queue with SLA; reviewers see evidence and history, but restricted data is masked.
-- Outcomes feed back into rule and model tuning; **appeal overturn rate** per rule is the key false-positive metric.
+- Outcomes feed back into rule and model tuning; **appeal overturn rate** per rule is one signal of false positives, biased toward users who appeal.
 - Rate-limit appeals themselves; they are an abuse surface.
 
 ## 3. Case: public API + consumer signup with SMS OTP
@@ -39,15 +41,16 @@ Design points:
 Requirements: a consumer app with phone-number signup via SMS OTP, a public developer API with free and paid tiers, recurring credential stuffing and an SMS pumping incident last quarter.
 
 ```mermaid
-flowchart LR
-  U[Clients] --> EDGE[CDN + DDoS + WAF<br/>bot score header]
-  EDGE --> GW[Gateway<br/>per key/tenant quotas]
-  GW --> AUTH[Auth service<br/>login / signup]
-  AUTH --> RISK[Risk service<br/>rules + model]
-  AUTH --> SMS[SMS sender<br/>cost guard]
+flowchart TB
+  U[Clients] --> EDGE["CDN + DDoS + WAF<br/>bot score header"]
+  EDGE --> GW["Gateway<br/>per key/tenant quotas"]
+  GW --> AUTH["Auth service<br/>login / signup"]
+  AUTH --> RISK["Risk service<br/>rules + model"]
+  AUTH --> SMS["SMS sender<br/>cost guard"]
   GW --> API[Public API services]
-  RISK --> REVIEW[Review queue + appeals]
+  RISK --> REVIEW["Review queue + appeals"]
   RISK --> ENF[(Enforcement state)]
+  REVIEW -->|decision| ENF
   ENF --> GW
 ```
 
@@ -60,11 +63,11 @@ flowchart LR
 | L7 flood | Edge rate rules per IP/ASN, cached public endpoints, origin cloaking, load shedding for anonymous traffic |
 | False positives | Shadow mode for new rules, appeal queue, overturn-rate dashboard |
 
-Fail modes: risk service down → signup falls back to strict static limits and SMS disabled for high-risk countries; rate-limit store down → API Fail Open with local limits, auth flows Fail Closed with local strict limits.
+Fail modes: risk service down → signup falls back to strict static limits and SMS disabled for high-risk countries; rate-limit store down → API Fail Open with local limits, sensitive flows fail closed if a strict local limit cannot be enforced.
 
 ## 4. Common mistakes
 
-| Presentation | Missing question | Should be added |
+| Claim | Missing question | What to add |
 |---|---|---|
 | "Limit 100 requests per IP" | CGNAT users, rotating proxies | Multiple dimensions incl. account and target |
 | "Add CAPTCHA to stop bots" | Solving farms, UX cost | Risk-based friction ladder |
@@ -94,5 +97,3 @@ Fail modes: risk service down → signup falls back to strict static limits and 
 - A legitimate partner suddenly triples traffic. How do they find out and what do they do?
 - Somebody discovers your origin IP. What stops them?
 - A popular user is wrongly suspended by a new rule. How fast is it noticed and reversed?
-
-[Previous section: Edge Defence: WAF, DDoS and Origin Protection](03-edge-defence-waf-ddos-and-origin-protection.md) · [Return to the entrance of this chapter](README.md)

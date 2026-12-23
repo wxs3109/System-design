@@ -1,24 +1,24 @@
 # Caching and invalidation
 
-## in principle
+## Cache ownership
 
-Cache is a performance copy, not a Source of Truth. When the Cache is lost, it can be reconstructed from the persistent data; when the Cache conflicts with the facts, the Post Store and Follow Store shall prevail.
+Caches accelerate reads. Rebuild them from persistent data after a loss. When cached data conflicts with the Post or Follow store, use the authoritative record.
 
 This version caches five types of data:
 
 | cache | key example | value |
 |---|---|---|
 | Post | `post:123` | Text, deletion status, post_version |
-| Feed Head | `feed:Bob:head` | Recent post_id, rank_time, feed_version |
+| Feed Head | `feed:Bob:head` | Recent `(post_id, rank_time, follow_id)` entries and the head's `feed_version` |
 | Author Timeline | `author:Alice:timeline` | Recent timeline item, timeline_version |
-| Following | `following:Bob` | author_id、follow_id、followed_at、follow_version |
+| Following | `following:Bob` | author_id, follow_id, followed_at, follow_version |
 | Author Mode | `mode:Alice` | Current mode, mode history window, mode_version |
 
-Feed Head and Author Timeline only cache the ID and sorting metadata, and the Post text is cached separately to avoid duplicating the text in each user's homepage.
+Feed Head and Author Timeline cache IDs and candidate metadata, not post bodies. Feed Head also keeps the follow interval for each WRITE candidate. Cache post text separately so readers can share it.
 
 ## Why TTL is not enough
 
-Assume the Feed Head TTL is 5 minutes, but the Freshness (data visibility latency) SLO requires 99% of regular author posts to be visible within 10 seconds.
+Assume the Feed Head TTL is 5 minutes, but the Freshness SLO requires 99% of regular author posts to be visible within 10 seconds.
 
 If the FeedItem is persisted and cache updates and deletions fail, Bob may continue to read 5 minutes old data. TTL alone cannot meet the 10-second goal.
 
@@ -28,10 +28,8 @@ Therefore caches need to be proactively invalidated and use versions or watermar
 
 Each user maintains a monotonically increasing `feed_version`:
 
-1. The FeedItem batch successfully writes Bob’s data.
-2. Persistently update Bob’s feed_version.
-3. Publish the FeedChanged(Bob, version) event through Outbox.
-4. The cache consumer deletes the old key or writes the new version to the cache.
+1. Commit Bob's new FeedItem, increment `feed_version` and record `FeedChanged` in a local outbox atomically. A duplicate write must not repeat the version change.
+2. Relay the event. The cache consumer invalidates the old key or advances the cached version without moving it backward.
 
 Feed Head value brings its own version. When reading, if the cached version is smaller than the currently visible feed_version, the cache is considered a miss and rebuilt from the FeedItem Store.
 
@@ -39,7 +37,7 @@ To avoid querying the version database for every request, version events can be 
 
 ## Post cache
 
-Post cache save:
+Example cached post:
 
 | Field | Example |
 |---|---|
@@ -52,15 +50,18 @@ Post cache save:
 
 To read, use cache-aside: check the cache first, and load from the Post Store if there is a miss.
 
-The cache can be warmed up after a new Post is submitted, but a cache write failure cannot cause the post to fail because the Post has been persisted.
+The cache can be warmed up after a new Post is committed, but a cache write failure cannot cause the post to fail because the Post has been persisted.
 
 ## Feed Head Cache
 
 You can use Redis Sorted Set or ordered list:
 
-- member：post_id；
-- score：rank_time；
-- Metadata: feed_version.
+- Member: `post_id`;
+- Score: `rank_time`;
+- Head metadata: `feed_version`;
+- Per-candidate metadata: `follow_id`, for example in a companion hash keyed by `post_id` for the same feed version.
+
+If an interval ID is missing, reload the candidate from the FeedItem Store. Do not assume it belongs to the current interval.
 
 Only the most recent 200 to 1,000 candidates are retained. Older FeedItems are still in persistent storage.
 
@@ -78,45 +79,40 @@ After Timeline Worker writes to the persistent index, it publishes TimelineChang
 
 Following cache can't just save author_id, but also:
 
-- follow_id；
-- followed_at；
-- follow_version。
+- follow_id;
+- followed_at;
+- follow_version.
 
-To follow or unfollow, submit the Follow facts and Outbox first, and then update the Following index and version. Read the Authoritative Store when the cached version is lagging behind.
+On follow or unfollow, commit the interval change, the follower's next `follow_version` and the outbox event together. Then update the Following index and its applied version asynchronously. Read the Authoritative Store when the cached version is lagging behind.
 
 This ensures that when Bob unfollows Alice and follows Alice again, the FeedItem corresponding to the old follow_id will not reappear due to cache staleness.
 
 ## Author Mode Cache
 
-Based on Bob's Following list, the Feed Query Service reads in batches the pattern history of the authors of interest within the Feed retention window, and determines which Author Timelines need to participate in the pull.
+Based on Bob's Following list, the Feed Query Service reads in batches the mode history of the authors of interest within the Feed retention window, and determines which Author Timelines need to participate in the pull.
 
-Schema data is cached by author_id alone:
+Cache the distribution mode and its history by `author_id`, not by follower:
 
-- key：`mode:Alice`；
+- key: `mode:Alice`;
 - value: current mode, READ interval intersecting the feed window, mode_version.
 
-Author mode cannot be copied into each fan's Following cache. Otherwise, when Alice switches modes, millions of fan caches need to be invalidated, causing another huge fan-out.
+Author mode cannot be copied into each follower's Following cache. Otherwise, when Alice switches modes, millions of follower caches need to be invalidated, causing another huge fan-out.
 
-AuthorModeChanged only updates Alice's own mode key. All fans share this cache the next time they read it.
+AuthorModeChanged only updates Alice's own mode key. All followers share this cache the next time they read it.
 
 ## What cache changes occur when new posts are made?
 
-### WRITE Post
+### WRITE posts
 
-1. Post and Outbox submission.
-2. Timeline Worker updates Author Timeline and timeline_version.
-3. Fan-out Worker writes FeedItem.
-4. The feed_version of each target user is updated.
-5. The FeedChanged event invalidates the corresponding Feed Head.
+1. Commit the post and outbox event together.
+2. The timeline worker advances `timeline_version`. Independently, the fan-out coordinator creates batches for eligible followers.
+3. Batch workers write candidates and advance each recipient’s `feed_version`. `FeedChanged` invalidates affected feed heads.
 
-### READ Post
+### READ posts
 
-1. Post and Outbox submission.
-2. Timeline Worker updates Author Timeline and timeline_version.
-3. Invalid Author Timeline cache.
-4. Do not modify the feed heads of fans one by one.
-
-When fans read it, they know through Following that they need to pull Alice, and then get the Post from the new version of Author Timeline.
+1. Commit the post and outbox event together.
+2. The timeline worker updates the timeline and its version, then publishes `TimelineChanged` to invalidate the cached timeline.
+3. The coordinator skips fan-out. Readers pull from the refreshed timeline according to their active follows and the author’s mode history.
 
 ## Delete post
 
@@ -124,15 +120,15 @@ After Alice deletes post-123:
 
 1. Post Store soft delete and increment post_version.
 2. The PostDeleted Outbox event invalidates the Post cache.
-3. Cache stores DELETED Tombstone for a short period of time to prevent non-existent objects from being repeatedly checked into the Post Store.
+3. Cache a short-lived deletion tombstone so repeated lookups do not hit the Post store.
 4. Old IDs in Timeline and Feed Head can be cleaned up asynchronously.
 5. Always filter deleted Post when assembling the home page.
 
-Delete post_id synchronously without scanning millions of fan caches. The 5 second invisible SLO is guaranteed by a combination of Post facts, version expiration, and read-time filtering, not by physical cleanup.
+The removal target is 99% within five seconds. A stale version cache can miss an invalidation too. Limit the age of visibility evidence, consult the authoritative store when needed and omit unverifiable candidates. Do not scan millions of feed caches synchronously.
 
-## Unlock
+## Unfollowing an author
 
-After Bob unblocks Alice:
+After Bob unfollows Alice:
 
 1. Follow Store ends the current follow_id and increments follow_version.
 2. FollowEnded event updates Following, Followers and Version Cache.
@@ -144,7 +140,7 @@ A version mismatch triggers an Authoritative Read when cache events are temporar
 
 ## TTL
 
-Active invalidation and version checking take care of freshness, and TTL is the last resort in case of omissions. TTL plus Jitter (random jitter) to prevent a large number of keys from expiring at the same time.
+Active invalidation and version checking take care of freshness, and TTL is the last resort in case of omissions. TTL plus Jitter to prevent a large number of keys from expiring at the same time.
 
 | Caching | Example TTL |
 |---|---|
@@ -167,7 +163,7 @@ Active invalidation and version checking take care of freshness, and TTL is the 
 - The Author Timeline cache is rebuilt from the persistent Timeline.
 - The Following cache is rebuilt from the Following index and verified with Follow Store if necessary.
 - Post cache is rebuilt from Post Store.
-- Use batched warm-up (divided into multiple batches to warm up) to process hot keys, and all application instances cannot load data from the authoritative store at the same time.
+- Use batched warm-up to process hot keys, and all application instances cannot load data from the authoritative store at the same time.
 
 ## Key indicators
 
@@ -175,14 +171,14 @@ Active invalidation and version checking take care of freshness, and TTL is the 
 - Number of times the cached version lags behind;
 - FeedChanged, TimelineChanged, FollowChanged event age;
 - Hot key QPS;
-- Number of failure failures and rebuild failures;
+- Invalidation and rebuild failures;
 - Database P99 latency on cache failure.
 
-## Finally, remember only four sentences
+## Key takeaways
 
-1. **The cache only saves a copy**, the fact remains in the Post and Follow Store.
-2. **Feed cache only stores the ID**, and the text is cached separately.
-3. **Active invalidation plus version checking meets Freshness**, and TTL only defines the final Expiration Boundary.
-4. **Change the fact visibility before deleting posts and unlinking them**, and the old ID will be cleared asynchronously.
+1. **Treat caches as copies.** The Post and Follow stores decide visibility.
+2. **Cache candidates separately from bodies.** Keep ordering metadata with each candidate and `follow_id` with each WRITE candidate.
+3. **Check freshness.** Invalidate on change, compare versions and bound the age of the evidence used for visibility decisions.
+4. **Apply deletions and unfollows first.** Remove obsolete candidates asynchronously.
 
-[Return to the eighth edition directory](README.md)
+[Back to the version guide](README.md)

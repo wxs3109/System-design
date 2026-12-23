@@ -1,54 +1,28 @@
-# Navigation from core concepts to Production Product
+# From Core Concepts to Product Guarantees
 
-This catalog is no longer responsible for product tutorials. It only answers: What type of product capabilities is a core concept usually implemented in reality, and where should you go to learn the detailed content.
+Start with the guarantee an operation needs. A product name alone does not specify the scope, configuration, failure behavior or remaining application work.
 
-The product interior can be considered a black box, but the black box contract must be known: guaranteed objects and scope of operations, configuration conditions, failure semantics, and responsibilities that the application still needs to bear.
+## Reading a product contract
 
-## This directory is responsible for
+- [Understanding product guarantees and their limits](01-correctly-understand-the-product-has-been-made.md)
+- [Product capabilities and application responsibilities](05-product-capability-and-application-responsibility.md)
+- [Product contract template](05-product-capability-and-application-responsibility.md#product-contract-template)
 
-- Teach how to read the product warranty instead of just memorizing the product name;
-- Establish navigation between concepts, product capabilities and target chapters;
-- Distinguish between the mechanisms that have been solved by the product and the responsibilities that cannot be outsourced by the application;
-- Provide a unified product contract record template.
+## Find the relevant mechanism
 
-## This directory is not responsible for
-
-- Compare database products: belong to [Data & Storage](../../03-data-and-storage/);
-- Talk about Kafka, Queue, Redis, CDN, and Workflow: belong to [Infrastructure Component](../../04-Infrastructure-Components/);
-- Talk about Outbox, Cache-Aside, Saga and other combined links: belong to [General Design Pattern](../../05-general-design-patterns/);
-- Select a complete technology stack for News Feed, Booking, etc.: Return to [Case Design](../../06-case-design/);
-- Re-talk about CAP, asynchronous, idempotent and disaster recovery principles: return to [core concept](../).
-
-## Navigation table
-
-| Core issues | Realistic ability categories | Detailed attribution |
+| Design question | Capability to examine | Lesson |
 |---|---|---|
-| Transactions, constraints, conditional writing, read replicas | Relational database, distributed SQL, Key-Value/Document Store | 03-Data and storage |
-| Point query, range query, full-text search, analysis scan | Database, search, Warehouse/Lake | 03-Data and storage |
-| Asynchronous tasks, broadcast, event replay | Queue, Pub/Sub, Event Stream | 04-Infrastructure components |
-| Low latency hotspot reading | Redis, Memcached, CDN | 04-Infrastructure components |
-| Long process, Timer, activity retry | Workflow Engine | 04-Infrastructure components |
-| Lease, Watch, service discovery | etcd, ZooKeeper, Consul and other coordination components | 04-Infrastructure components |
-| Reliable connection between database and events | Outbox/CDC + Broker + Consumer | 05-General Design Patterns |
-| Cache cooperates with Source-of-Truth Database | Cache-Aside and other read links | 05-General Design Patterns |
-| The final technology stack for specific business | Multiple storage, component and mode combinations | 06-Case design |
+| How do we protect a write? | Transactions, constraints and conditional updates | [Storage selection](../../03-data-and-storage/03-storage-type-and-selection/README.md#relational-databases) |
+| Which queries are efficient? | Indexes, point reads and range scans | [Query paths](../../03-data-and-storage/04-index-and-query-path/README.md#query-properties) |
+| Who processes a task? | Queues and independent subscriptions | [Queues and pub/sub](../../04-Infrastructure-Components/06-task-queues-and-pub-sub/README.md#choose-a-model-before-a-product) |
+| How do we replay history? | Retention and offsets | [Event streams](../../04-Infrastructure-Components/07-event-streaming-platforms/README.md#consumer-groups-and-rebalancing) |
+| How do we serve hot reads? | Expiry and invalidation | [Distributed cache](../../04-Infrastructure-Components/04-distributed-cache/README.md#ttl-eviction-and-memory-limits) |
+| How does a long job resume? | Timers and durable steps | [Workflows](../../04-Infrastructure-Components/08-workflow-and-long-running-task-platforms/README.md#workflow-state-activities-and-timers) |
+| Who owns a lease? | Discovery and coordination | [Coordination](../../04-Infrastructure-Components/09-service-discovery-configuration-and-coordination/README.md#what-a-coordination-store-provides) |
+| How does a database commit lead to an event? | Outbox, CDC and relay | [Reliable event publication](../../05-general-design-patterns/03-reliable-event-publishing-path/README.md#commit-publish-and-consume) |
+| What happens on a cache miss? | Cache-aside and fallback | [Cache read path](../../05-general-design-patterns/01-cache-read-path/README.md#hits-misses-and-writes) |
+| How do the mechanisms fit together? | End-to-end guarantees and failure tests | [Case Design](../../06-case-design/README.md) |
 
-## Keep documentation
+## How deep to go
 
-- [How to correctly understand "the product has been made"](01-correctly-understand-the-product-has-been-made.md)
-- [Product capabilities and application responsibility boundaries](05-product-capability-and-application-responsibility.md)
-
-Other detailed product pages have been moved out of the course planning of this catalog; they will be absorbed as needed when the corresponding chapters are expanded, instead of maintaining a second set of content here.
-
-## Master the depth
-
-| Depth | Requirements |
-|---|---|
-| Using Contracts | Must Master: Guarantees, Scope, Configuration and Failure Semantics |
-| Design and Recovery | Must Master: Partition Key, Idempotency, Hotspot, Backlog, Replay and Reconciliation |
-| Internal mechanisms | Just understand the intuition that affects external behavior |
-| Implementation source code | Application-level System Design is usually not required |
-
-The learning criterion is not whether you can implement Kafka or a database, but whether you can explain why you chose it, what guarantees it relies on, where the guarantees end, and how the system fills in the remaining responsibilities.
-
-[Return to core concept](../)
+Know the operations, failure modes and recovery contract the design depends on. Study internals when they change a decision, explain an anomaly or are themselves the subject of the design.

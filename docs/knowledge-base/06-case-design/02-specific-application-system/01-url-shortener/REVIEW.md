@@ -1,32 +1,26 @@
 # URL Shortener: Case review
 
-## Conclusion
+## Design question
 
-The case was a short outline (portrait, functional boundary, NFRs, topics). It is now a full case with one main line, a review, two optional deep dives and a Parking Lot. All original decisions are kept: Read-heavy Lookup archetype, availability → latency → abuse priority, 1 M redirects/s and 10 k creates/s peaks, bounded stale cache of 5 min, 60 s stop for disables, no conflicting mappings, and the original key patterns. The original interview question "global low latency, permanent links and forced deletion" is answered by the CDN + 302 + deny-list design and the Parking Lot multi-Region entry.
+Can a cached redirect stop within 60 seconds of a disable even if a purge fails?
 
-Default path:
-
-```text
-README → 01 main line → 02 review and practice → stop
-```
+[Scope](README.md) · [Worked design](01-url-shortener-the-main-line-of-progressive-design.md) · [Practice](02-url-shortener-review-and-practice.md)
 
 ## What the main line keeps
 
-```text
-One table
-→ code generation without collisions or enumeration
-→ Cache-Aside + Negative Cache + single-flight
-→ in-process LRU + CDN, 302 over 301
-→ shard by code
-→ disable bound per cache layer + deny list
-→ asynchronous click log
-→ rate limit, safety check, open-redirect rules
-```
+| Pressure | Mechanism |
+|---|---|
+| Two creators can choose the same code | Allocate disjoint ID ranges and enforce uniqueness on insert |
+| One million redirects per second, concentrated on popular links | Use cache-aside, negative caching and a CDN |
+| About 150 billion records | Shard by short code |
+| A disable must take effect within 60 seconds | Bound freshness across layers, purge cached redirects and use temporary redirects |
+| Click logging can delay redirects | Aggregate events asynchronously |
+| Anonymous creation invites abuse | Apply rate limits and check target URLs |
 
 ## What is isolated
 
-- [`optional/optional-short-code-generation.md`](optional/optional-short-code-generation.md): collision math, block allocation, keyed permutation.
-- [`optional/optional-disable-and-stale-cache-window.md`](optional/optional-disable-and-stale-cache-window.md): the race windows of disable and the deny list.
+- [Short-code generation](optional/optional-short-code-generation.md): collision math, block allocation, keyed permutation.
+- [Disable and the stale-cache window](optional/optional-disable-and-stale-cache-window.md): the race windows of disable and the deny list.
 
 ## What is left out on purpose
 

@@ -1,64 +1,41 @@
-# Evolution route and current boundary
+# Scaling and fault isolation
 
-The platform should not pretend to have exabytes of data and millions of concurrencies from day one. The correct way to put it is to let the link be established first, and then let each evolution only solve a new bottleneck.
+## Start with one cluster
 
-## Level 1: Single cluster runthrough
+In one region, use a metadata database, durable queues, Workload worker pools and shared storage. Enforce tenant boundaries and compute budgets from day one. Trace one authorized run from submission through commit before adding more infrastructure.
 
-```text
-a Region
-A Metadata DB
-a persistent queue
-Multiple Workload Worker Pools
-A Shared Data Storage
+## Isolate hot tenants and Capacities
+
+| Pressure | Mechanism |
+|---|---|
+| Metadata reads saturate the primary | Shard by tenant and Workspace, keeping common transactions local. |
+| Long jobs block queries | Partition by Capacity, Workload and priority. Reserve interactive and system shares. |
+| One tenant monopolizes workers | Limit tenant request rates, CU usage and concurrent jobs. Move hot tenants to separate shards or pools if necessary. |
+
+These changes address contention. A shared deployment or regional failure can still affect everyone.
+
+## Limit the blast radius with cells
+
+Give each cell its own APIs, metadata shards, queues, Capacity manager and worker pools. A directory maps `tenant_id` to `cell_id`. Cache versioned routes and reject obsolete ownership epochs so a directory outage or tenant move cannot silently create a second writer.
+
+Scale cells independently and roll out new versions gradually, one cell at a time. This limits the impact of a failed release but does not protect every cell from a regional outage.
+
+## Recover across regions
+
+- Assign a home region and replicate metadata and definitions to a recovery region. Replicate business data according to its recovery tier.
+- Fence the old writer before failover. Check that every restored pointer resolves to a durable definition or snapshot.
+- Rebuild pending work from durable Operation and commit records rather than running two independent active queues.
+- Test the [recovery objectives](01-scenarios-and-requirements.md#service-objectives-and-failure-boundaries) for each store and for a complete user journey.
+
+Concurrent writes in multiple regions would complicate Item editing, deduplication and metering. Add them only if a requirement justifies conflict resolution.
+
+## Stable user-facing contracts
+
+```mermaid
+flowchart TB
+  T[Tenant] --> W[Workspace] --> I[Item] --> O[Operation]
+  T --> C[Capacity] --> O
+  WL[Workload] --> O
 ```
 
-Already have logical boundaries of Tenant, Workspace, Item, Operation and Capacity, but share the physical infrastructure for the time being. The focus is on correct object relationships, permissions and complete running links.
-
-Bottlenecks: Metadata DB, queues, and shared Worker Pools can become hotspots; large tenants can impact other tenants.
-
-## Level 2: Isolation by Tenant and Capacity
-
-- Metadata is sharded by `(tenant_id, workspace_id)`.
-- The queue is partitioned by `capacity_id + workload + priority`.
-- Limit API QPS per Tenant, limit CU and concurrency per Capacity.
-- Very large Tenants can be moved into independent Metadata Shard or Worker Pool.
-
-Solution: Scaling and noisy neighbor.
-
-Not yet resolved: A Region failure will still affect all tenants.
-
-## Level 3: Cellization
-
-A Cell contains a relatively independent set of:
-
-```text
-API / Metadata Shards / Operation Queues / Capacity Manager / Worker Pools
-```
-
-Tenant is assigned to a certain Cell, and the global directory is only responsible for `tenant_id -> cell_id` routing. A single cell failure will not bring down the entire platform, and new versions can also be grayscaled by cells.
-
-Addressed: Explosion radius, independent scaling, and release risks.
-
-## Level 4: Cross-Region Recovery
-
-- Tenant has Home Region.
-- Metadata and Definition are copied asynchronously to the disaster recovery Region.
-- Shared Data Storage replicates data levels.
-- Operation Queue is not blindly active and active; retryable tasks are rebuilt based on the persistent state during failover.
-- Clarify RPO and RTO for different resources.
-
-Solution: Region-level disaster recovery.
-
-At this point, there is still no need to adopt cross-region multi-master writing by default, because Item editing conflicts, Capacity metering, and Operation deduplication will all be significantly complicated.
-
-## Contracts that remain the same at every level
-
-The bottom layer has evolved from a single library to Cell, and users still see the same set of core objects:
-
-```text
-Tenant -> Workspace -> Item -> Operation
-Tenant -> Capacity -----------^
-Workload ---------------------^
-```
-
-This is the value of the abstract object model: deployment topologies can evolve, and platform APIs and user minds don't need to be reinvented.
+The deployment changes from one database to many cells. Clients still identify a Tenant, save Items in Workspaces and submit Operations against a Capacity.

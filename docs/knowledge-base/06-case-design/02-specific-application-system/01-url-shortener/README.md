@@ -8,7 +8,7 @@ The default learning path has three documents:
 2. [Progressive Design Main Line](01-url-shortener-the-main-line-of-progressive-design.md): from one table to a single-Region, read-optimized redirect service with a bounded-staleness cache and a disable path.
 3. [Review and Practice](02-url-shortener-review-and-practice.md): a 45-minute interview walkthrough, follow-up questions, common mistakes and self-check.
 
-Stop when the exercises pass. Short-code generation strategies and the disable / stale-cache window are deepened in [`optional/`](optional/); multi-Region writes, a full analytics product and custom domains stay in the [Parking Lot](PARKING-LOT.md).
+For optional topics, see [further practice](#further-practice). Multi-Region writes, a full analytics product and custom domains stay in the [Parking Lot](PARKING-LOT.md).
 
 ## Interview guide
 
@@ -28,7 +28,7 @@ Stop when the exercises pass. Short-code generation strategies and the disable /
 | Primary archetype | Read-heavy key → value lookup with an immutable mapping |
 | Core invariants | A short code, once created, maps to exactly one target for its whole life; a disabled or force-deleted code stops redirecting within 60 s; a failed create never leaves a half-visible mapping |
 | Quality-attribute priority | Redirect availability → redirect latency → abuse prevention → create latency |
-| Traffic / data shape | ~100:1 read:write (1 M/s redirects vs 10 k/s creates at peak); tiny records (~500 B); Zipf-like popularity, a few links take a large share of clicks |
+| Traffic / data shape | ~100:1 read:write (1 M/s redirects vs 10 k/s creates at peak); tiny records (~500 bytes); Zipf-like popularity, a few links take a large share of clicks |
 | Failure strategy | Redirect may serve a cached mapping up to 5 min old (except disables, 60 s); create fails explicitly and is retried with an idempotency key; click statistics may lag and may lose a small, bounded fraction |
 | Security boundaries | Phishing / malware targets, open-redirect abuse, code enumeration, anonymous mass creation |
 | Key patterns | Unique ID generation, Base62 encoding, Cache-Aside, Negative Cache, CDN edge caching, Rate Limiting, asynchronous event pipeline |
@@ -38,13 +38,13 @@ Stop when the exercises pass. Short-code generation strategies and the disable /
 In scope:
 
 - Create a short link for a long URL, optionally with a custom alias and an expiry time.
-- Redirect `GET /{code}` to the target with HTTP 301 or 302.
+- Redirect `GET /{code}` to the target with HTTP 302 so that clients can recheck disabled links.
 - Owner disables or deletes a link; the platform force-disables malicious links.
 - Basic click counts per link (total and per day), eventually consistent.
 
 Out of scope:
 
-- Changing the target of an existing code (a "mutable link" is a different product; see [Parking Lot](PARKING-LOT.md)).
+- Changing the target of an existing code (a "mutable link" is a different product; see [Parking Lot](PARKING-LOT.md#1-mutable-links)).
 - Full analytics (referrer funnels, geo dashboards, A/B routing), billing, team workspaces, RBAC.
 - Custom branded domains and TLS certificate management.
 - Multi-Region active-active writes.
@@ -54,15 +54,15 @@ Out of scope:
 
 | Item | Assumption |
 |---|---|
-| Creates | Peak 10,000/s, average ~1,000/s → ~2.6 B new links per month |
+| Creates | Peak 10,000/s, average ~1,000/s → ~2.6 billion new links per month |
 | Redirects | Peak 1,000,000/s total, average ~100,000/s (~100:1 read:write) |
-| Origin share | With a CDN edge hit rate of ~90 % on the hot set, the origin sees ≤ 100,000 redirects/s at peak |
-| Retention | Default 5-year lifetime unless expired earlier → up to ~150 B records |
-| Record size | ~500 B with URL, owner, timestamps and flags → ~75 TB primary data, ~225 TB with 3 replicas |
+| Origin share | With an overall CDN hit rate of 90%, the origin sees about 100,000 redirects/s at peak |
+| Retention | Default 5-year lifetime unless expired earlier → roughly 150 billion records |
+| Record size | ~500 bytes with URL, owner, timestamps and flags → ~75 TB primary data, ~225 TB with 3 copies |
 | Redirect latency | End-to-end P99 < 100 ms; origin service P99 < 20 ms |
 | Availability | Redirect 99.99 % per month (~4.3 min); create 99.9 % |
 | Freshness | Normal cached mappings may be stale up to 5 min; disable / malicious / force-delete stops all redirects within 60 s |
-| Code length | 7 Base62 characters → 62^7 ≈ 3.5 × 10^12 codes, ~23 × the 5-year need |
+| Code length | 7 Base62 characters → $62^7 \approx 3.5 \times 10^{12}$ codes, ~23 × the 5-year need |
 
 The numbers drive reasoning; they are not a product SLA. The same numbers are used in every file of this case.
 
@@ -78,7 +78,7 @@ The numbers drive reasoning; they are not a product SLA. The same numbers are us
 ## 5. Target architecture map
 
 ```mermaid
-flowchart LR
+flowchart TD
     User --> CDN[CDN / Edge cache]
     CDN -->|miss| LB[Load Balancer]
     LB --> Redirect[Redirect Service]
@@ -96,27 +96,21 @@ flowchart LR
     API -.invalidate.-> Cache
 ```
 
-The picture is a learning map and must be re-derivable along this pressure chain:
+What justifies each part of the design?
 
-```text
-One table: code → URL
-→ How to produce unique short codes without collisions
-→ 1 M redirects/s at peak and a Zipf hot set
-→ Cache-Aside + Negative Cache, then CDN edge caching
-→ ~150 B rows and 75 TB
-→ Shard by code
-→ Disable must win over caches
-→ Bounded TTLs + explicit purge, 301 vs 302
-→ Click counting must not slow redirects
-→ Asynchronous event log and aggregation
-→ Anonymous abuse and malicious targets
-→ Rate limiting, safety check, enumeration resistance
-```
+| Pressure | Mechanism |
+|---|---|
+| Two creators can choose the same code | Allocate disjoint ID ranges and enforce uniqueness on insert |
+| One million redirects per second, concentrated on popular links | Use cache-aside, negative caching and a CDN |
+| About 150 billion records | Shard by short code |
+| A disable must take effect within 60 seconds | Bound freshness across layers, purge cached redirects and use temporary redirects |
+| Click logging can delay redirects | Aggregate events asynchronously |
+| Anonymous creation invites abuse | Apply rate limits and check target URLs |
 
 ## 6. Core invariants
 
 1. A code maps to at most one target for its whole life; codes are never reused, even after deletion.
-2. A create returns success only after the mapping is durable; a retried create with the same idempotency key returns the same code.
+2. A create returns success only after the mapping is durable; within 24 hours a retried create with the same caller, payload and idempotency key returns the same code.
 3. Custom aliases are claimed by a conditional insert; two creators can never both own one alias.
 4. Redirect never blocks on statistics, the safety service or the ID allocator.
 5. Any cached mapping is at most 5 minutes old; a disable is visible everywhere within 60 seconds.
@@ -143,15 +137,6 @@ Without the documents, you can:
 - Keep click counting off the critical path and state its loss / duplication boundary.
 - Name three abuse vectors and the minimal mechanism for each.
 
-## 9. Directory
+## Further practice
 
-```text
-README.md
-01-url-shortener-the-main-line-of-progressive-design.md
-02-url-shortener-review-and-practice.md
-optional/
-  optional-short-code-generation.md
-  optional-disable-and-stale-cache-window.md
-PARKING-LOT.md
-REVIEW.md
-```
+[Disable and the stale-cache window](optional/optional-disable-and-stale-cache-window.md), [Short-code generation](optional/optional-short-code-generation.md). See also the [case review](REVIEW.md) and [deferred design questions](PARKING-LOT.md).

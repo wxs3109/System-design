@@ -1,6 +1,6 @@
 # Why sharding now?
 
-Premature sharding immediately introduces routing, cross-shard transactions, migration, and failure recovery issues. 01–06 First determine the access mode, now you know:
+Sharding adds routing, migration and recovery costs. Choose partition keys only after the access patterns are clear:
 
 - Post is mainly accessed by post_id and author_id;
 - Follow facts are mainly updated by follower_id;
@@ -16,10 +16,10 @@ Only after the access pattern is stable can you choose a partition key that will
 - A single shard failure only affects some users;
 - The WRITE path of `GET /feed` usually only accesses the current user shard;
 - fan-out writes are batched by target shards;
-- Migrate the virtual bucket when expanding the capacity, but do not move the entire logical library.
+- Migrate the virtual bucket when expanding the capacity, but do not move the entire logical database.
 
 ## Invariants
 
 Sharding only changes internal placement, not Post ordering, follow_id, WRITE/READ mode, and API semantics.
 
-[Return to the seventh edition directory](README.md)
+[Back to the version guide](README.md)

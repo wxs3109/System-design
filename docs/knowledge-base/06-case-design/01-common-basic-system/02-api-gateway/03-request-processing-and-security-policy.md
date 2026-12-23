@@ -2,7 +2,7 @@
 
 ## What steps does the request go through?
 
-It is recommended to order cheaper and more conclusive tests first, and more expensive treatments last:
+Reject invalid requests early, before expensive policy checks or forwarding:
 
 1. Accept the connection and complete TLS.
 2. Limit URL, Header and Body sizes, and reject malformed requests.
@@ -10,11 +10,11 @@ It is recommended to order cheaper and more conclusive tests first, and more exp
 4. Match Host, Path, Method and API version.
 5. Verify the identity and obtain the user, application or service subject.
 6. Perform tenant, scope, or coarse-grained permission checks.
-7. Enforce Rate Limiting, quotas, and concurrency limits.
-8. Select a backend, set timeout and forward requests.
+7. Enforce rate limiting, quotas, and concurrency limits.
+8. Select a backend, propagate the remaining deadline and forward the request.
 9. Record structured access logs and indicators, and return unified errors.
 
-Unknown routes should return `404` as early as possible, Method is not allowed to return `405`, requests that are too large return `413`, and Rate Limiting returns `429`. Do not forward these requests to business services.
+Return `404 Not Found` for an unknown route. For a known resource that does not allow the requested method, return `405 Method Not Allowed` with an `Allow` header listing the supported methods. Reject an oversized body with `413` and a rate-limited request with `429`. None of these needs to reach the backend.
 
 ## Authentication and Authorization
 
@@ -26,13 +26,13 @@ The Gateway can cache the Identity Provider's public key and locally verify the 
 
 If the token must be introspected remotely, short TTL caching, strict timeouts, and circuit breakers should be used. When the authentication service fails, sensitive write APIs are usually fail-closed, and public read APIs can take independent anonymous routes.
 
-### The client cannot trust the identity header
+### The gateway must not trust client-supplied identity headers
 
-The Gateway must delete the internal identity headers such as `X-User-Id` and `X-Tenant-Id` passed in by the client, and then write its own verified value. Internal links can also use mTLS or signatures to prevent callers from forging their identities.
+Strip all client-supplied copies of internal identity headers such as `X-User-Id` and `X-Tenant-Id`. Populate them only from verified identity and authorized tenant context. Backends must accept this context only over an authenticated, trusted path from the gateway.
 
-Gateway is suitable for coarse-grained authorization, such as "Does this Token have `posts:write` Scope?" "Whether the user owns this order" depends on business data and should be judged by the Order Service.
+The gateway can check a scope such as `posts:write`. The order service must still check that the caller may access the specific order in the correct tenant.
 
-## Current limit and quota
+## Rate limiting and quotas
 
 Common dimensions include:
 
@@ -49,16 +49,16 @@ A local limit protects one instance without a network call. To enforce the tenan
 
 ## Request rewrite policy
 
-It is safe to join or normalize:
+Normalize or add only trusted context:
 
 - Request ID and Trace Context;
 - Verified caller identity;
 - Trusted chain of client IP;
-- Unified overtime budget;
+- Remaining timeout budget or absolute deadline;
 - Internal header required for routing to backend.
 
 Complex JSON business conversion should not be done within Gateway. The more complex the protocol conversion, the greater the CPU consumption, release coupling, and failure surface.
 
 ## Security boundaries in logs
 
-Do not record passwords, complete tokens, bank card numbers, uploaded file text, or sensitive query parameters in access logs. Document hashes, truncation values, field existences, and business-generated security IDs when troubleshooting is required.
+Exclude passwords, tokens, payment details, uploaded content and sensitive query parameters from access logs. Prefer request IDs and approved, non-sensitive diagnostic fields.

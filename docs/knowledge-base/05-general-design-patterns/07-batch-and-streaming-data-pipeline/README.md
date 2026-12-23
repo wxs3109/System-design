@@ -1,155 +1,90 @@
-# Batch and Streaming Data Pipeline
+# Batch and Streaming Data Pipelines
 
-Data pipelines continuously or periodically process source data into another piece of usable data. The real design focus is not the choice between Batch or Streaming, but: whether the input range can be determined, where to continue after processing is interrupted, whether repeated processing of the same data will corrupt the results, and when the output can be declared available to readers.
+An order dashboard might promise that 99% of paid orders appear within five minutes. A daily settlement report may require every eligible payment before publication. The difference determines when the pipeline can declare its output ready, not just how quickly it reads events.
 
-This article only talks about the combination of Source, Ingestion, Processor and Sink. For the single product contract of the messaging platform, see [Event Streaming Platform](../../04-Infrastructure-Components/07-event-streaming-platforms/), and for the role boundaries of online data and analytical data, see [Online Data and Analytical Data](../../03-data-and-storage/07-online-data-and-analytical-data/).
+## Choosing a processing model
 
-## Problems to be solved and invariants
+| Approach | Trigger and progress unit | Recovery | Cost | Typical latency |
+|---|---|---|---|---|
+| Batch | Schedule or complete file set | Rerun a partition or batch | Peak capacity and rescans | Hours to days |
+| Micro-batch | Short interval of input positions | Replay a small range | Scheduling and small files | Seconds to minutes |
+| Streaming | Continuous input, per-partition progress | Restore state and replay | Persistent workers and window state | Milliseconds to seconds, depending on the path |
 
-A recoverable data pipeline must maintain at least four things:
+Start with a scheduled batch if it finishes within the freshness budget. Move to incremental processing when full scans no longer fit or retries cost too much. A minute-long micro-batch may satisfy the dashboard without a continuously running stream processor. For one business action with a completion status, use a [task](../04-long-running-task-submission-and-execution/README.md) instead.
 
-- Which processing range each input belongs to can be identified;
-- Processing progress can be restored, and process restart does not require memory guessing;
-- Replay or Retry will not quietly create repeat business results;
-- Readers only see the complete and verified version of the output.
+See [online and analytical workloads](../../03-data-and-storage/07-online-data-and-analytical-data/README.md) for workload isolation and [event streaming](../../04-Infrastructure-Components/07-event-streaming-platforms/README.md) for replay limits.
 
-“Complete” here must be defined by the business contract. A daily report might require all data due for a particular day; a real-time dashboard might only require that 99% of events be visible within five minutes, and allow late data to be revised later.
+## Components and durable state
 
-## Start with the simplest solution
-
-| Requirements | Good starting point | When to upgrade |
+| Component | Responsibilities | Not responsible for |
 |---|---|---|
-| Small data volume, updated once a day | Scheduled batch tasks directly read the source and write the results | Full scan times out, or the cost of re-running after failure is too high |
-| Minute-level freshness, can be processed in small windows | Micro-batch | Window waiting can no longer meet business delays |
-| Second-level response, continuous input | Event streaming + resident Processor | Only used when there is a low-latency contract and continuous traffic |
-| History results need to be fixed | Independent Backfill task | Online traffic paths should not be used to secretly recalculate the entire history |
+| Source | Supply snapshots, files or committed changes | Publishing the report |
+| Ingestion | Retain inputs and record their boundaries | Defining business metrics |
+| Processor | Apply metric definitions, joins and transformations | Keeping the only progress record in memory |
+| Checkpoint store | Persist recoverable input positions and state references | Serving business results |
+| Sink | Store versioned output | Declaring a partial batch complete |
+| Publisher | Expose a verified version | Repairing missing inputs |
+| Reconciler | Compare source, progress and results | Replacing normal processing |
 
-Batch, Micro-batch and Streaming can share a set of business transformation logic, but their triggering, progress and release methods are different. Don’t introduce resident stream processing just for “real-time”; don’t continue to rely on adding machines to cover up the lack of incremental boundaries after the full daily tasks have exceeded the execution window.
+A dashboard is normally derived from authoritative payments. If the sink itself is an authoritative ledger, it needs a separate durable write and audit contract. Do not assume it can be discarded and rebuilt.
 
-## Participating components and state owners
+## Processing and publishing a complete version
 
-| Components | What are responsible for | What should not be responsible for |
-|---|---|---|
-| Source | Provide files, table snapshots, changes or business events | Determine whether the results have been released for the downstream |
-| Ingestion | Accept input, save location or batch boundary | Define business indicator caliber |
-| Processor | Perform transformations, filtering, correlations and aggregations | Treat in-process memory as the only progress |
-| Checkpoint Store | Saves confirmed input locations, windows, or batch states | Acts as a business results store |
-| Sink / Output Store | Save details, indexes, features or summary results | Default claims that all writes are fully visible |
-| Publisher / Catalog | Expose the verified output version to readers | Switch the current version before verification |
-| Reconciler | Checks whether the source, progress and output are consistent | Replaces the normal processing link |
+1. Assign a run ID and pin the input range, code version, schema and metric definitions. For a payment total, specify whether refunds count and which date assigns a payment to a day.
+2. Process the range into a staging area identified by run, window and output version. Record durable progress only for recoverable work.
+3. Validate coverage, errors, key totals and business invariants. Account explicitly for filtered or quarantined records.
+4. Atomically switch a manifest or catalog pointer to the verified output. Preserve enough metadata to trace that version back to its inputs.
 
-Authoritative business facts typically remain at Source or its upstream business system. Most of the Sink is derived data and should be able to be reconstructed; if the Sink itself becomes an authoritative ledger, its writing and auditing contracts must be additionally defined, and the assumption of "lose it and then calculate it again" cannot be applied.
-
-## Happy Path and Success Semantics
-
-A robust link usually proceeds in the following order:
-
-1. Determine the input range of this round, such as file list, event location interval or business date;
-2. The Processor reads the input and generates a stable Run ID for this run;
-3. The results are written to the staging area with Run ID, window or output version;
-4. Verify the number of records, key aggregations, invariants and error ratios;
-5. Atomicly publish Manifest, Catalog pointers or current version tags;
-6. Only after the release is completed, readers will consider the version available;
-7. Save auditable input ranges, code versions, Schema versions, and output versions.
-
-Different "successes" cannot be confused:
-
-| Success position | Just means nothing |
+| Milestone | What this guarantees |
 |---|---|
-| Ingestion Acceptance | The input has entered a position where processing can continue |
-| Processor completed | This calculation is over and may not have been released |
-| Sink writing completed | The data has been written, but may not be complete or pass verification |
-| Checkpoint moves forward | The corresponding input is confirmed and processed, and must match the order of result submission |
-| Output Release | The specified version has become the current result visible to readers |
+| Ingestion accepted | The input is durably available under the retention contract. |
+| Computation finished | The processor produced results, not necessarily durable ones. |
+| Sink write committed | The specified output is durable, not necessarily complete. |
+| Checkpoint advanced | Recovery will resume from the recorded boundary. |
+| Version published | Readers can select the verified result. |
 
-## How Checkpoint and Result work together
+## Checkpoint ordering and replay
 
-Processing results and checkpoints are often located in two systems, and we cannot pretend that they are naturally submitted atomically:
+Suppose a worker processes offsets 100 through 109. The checkpoint stores the **next** offset to read.
 
-- Advance Checkpoint first and then write the results. A crash may result in data leakage;
-- Write the results first and then advance the checkpoint. After a crash, the process will be repeated;
-- So usually accept at least once processing and make Sink writes idempotent by event ID, business key + version, window + output version;
-- External side effects that are not idempotent should be moved out of the normal analysis pipeline, or clear deduplication and reconciliation boundaries should be added.
+- **Checkpoint 110 first:** a crash before the sink write makes recovery skip those ten inputs. The result is missing output.
+- **Write output first:** a crash before checkpoint 110 causes replay. An unconditional increment can double the total.
+- **Commit together if possible:** atomically persist the corresponding output, processing state and position. Otherwise make output durable and replay-safe before advancing progress.
 
-Exactly-once can only be established within the scope of the product's explicit coverage and cannot be automatically extended from the stream processing engine to any database, mail, or third-party API. For related semantics, see [Idempotent, Retry and Deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/).
+Use a stable event ID for deduplication or replace a complete window by key and version. Recover staged but unpublished runs from durable metadata. A processor's exactly-once guarantee does not automatically cover an external database, email or payment API. See [idempotency and deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md).
 
-## Trade-offs between Batch, Micro-batch and Streaming
+## Event time, late data and revisions
 
-| Dimensions | Batch | Micro-batch | Streaming |
-|---|---|---|---|
-| Trigger | Time or data set ready | Short-cycle mini-batch | Continuous processing after input arrives |
-| Progress unit | File, partition, batch | Small window, location interval | Partition Offset / Checkpoint |
-| Typical latency | Hours to days | Seconds to minutes | Milliseconds to seconds, depending on link |
-| Recovery method | Rerun failed Batch | Rerun small window | From Checkpoint Replay |
-| Major costs | Peak resources, full recalculation | Scheduling and small file overhead | Resident capacity, state, and operational complexity |
-| Interpretability | Easiest to determine full scope | Moderate | Must deal with lateness, out-of-order, and ongoing revisions |
+An order paid at 23:59 may arrive at 00:03. Decide whether the report groups by payment time or processing time, and state the time zone. A watermark estimates event-time progress; it does not prove that no earlier event will arrive.
 
-Selection is based on freshness contracts, data size, lateness data, recalculation costs and team operational capabilities, not technical designations. A one-minute Micro-batch is sufficient for many “real-time” boards.
+Define allowed lateness and a policy for records arriving after closure: publish a correction, store them for review or exclude them under an explicit rule. Deduplicate repeated events and quarantine invalid timestamps. Financial close requires a business cutoff and reconciliation, not just a watermark.
 
-## Late Data, Out-of-order and Window
+## Backfill without corrupting live results
 
-Streaming results must distinguish between event occurrence time and platform processing time. When designing, write clearly:
+Backfill can load history, repair a transformation or incorporate late data. Use a separate run ID, frozen inputs and an isolated output version. Rate-limit by partition to protect ingestion, broker and sink capacity.
 
-- Which time the window is calculated according to;
-- How late you are allowed to be late, i.e. Watermark or cut-off rule;
-- After the window is closed, whether late records are ignored, saved, or revised versions are published;
-- What stable identity is used to remove duplicates when the same event arrives repeatedly;
-- How to isolate when business time is missing or obviously wrong.
+Compare coverage, sampled records and aggregates. Catch up with concurrent changes before switching readers, or use version checks so older calculations cannot overwrite newer results. If verification fails, keep the current version and resume from a durable boundary.
 
-Watermark is a running judgment of "where you are willing to go given the current information," not proof that an earlier event will never arrive. Strong business cutoffs such as financial closing should be defined by business rules and cannot rely solely on the Watermark engine.
+## Failure recovery and verification
 
-## Backfill should not corrupt online results
+| Failure | Recovery | Evidence |
+|---|---|---|
+| Source unavailable | Preserve the planned range and resume later | No files or offsets skipped |
+| Processor crash | Restore state and replay from checkpoint | Replays leave totals unchanged |
+| Partial sink write | Rewrite failed partitions or stage a new version | No partial output visible |
+| Checkpoint store unavailable | Stop advancing progress; restore from durable state | Inputs match committed results |
+| Incompatible schema | Isolate records, fix the reader and replay | Every rejected record accounted for |
+| Growing backlog | Throttle backfill or add processing capacity | Oldest input age declines |
+| Incorrect transformation | Restore a known-good version and recompute | Affected windows reconcile |
 
-Backfill is used for first-time loading, fixing code defects, catching up on late data, or rebuilding derived results. It should be a controlled standalone run:
+A successful restart is not proof of recovery. Reconcile the input range, checkpoint, durable results and published version. Compare source and sink counts according to the transformation: a daily total should not have one output row per payment.
 
-1. Fixed input time range, code version and target output version;
-2. Use independent Run ID and temporary storage location, and do not directly overwrite the current results;
-3. Rate limit by partition to avoid preempting online Ingestion, Broker and Sink capacity;
-4. Compare the number of records, sampled data and key aggregations with the current version;
-5. Execute read pointer cutover after verification passes, and keep the old version if it fails;
-6. Record the covered range and allow the task to continue running idempotently.
+## Capacity and interview questions
 
-When online streams and Backfill write the same business key at the same time, there must be version priority or isolation output, otherwise older historical recalculations may overwrite newer online results.
+Estimate peak events and bytes per second, processing cost, window state, sink throughput, replay capacity and retention. Monitor end-to-end age, the hottest partition, errors, retries, quarantined inputs, checkpoint age and published version. Measure backfill's impact on live traffic.
 
-## Failure, Recovery and Validation
-
-| Failure | Possible states | Recovery methods | What must be verified |
-|---|---|---|---|
-| Source is temporarily unavailable | The input range of this round is not completed | Keep boundaries and avoid subsequent runs | No files or locations are skipped |
-| Processor crash | Part of the output has been written, Checkpoint has not been moved forward | Replay from old Checkpoint | Repeated writing does not change the result |
-| Sink partial write failure | Only some partitions in the same batch | Rewrite failed partition or the entire output version | Readers did not see the semi-finished product |
-| Checkpoint unavailable | Calculated but unable to confirm progress | Stop forwarding and Replay | No progress faked from local memory |
-| Schema incompatibility | Poison Record or entire batch parsing failed | Replay after isolating input and fixing compatibility | Number of error records and business impact |
-| Consumption backlog | Output freshness continues to decline | Rate Limiting Backfill, capacity expansion or downgrade non-critical processing | Oldest Event Age fall back |
-| Conversion logic is defective | Wrong derived results have been released | Roll back to the old version and Backfill | Differences between old and new results and affected scope |
-
-Recovery is completed not by re-running the Worker, but by re-consistent input range, progress, output and release version.
-
-## Capacity and Observation
-
-At a minimum, estimate: number of input events and bytes, peak ingest, cost per transition, state size, sink write throughput, retention window, and additional capacity required for replay.
-
-Key indicators include:
-
-- End-to-end data age, not just the number of Consumer Lag items;
-- The processing speed of each Partition/input partition and the hottest partition;
-- Number of success, failure, Retry and Poison Record;
-- Checkpoint age and output release version;
-- Differences in source record number, sink record number and key business aggregation;
-- The capacity and latency impact of backfill on the online path.
-
-## Applicable conditions, counterexamples and upgrade signals
-
-Suitable for behavioral analysis, search index building, indicator aggregation, feature production and data import. If a small amount of data conversion can be completed in one request, direct synchronization is usually simpler; if the goal is to perform a business action with a clear completion status, Queue + Worker or workflow should be used instead of pretending to be a data flow.
-
-Upgrade signals include: full tasks exceed the window, Data Freshness is not up to standard, Replay will overwhelm the online system, readers see half-finished products, and the inability to answer which input and code version produced a certain result.
-
-## Interview Checklist
-
-1. Where are the input boundaries, progress and output versions?
-2. Why does current freshness require Batch, Micro-batch or Streaming?
-3. What happens if the Processor crashes between writing the results and submitting the Checkpoint?
-4. How to deal with Duplicate, Late Data, Out-of-order and Poison Record respectively?
-5. How does Backfill isolate capacity and avoid overwriting new online results?
-6. At what point is the output visible to readers, and what is verified before publishing?
-7. How to prove that there are no omissions, duplications, or errors after recovery, rather than just the task turning green again?
+1. Which freshness target rules out a simpler processing model?
+2. What breaks if the worker crashes between the sink write and checkpoint?
+3. How do late records, duplicates and corrections affect a closed window?
+4. Which evidence establishes completeness before readers see the new version?
+5. Can a replay finish before the source discards its oldest required input?

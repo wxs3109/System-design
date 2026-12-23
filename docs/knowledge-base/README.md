@@ -1,6 +1,6 @@
 # System Design Knowledge Base
 
-This folder contains the numbered System Design reference material. It is supporting knowledge and case-study content rather than application source or implementation planning.
+Start with the interview method, then try a case before reading its solution. Use the concept and component guides to investigate decisions you could not justify. Finish with a timed mock interview.
 
 1. [Interview Method](00-interview-method/)
 2. [Back-of-the-Envelope](01-Back-of-the-Envelope/)

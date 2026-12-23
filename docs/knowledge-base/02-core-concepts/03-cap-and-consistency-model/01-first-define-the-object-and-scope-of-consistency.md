@@ -1,97 +1,75 @@
-# First define the object and scope of Consistency
+# Defining the Object and Scope of Consistency
 
 ## Consistency is not a global switch
 
-The statement "data must be consistent" cannot directly guide design because it does not clarify which data it is, who is reading it, and when. To rewrite this into an implementable and testable constraint:
+Replace “the data must be consistent” with a testable promise: after operation $Y$ succeeds on object $X$, what must observer $Z$ see within time $T$? What happens if the service cannot honor that promise?
 
-> For object or Invariant $X$, what states must be seen by observer $Z$ within the time window $T$ after operation $Y$ returns success; if the system cannot guarantee these states, how should this operation fail or degrade.
-
-Four dimensions are indispensable:
-
-| Dimensions | Questions to ask | Examples |
+| Dimension | Question | Example |
 |---|---|---|
-| Object | Which record, which Aggregate, or is it a cross-object relationship? | The relationship between a certain seat, account balance, Post and author |
-| Invariant | Which state is never allowed? | The same seat for the same event cannot be sold to two people at the same time |
-| Observers and Order | Who must see in what order? | The author must be able to read what he has just written |
-| Time and Failure | How old can data be at most? What to do when a node loses contact? | Feed allowed 5 seconds old; returns `PROCESSING` when payment status is unknown |
+| Object | Which record or relationship matters? | A seat for one performance |
+| Invariant | What must never happen? | Two confirmed owners of that seat |
+| Observer and order | Who must see which changes in what order? | Authors must see their own posts immediately. |
+| Time and failure | How stale can a read be? What if the authority is unreachable? | A feed may lag by seconds; an uncertain payment stays pending. |
 
-## Step 1: Distinguish between Source of Truth and Derived Data
+## Authoritative facts and derived data
 
-In case design, this is the most valuable classification - first classify each piece of data into one of these two categories, so that the subsequent intensity selection can be based on it.
+### Source of truth
 
-### Source of Truth
+A ledger entry, seat reservation, permission grant or post deletion records a business fact. Protect it with constraints, conditional writes or transactions. Specify exactly when it becomes durable: an entry committed by a quorum is different from a request buffered in memory.
 
-Source of Truth determines business facts. Once lost or contradictory, the consequences are unacceptable. For example:
+### Derived data
 
-- Debit and credit entries in the payment ledger;
-- The order's ownership of a certain inventory or seat;
-- The binding relationship between users and permissions;
-- Post text and deletion status.
+Search indexes, feed inboxes, like counts and analytical views can often update asynchronously. To call a view rebuildable, retain the source events or a way to scan the authoritative table. Track consumer progress and test backfill and validation.
 
-This type of data usually requires Unique Constraint, Conditional Write, Transaction, or a single ordered write point. The meaning of "returning successful" must be hard-coded, such as "persistent to the Quorum of the ledger" rather than "already placed in the memory of a process".
+### One feature can need several guarantees
 
-### Derived Data
+- `Like(user_id, post_id)` is an authoritative relationship. A unique key prevents duplicate likes.
+- The button must reflect the current user's successful action immediately: read-your-writes.
+- `Post.like_count` is a derived total. Other readers can tolerate a few seconds of lag under an eventual consistency model with a freshness target.
 
-Derived Data can be recalculated from the Source of Truth, for example:
+## Choose guarantees by the cost of a violation
 
-- Search Index；
-- Feed Inbox；
-- Like count, popular list;
-- Cache, Materialized View, analysis reports.
-
-This type of data is suitable for Asynchronous Update and Eventual Consistency. But "rebuildable" cannot be just a slogan: you must really retain the Source Event or have the ability to scan the Source Table, record the Consumer Offset, and prepare the Backfill and Validation processes.
-
-### The same object may also have two semantics at the same time
-
-Take likes as an example:
-
-- `Like(user_id, post_id)` is the fact of likes. Use Unique Key to prevent repeated likes from the same user - belongs to Source of Truth;
-- `Post.like_count` is a derived count, allowing delays and transient deviations - belongs to Derived Data;
-- The user has just finished liking, and the button status needs to be Read-Your-Writes;
-- The total number of seconds seen by other users. Eventual Consistency is enough.
-
-Therefore, we cannot generally say "Use final consistency for likes", but we must separately explain how the facts, counting, and conversation experience are guaranteed.
-
-## Step 2: Use business consequences to determine intensity
-
-The judgment is based on "what will be the cost of violating this Invariant".
-
-| Consequences after breach | Typical data | Tendencies | What to do when guarantees cannot be guaranteed |
+| Consequence | Example | Mechanism | If unavailable |
 |---|---|---|---|
-| Loss of funds, oversold, override | Ledger, inventory ownership, ACL | Strong Consistency, or single point of authority serialization | Reject, queue, return `PROCESSING` |
-| User confusion, but can be automatically recovered | Profile, Post visibility | Session Guarantee or Bounded Staleness | Read Primary, or wait for Replica to catch up with the required Version |
-| Numbers temporarily mismatched | Views, total number of likes | Eventual Consistency | Delayed aggregation, background repair |
-| Just cache misses the latest value | CDN, Query Cache | Can accept older values ​​| Invalidation, TTL, Origin Fetch |
+| Lost funds, overselling or unauthorized access | Ledger, inventory, ACL | Serialize decisions at the authority | Reject or defer without confirming |
+| Visible regression | Edited profile | Minimum session version | Wait for a replica or read the primary |
+| Temporary discrepancy | Like count | Eventual consistency | Recompute and repair |
+| Stale but safe content | Cached description | Bounded cache lifetime | Invalidate or fetch from origin |
 
-Strong Consistency has latency, availability, and cross-region costs and cannot be used everywhere just because it “sounds more secure.” Eventual Consistency doesn't scale out for free either: it shifts complexity to conflict handling, user experience, observability, and remediation tools.
+Coordination adds latency and can block operations. Eventual consistency shifts work to conflict resolution, user experience, monitoring and repair.
 
-## Step 3: Write Invariant into an executable sentence
-
-A good Invariant should map directly to the data model and writing protocol:
+## State a testable invariant
 
 - Booking: For `(show_id, seat_id)`, there is at most one valid `CONFIRMED` owner at any time.
-- Payment: The total debit amount of each accounting transaction is equal to the total credit amount; the same Idempotency Key cannot correspond to two requests with different contents.
-- Quota: The sum of the tenant's reserved resources and used resources cannot exceed the Hard Quota.
+- Payment: Debits equal credits in each currency. Reject requests that reuse a scoped idempotency key with a different payload.
+- Quota: A tenant's unused reservations plus actual usage must not exceed its hard quota.
 - Username: The normalized username is unique within the namespace.
 
-After writing this, I’ll ask another question: What is the scope of this Invariant? Single row, single shard, single tenant, or global across regions? The greater the scope, the generally higher the coordination costs. If you can put related writes into the same Partition through data modeling, don't use Distributed Transaction right from the start.
+Does the rule span one row, one shard, a tenant or every region? Colocate related writes where practical before proposing a distributed transaction.
 
-## Example: Hierarchical promises for News Feed
+## News Feed visibility and deletion
 
-When user A posts, it can be defined like this:
+1. Commit the post and its outbox record in one transaction before reporting success.
+2. Let the author read the new post immediately on their profile.
+3. For ordinary authors, aim to deliver 99% of eligible inbox entries within ten seconds and 99.9% within 60 seconds.
+4. If delivery fails, rebuild missing entries from the event log. The post still exists.
+5. Write a versioned deletion marker to the authoritative store. Filter deleted posts on reads while cleaning caches and inboxes asynchronously. Retain the [tombstone](04-replication-quorum-and-conflict-handling.md#read-repair-anti-entropy-and-tombstones) until stale replicas and replay can no longer restore the post.
 
-1. Success is returned only after `Post` and the event to be delivered are submitted in the same Transaction;
-2. After A reads his personal homepage, he must be able to see this Post;
-3. The fan’s Inbox receives `FeedItem` within the 5-second target window;
-4. The distribution delay does not affect whether the Post exists, and the lost Inbox can be made up by Event Log replay;
-5. To delete a post, first write a versioned deletion marker (a tombstone) to the authoritative store. Filter the post out on reads while the cache and inbox are cleaned up asynchronously. Keep the [tombstone](04-replication-quorum-and-conflict-handling.md) until stale replicas can no longer restore the post.
+Compare [Post deletion and unfollowing](../../06-case-design/02-specific-application-system/03-news-feed/03-read-the-extended-version-news-feed/03-caching-replicas-and-consistency.md#post-deletion-and-unfollowing) and [Derived indexes](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/02-outbox-events-and-derived-indexes.md#derived-index).
 
-Compared with the sentence "Feed will eventually be consistent", this set of promises makes it clearer: the semantics of success, the experience of the current session, the target time for convergence, the source of recovered data, and the security of deletion. Compare the cases [Cache, Replica and Consistency](../../06-case-design/02-specific-application-system/03-news-feed/03-read-the-extended-version-news-feed/03-caching-replicas-and-consistency.md) and [Outbox Events and Derived Index](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/02-outbox-events-and-derived-indexes.md) in the case.
+## Consistency worksheet
 
-## Fill this table first when designing
-
-| Data/Operation | Source of Truth or Derived | Invariant | How long does it last under normal circumstances | Behavior during Network Partition | Recovery method |
+| Operation | Authority or derived view | Invariant | Normal visibility | During a partition | Recovery |
 |---|---|---|---|---|---|
-|  |  |  |  |  |  |
+| Confirm a seat | Inventory shard | One owner per show and seat | Read committed ownership after confirmation | Refuse confirmation without authority | Check the order ID and committed hold before retrying |
 
-If any box cannot be filled in, it usually means that the consistency selection is still at the level of technical terms and has not completed a complete design.
+Copy this template for each operation with a different guarantee:
+
+```markdown
+- Operation: <action and object>
+- Authority or derived view: <store>
+- Invariant: <forbidden state and scope>
+- Normal visibility: <observer and time limit>
+- During a partition: <what succeeds or waits>
+- Recovery: <how to resolve an unknown result>
+```

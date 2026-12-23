@@ -1,21 +1,21 @@
-#Interview Checklist
+# Interview checklist
 
-## Starting stage
+## Opening
 
-- [ ] Clarify users, functionality, scale and scope
-- [ ] Identify the most important non-functional requirements
-- [ ] Write down estimation assumptions
+- [ ] Clarify users, core actions, scale and exclusions.
+- [ ] Identify the most important quality targets.
+- [ ] Write down the assumptions behind the estimates.
 
-## Design stage
+## Design
 
-- [ ] gives the API and core data model
-- [ ] Draw high-level architecture and key data flows
-- [ ] Select one or two key sections to drill down into
-- [ ] explains replication, sharding, caching and asynchronization choices
+- [ ] Define the APIs and core data model.
+- [ ] Draw the architecture and trace the main read and write paths.
+- [ ] Choose one or two difficult decisions for a deep dive.
+- [ ] Justify any replication, sharding, caching or asynchronous processing.
 
-## Closing stage
+## Closing
 
-- [ ] discusses faults, consistency, safety and observability
-- [ ] Point out bottlenecks and major trade-offs
-- [ ] Explain how to evolve at ten times the scale
-- [ ] Summarize whether the design meets the original requirements
+- [ ] Explain failure behavior, consistency, security and observability.
+- [ ] Identify the first bottleneck and the most important trade-off.
+- [ ] Explain what would change at ten times the load.
+- [ ] Check the design against the original requirements.

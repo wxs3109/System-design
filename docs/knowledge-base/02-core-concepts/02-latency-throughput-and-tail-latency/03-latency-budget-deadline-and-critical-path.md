@@ -1,8 +1,8 @@
 # Latency Budget, Deadline and Critical Path
 
-End-to-end targets cannot be directly replicated into each downstream Timeout. You must first draw the critical path, then allocate the budget to the network, queuing, computing, storage and necessary dependencies, and reserve time for returning responses.
+Allocate the end-to-end budget across network, queueing, compute, storage and required dependencies. Reserve time for the response instead of giving every dependency the entire timeout.
 
-## Serial addition, parallel critical path
+## Serial work and parallel branches
 
 If the stages are completely serial, the end-to-end delay is approximately:
 
@@ -10,95 +10,93 @@ $$
 T_{total}=T_{edge}+T_{queue}+T_{auth}+T_{service}+T_{store}+T_{response}
 $$
 
-If B and C are parallel and both must be completed, this part will take about $\max(T_B,T_C)$, not the sum of the two; but its tail delay will be amplified by the slowest branch. If C is not necessary to return correct results, consider moving out of the synchronization path rather than just giving it a shorter Timeout.
+If B and C start together and both are required, the wait is $\max(T_B,T_C)$. The slower branch determines the tail. If C is optional, consider moving it off the synchronous path.
 
-The longest dependency chain in Trace is the critical path. Optimizing work that is not on the critical path may reduce costs, but it will not directly reduce user latency.
+The critical path is the longest chain of required work and waits in a trace. Optimizing other work may reduce costs without changing response time.
 
 ## An example of a 500 ms budget
 
 Assume the Feed API's P99 target is 500 ms:
 
-| Stage | P99 Budget | Description |
+| Stage | Time budget | Description |
 |---|---:|---|
 | Edge, Routing and Networking | 60 ms | Region and TLS affect this value |
-| Gateway itself | 25 ms | Authentication, flow limiting, routing |
-| Feed Service queuing and calculation | 55 ms | Includes assembly and serialization |
+| Gateway processing | 25 ms | Authentication, rate limiting and routing |
+| Feed service queueing and computation | 55 ms | Request scheduling and assembly |
 | Timeline/Cache query | 90 ms | First batch of candidate IDs |
-| Post batch completion | 180 ms | Necessary text, usually the leading item |
-| Returns and Safety Margin | 90 ms | Jitter, Cancellation, and Writeback Responses |
+| Batch fetch of post bodies | 180 ms | Retrieve the required text |
+| Response and safety margin | 90 ms | Serialization, transmission and jitter |
 
-These stages are not all independent, nor can the quantiles be simply added together and claim to be P99. The purpose of the table is to give each owner a project upper limit; in the end, end-to-end P99 must still be directly measured and the budget calibrated using Trace.
+These are planning allocations, not additive stage percentiles. Measure end-to-end p99 directly and use traces to adjust the budgets.
 
 ## Timeout, Deadline and Cancellation
 
 - **Timeout**: The maximum waiting time for a call, usually a relative duration.
 - **Deadline**: The absolute time before which the entire request must be completed.
-- **Cancel**: After the caller no longer needs the results, notify the downstream to stop working.
+- **Cancellation:** a signal that the caller no longer needs the result. It does not undo committed work.
 
-Deadline should be propagated from the entry point along the call chain. Each layer decides whether to start work based on the remaining budget:
+Propagate the remaining budget along the call chain. Reserve time for returning the response:
 
 $$
 T_{child} \le T_{deadline}-T_{now}-T_{return\ margin}
 $$
 
-When the outer layer's deadline is 500 ms, the inner layers cannot wait 500 ms each. What's more, you can't let the database query continue for several seconds after the upstream 500 ms timeout, occupying the connection pool. Downstream should receive cancellation signals and set resource-level caps on non-cancelable operations.
+For a 500 ms request, each hop gets only the remaining time minus a return margin. Skip work if the budget is exhausted. Propagate cancellation and enforce resource-level caps on operations that cannot be canceled.
 
-Timeout cannot be set to "the shorter the better" just by feeling:
+Set timeouts per route using the end-to-end SLO and measured dependency latencies:
 
-- Too long: Failure is exposed slowly, threads, connections and memory are occupied;
-- Too short: Healthy slow requests are accidentally killed, retry to increase the load;
-- Correct approach: Derive from end-to-end SLO, dependency distribution, business value and safety margin, and configure by routing.
+- Too long: stalled calls tie up threads, connections and memory.
+- Too short: healthy requests fail and retries add load.
+- Verify the chosen margin under peak traffic and dependency slowdowns.
 
-## When to shorten the synchronization path?
+## When should work leave the synchronous path?
 
 Start by asking whether a piece of work affects the correctness of the current response:
 
-| Jobs | Common Choices | Reasons and Costs |
+| Work | Mechanism | Trade-off |
 |---|---|---|
-| Login authentication, lock condition writing | Maintain synchronization | Users must know the results immediately; dependency failures are usually fail-closed |
-| Search indexing, notifications, analysis | Asynchronous | Should not dominate the main request; need to accept Stale Data and process Backlog |
+| Authentication and conditional seat reservation | Keep synchronous | Fail closed when a required decision cannot be made |
+| Search indexing, notifications, analytics | Asynchronous | Shortens the request path but requires a lag budget and backlog recovery |
 | Multiple independent reads | Bounded parallelism | Reduces serial waits; increases transient concurrency and downstream pressure |
-| Repeated reads of Hot Data | Cache | Reduce remote work; introduce Invalidation, Stale Data and Cache Stampede risks |
-| Multiple small IOs | Batch/merge | Reduce round trips; need to wait for batching and may generate large requests |
-| Large file transfer | Signed URL direct connection to object storage/CDN | Avoid occupying ordinary API resources; increase authorization and life cycle design |
+| Repeated reads of popular data | Cache | Saves remote calls but introduces stale reads, invalidation and stampede risks |
+| Many small I/O operations | Batch or merge | Reduces round trips but adds batch wait and larger requests |
+| Large file transfer | Direct transfer to object storage or a CDN | Frees API capacity but requires scoped access and expiry |
 
-See [Synchronization, Asynchronous and Event-Driven](../05-synchronous-asynchronous-and-event-driven-architecture/) for complete success boundaries, status and backlog handling of asynchronization.
+See [job status after acceptance](../05-synchronous-asynchronous-and-event-driven-architecture/01-when-to-asynchronously-determination-methods-and-counterexamples.md#reporting-job-status) and [backlog recovery](../05-synchronous-asynchronous-and-event-driven-architecture/04-runtime-correctness-ordering-backpressure-retry-and-observability.md#backpressure-and-backlog-drain-time).
 
-## Whether the cache really shortens the critical path
+## Does caching shorten the critical path?
 
-Cache is suitable for data that is expensive to read, highly repetitive, and allows a certain degree of staleness. Calculate before use:
+Consider caching expensive, repeated reads when the contract allows some staleness. Check:
 
-- Hit rate and hit/miss are delayed respectively;
-- When the Cache fails, whether Origin can withstand the peak;
+- Hit rate and separate hit and miss latencies;
+- Whether the origin can handle peak load if the cache fails;
 - Whether hot keys will overwhelm a single node;
-- Whether invalidation and version checking increase synchronization dependencies instead.
+- Whether invalidation and version checking increase synchronous dependencies instead.
 
-The average expected latency can be roughly written as:
+With hit rate $h$ and mean hit and miss times, expected latency is:
 
 $$
 E[T]=hT_{hit}+(1-h)T_{miss}
 $$
 
-But SLO can’t just look at this average. If the 1% miss is 2 s, a 99% hit rate might still be very poor around P99. Hit/miss distribution and cache invalidation events should be observed separately.
+A 99% hit rate can hide two-second misses. Check hit and miss distributions separately, especially during invalidation, and measure end-to-end percentiles directly.
 
 ## Limits of parallelization
 
-Parallel calls can reduce single request waits, but concentrate work into shorter times and increase downstream concurrency. For example, if the ingress is 1000 QPS and each request calls 20 shards in parallel, 20,000 downstream QPS will be generated. Must be set:
+Parallel calls concentrate work into shorter intervals. At 1,000 incoming requests/s and 20 shard calls per request, the downstream receives 20,000 calls/s. Specify:
 
-- Maximum parallelism and global concurrency upper limit;
-- Per-dependency connection pooling and Bulkhead;
-- Whether some results are acceptable;
-- Cancel remaining requests when the deadline expires;
+- Per-request parallelism and global concurrency limits;
+- Separate connection pools and concurrency limits for each dependency;
+- Which partial results are acceptable;
+- How to cancel outstanding work at the deadline;
 - Individual throttling for hot shards.
 
 ## Optimization steps
 
-1. Use end-to-end Trace to find out the critical path and wait types.
-2. Remove or asynchronousize non-essential work.
-3. Incorporate remote round-trips, limit data volume and deep paging.
+1. Use an end-to-end trace to identify the critical path and where requests wait.
+2. Remove optional work or defer it to background processing.
+3. Combine remote calls, limit response sizes and avoid deep offset pagination.
 4. Add a cache with a clear consistency contract for reusable results.
-5. Bounded parallelism when dependency capacity permits.
-6. Final adjustments to implementation details, instance specifications, or capacity expansion.
-7. Retest end-to-end SLO under real distribution, peak and failure conditions.
-
-[Previous section: Capacity estimation](02-from-load-contract-to-concurrency-capacity-and-bottleneck.md) · [Next section: Tail delay](04-tail-latency-and-fan-out.md) · [Return to the entrance of this chapter](README.md)
+5. Bound parallelism by dependency capacity.
+6. Tune instance size and implementation details once the bottleneck is clear.
+7. Retest the end-to-end SLO with realistic traffic, peak load and injected failures.

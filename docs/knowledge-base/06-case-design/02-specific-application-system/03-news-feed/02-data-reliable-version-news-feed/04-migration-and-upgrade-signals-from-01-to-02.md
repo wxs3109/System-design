@@ -13,7 +13,7 @@
 
 Migration does not change the table structure, so there is no need to double-write business data. Rollback simply returns the application connection to the original endpoint, but only if the original Primary is still the only writing node.
 
-## Add new fault
+## New failure modes
 
 | New Risks | Response |
 |---|---|
@@ -22,7 +22,7 @@ Migration does not change the table structure, so there is no need to double-wri
 | Replication slot or WAL backlog fills disk | Capacity alarm and cleanup strategy |
 | Backup leaks | Encryption, least privileges, auditing |
 
-## Signal to enter 03
+## When to scale reads
 
 - Business facts have achieved RPO/RTO targets;
 - Home page query occupies most of Primary’s CPU or I/O;
@@ -31,6 +31,6 @@ Migration does not change the table structure, so there is no need to double-wri
 
 At this point the next step is to move the read load to Read Replica and Redis.
 
-[Enter 03 Read Extended Version](../03-read-the-extended-version-news-feed/README.md)
+[Next: News Feed: read scaling](../03-read-the-extended-version-news-feed/README.md)
 
-[Return to the second version directory](README.md)
+[Back to the version guide](README.md)

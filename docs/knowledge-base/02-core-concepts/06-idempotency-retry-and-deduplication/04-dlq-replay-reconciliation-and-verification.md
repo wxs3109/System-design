@@ -1,65 +1,63 @@
 # DLQ, Replay, Reconciliation and Verification
 
-## 1. What goes into DLQ
+## What belongs in a dead-letter queue?
 
-Messages that exceed the automatic retry budget, have illegal message formats, permanently missing references, or violate business invariants should enter the DLQ. DLQ retains at least:
+Isolate malformed messages and work that exhausts its retry budget. Record expected business rejections as final outcomes rather than replaying them indefinitely. A dead-letter queue (DLQ) should retain:
 
-- Original `event_id`, business ID, idempotent key;
-- Producer and Schema version;
-- First/latest failure time, number of attempts;
-- Error code, target fragment and Trace ID.
+- Original `event_id`, business ID, idempotency key;
+- Producer and schema version;
+- First and last failure times and number of attempts;
+- Error code, target partition and trace ID.
 
-DLQ is not a permanent trash can. Alert, Owner, Repair Workflow and Retention Policy are required. Reuse the original Business Identity, Rate Limit and observe Downstream Capacity during Replay; generating a new Event ID will bypass Deduplication protection.
+Assign an owner, retention period, alerts and a repair procedure. Preserve the original event and business IDs during replay. Rate-limit replay against downstream capacity.
 
-## 2. Why do you need Reconciliation when you have Retry?
+## Reconciliation catches failures that retries miss
 
-Monitoring only sees known failures. If the Producer performs a Silent Drop task before Publish, or the error code is an ACK message, there will be no Retryable objects in the Queue. **Reconciliation** should derive the expected result from the Source of Truth and compare it to the Derived Data:
+A dropped publication or premature acknowledgment can leave nothing to retry. Reconciliation compares the expected result derived from authoritative data with the actual view:
 
-| Source of fact | Derived result | Reconciliation action |
+| Source of truth | Derived result | Reconciliation action |
 |---|---|---|
-| Post + Outbox | Author Timeline | Fill in missing Timeline item |
-| WRITE Post + Valid Follow | FeedItem | Supplement or amend FeedItem |
-| Payment Ledger | Order payment status | Modify order or transfer to manual review |
+| Post and outbox row | Author timeline | Restore missing entries that are still visible |
+| Published post and eligible follow relationship | Feed entry | Insert or correct the entry after checking visibility |
+| Payment ledger | Order payment status | Correct the order or escalate for review |
 
-The Reconciliation Job itself must also be Idempotent, Rate-limited, pauseable, and support Read-only Audit before enabling Auto Repair.
+Run a read-only audit before enabling repairs. Make repairs idempotent, rate-limited and resumable.
 
-## 3. End-to-end case: News Feed posting
+## End-to-end case: News Feed posting
 
-After Alice posts, the Post Service saves the Post and `PostCreated` Outbox in the same local transaction. Relay may crash when "the message was sent successfully but the Outbox has not been marked yet", so the same event is repeated.
+The post service commits a post and its `PostCreated` outbox row together. If the relay crashes after publishing but before marking the row as published, the broker may receive the event twice.
 
-Timeline Worker uses `UNIQUE(author_id, post_id)`; Fan-out Worker uses `UNIQUE(user_id, post_id)`. The message is acknowledged only after the storage transaction is committed. Temporary database failures use backoff with jitter, and permanent format errors enter the DLQ. After the fault is repaired, replay according to the original `event_id/job_id/batch_id` speed limit, and finally reconcile the Post and Follow fact tables.
+The timeline worker enforces `UNIQUE(author_id, post_id)` and fan-out workers enforce `UNIQUE(user_id, post_id)`. Acknowledge after commit. Back off with jitter on transient errors and quarantine malformed messages. After repair, replay at a bounded rate with the original event, job and batch IDs. Reconcile against posts and follow relationships.
 
-For complete implementation, see [News Feed: Write Reliability](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/09-write-reliability.md). How to avoid retry amplification at the entry layer, see [API Gateway: Timeout Retry and Failure Degradation](../../06-case-design/01-common-basic-system/02-api-gateway/04-timeout-retry-and-fault-degradation.md).
+See [News Feed: Write Reliability](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/09-write-reliability.md#retry-and-dlq). For the effect of retries at several layers, see [API Gateway: retry amplification](../../06-case-design/01-common-basic-system/02-api-gateway/04-timeout-retry-and-fault-degradation.md#retry-amplification).
 
-## 4. What to monitor
+## Retry and replay metrics
 
 - Retry rate grouped by dependency, error code and number of attempts;
-- Retry success rate and additional load added by retry;
-- Idempotent key hits, conflicts and `IN_PROGRESS` age;
-- Queue lag, oldest message age, repeat delivery rate;
-- Number of DLQs, oldest DLQ age and replay rate;
-- Reconcile discrepancy numbers, not just process error rates.
+- Retry success rate and extra traffic caused by retries;
+- Idempotency key hits, conflicts and `IN_PROGRESS` age;
+- Queue lag, oldest message age and redelivery rate;
+- Dead-letter queue depth, oldest entry age and replay rate;
+- Number and age of discrepancies found by reconciliation.
 
-## 5. Which faults to inject?
+## Which faults to inject?
 
-1. The server disconnects after submission and before response;
-2. The consumer crashes after submitting the database but before ACK;
-3. The same idempotent key arrives concurrently;
+1. The server disconnects after commit but before responding;
+2. The consumer crashes after committing its database transaction but before acknowledgment;
+3. The same idempotency key arrives concurrently;
 4. The same key carries different request bodies;
 5. Old events arrive later than new events;
-6. Replay deduplication records when they are about to expire;
+6. An event is replayed near the end of its deduplication window;
 7. A large number of clients retry at the same time when the downstream is overloaded.
 
-What is verified is not that "the system does not report an error", but that the business only produces an effect once, the backlog finally decreases, the DLQ can be located, the reconciliation difference is reset to zero, or it enters the clear manual queue.
+Verify one intended effect, a shrinking backlog and traceable dead letters. Resolve discrepancies or assign them to an explicit manual review queue.
 
-## 6. Recovery Checklist
+## Recovery Checklist
 
 - Does the DLQ have alerts, owners, retention periods and runbooks?
-- After fixing the root cause, is it replayed using the original event and business ID?
-- Does replay share the capacity budget with online traffic and can be paused?
-- How to determine the impact time windows, shards, tenants and business objects?
-- Which source of fact leads to the correct derived result?
-- Should the reconciliation be read-only and audited first, and then fixed at a limited speed?
-- How to prove that there are no duplicate effects or silent omissions after the fix?
-
-[Return to detailed directory](README.md)
+- Does replay preserve the original event and business IDs after repair?
+- Can replay be paused and limited to the capacity left by live traffic?
+- Which time windows, shards, tenants and business objects are affected?
+- Which source of truth defines the correct derived result?
+- Has a read-only audit verified the repair plan before enabling rate-limited changes?
+- What evidence rules out duplicate effects and silent omissions after repair?

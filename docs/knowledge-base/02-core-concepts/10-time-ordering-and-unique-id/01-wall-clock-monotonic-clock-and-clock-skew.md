@@ -1,105 +1,79 @@
 # Wall Clock, Monotonic Clock and Clock Skew
 
-## 1. A machine also has two kinds of "time"
+## Choosing a clock for the task
 
 ### Wall Clock
 
-Represents calendar time, such as `2026-08-13T10:00:00Z`. Suitable:
+A wall clock reports calendar time, such as `2026-08-13T10:00:00Z`. Use it for:
 
-- User display;
+- Displaying dates and times;
 - Audit records;
-- Exchange business time across systems;
+- Exchanging event timestamps across systems;
 - Scheduled tasks.
 
-Wall Clock is corrected by NTP and may suddenly jump forward or backward.
+Clock synchronization can adjust wall time gradually or cause a sudden jump forward or backward.
 
 ### Monotonic Clock
 
-It is only guaranteed to continue forward during the life cycle of a single process. Suitable:
+A monotonic clock does not go backward within its supported clock domain. Use differences between readings on the same clock for:
 
-- Calculate the request time;
-- Timeout and Deadline remaining time;
-- Lease renewal interval in this process;
-- Performance indicators.
+- Request duration;
+- Time remaining before a local deadline;
+- Scheduling lease renewals within one process;
+- Performance measurements.
 
-Monotonic times cannot be written to a database for interpretation by another machine, because the starting points of different machines have no common meaning.
+Do not compare raw monotonic readings across machines. Their time origins may differ, and a restart can reset the clock domain.
 
-## 2. Why can’t you use Wall Clock to measure timeout directly?
+## Why wall clocks are unreliable for timeouts
 
-```text
-start = wall_clock()
-Clock is corrected back 30 seconds
-elapsed = wall_clock() - start
-```
+Suppose a request starts at 12:00:00. After five seconds, the wall clock is corrected backward by 30 seconds, to 11:59:35. Subtracting the two readings gives negative 25 seconds. Use a monotonic clock for elapsed time instead.
 
-The calculation result may be negative, causing the request to far exceed the budget and still not time out. In-process duration measurement should use Monotonic Clock.
-
-When delivering deadlines across services, absolute UTC deadlines can be sent, but each hop must:
+For a cross-service deadline, propagate a remaining budget or an absolute UTC deadline with an allowance for clock skew. At every hop:
 
 1. Reserve network and return budget;
-2. Set local upper limit;
-3. Use the local monotonic clock to perform timing;
-4. Don’t wait indefinitely because the other party’s deadline is too large.
+2. Cap the remaining budget at the local limit;
+3. Measure elapsed time with the local monotonic clock;
+4. Stop when the budget runs out, even if a peer is still waiting.
 
-## 3. What will clock drift affect?
+## How clock skew changes system behavior
 
-- Lease: The two nodes have different judgments on "whether it has expired";
-- Last-Write-Wins: incorrectly letting old writes overwrite new ones;
-- Scheduled tasks: repeated triggers or missing triggers;
-- TTL: early/late expiration of cache or credentials;
-- Log sorting: Trace seems to receive the response first and then send the request;
-- Snowflake class IDs: Clock rollback may generate duplicate or out-of-order IDs.
+- Leases: two workers can disagree on expiry;
+- Last-write-wins: an older update can overwrite a newer one;
+- Scheduled tasks: triggers may repeat or be skipped;
+- Expiry: caches and credentials can expire early or late;
+- Tracing: timestamps can make a response appear to precede the request;
+- Snowflake-style IDs: clock rollback can cause duplicates or break time ordering.
 
-Lease correctness therefore cannot rely solely on client comparison times; authoritative Lease services and downstream fencing tokens must participate. See [Optimistic Locking, Pessimistic Locking and Leases](../09-concurrency-control-and-distributed-transactions/02-optimistic-lock-pessimistic-lock-and-lease.md).
+Use an authoritative lease service and [fencing tokens](../09-concurrency-control-and-distributed-transactions/02-optimistic-lock-pessimistic-lock-and-lease.md#fencing-stale-workers) rather than trusting the worker’s wall clock.
 
-## 4. Event Time and Processing Time
+## Event time, ingestion time and processing time
 
-```text
-Event Time: The time when the business event actually occurred
-Ingestion Time: The time when the platform receives the event
-Processing Time: The time when Worker processes events
-```
+- **Event time:** when the business event occurred.
+- **Ingestion time:** when the platform received the event.
+- **Processing time:** when a worker processed it.
 
-The Event Time of clicks uploaded two hours after the phone was offline may be much earlier than the Ingestion Time. Real-time stream processing requires selection:
+A phone uploads a click after two hours offline. Event-time aggregation assigns the click to the original window. Processing-time aggregation is simpler but counts it two hours later. A watermark estimates event-time progress. Define separately how much lateness to accept and whether to correct or backfill closed windows.
 
-- Aggregation by Event Time is more consistent with business facts, but late data must be processed;
-- Aggregation by Processing Time, simple and low latency, but the window results will be biased.
+## Correct use of timestamps
 
-A common method is Watermark: a certain lateness window is allowed, and events that exceed the window enter the correction or offline backfill process.
+Use timestamps for display, retention, scheduling, log analysis and part of a sort key. A timestamp alone cannot prove causality, uniquely identify an event, detect every duplicate or fence an expired lease holder. Last-write-wins can discard valid updates when clocks disagree.
 
-## 5. Correct use of timestamps
+## Enforcing an operation deadline across workers
 
-Can:
+In the [multi-tenant platform](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/08-from-item-to-operation-define-how-to-become-a-run.md#one-operation-multiple-attempts), one operation can span several attempts. To enforce a single deadline across retries:
 
-- Display creation time;
-- as part of the sort key;
-- Set retention period and business deadline;
-- Auxiliary troubleshooting log.
+- Store an absolute `deadline` alongside `submitted_at` when the operation is accepted;
+- Count queue time against the original budget. Do not reset the deadline on retry;
+- Give each attempt a lease and a fencing token;
+- Have each worker convert the remaining budget to a local monotonic deadline;
+- Reject superseded tokens at commit even if an old worker believes it still has time.
 
-Don't use it alone:
+## Observability considerations
 
-- Demonstrate the causal sequence of two events;
-- as a unique ID;
-- Determine duplicate messages;
-- Protect the old holder of the Lease from writing;
-- Execute LWW unconditionally in multiple regions with uncontrolled clocks.
+Clock skew is the difference between clock readings at the same instant. Drift is a difference in clock rates that can make skew grow. Monitor both:
 
-## 6. Case: Operation Deadline
-
-In [Multi-tenant Platform Operation](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/08-from-item-to-operation-define-how-to-become-a-run.md):
-
-- Operation saves the submission time and absolute deadline that are understandable by the user;
-- Queue waiting will consume Deadline;
-- Worker uses local monotonic clock to calculate remaining budget;
-- Attempt Lease is determined by the scheduling system and assigned a fencing token;
-- A late worker cannot submit old results even if it thinks it has not timed out.
-
-## 7. Observability considerations
-
-Clock synchronization is still important, but perfection cannot be assumed:
-
-- Monitor NTP Offset and synchronization status;
-- Trace records Wall Clock and Duration simultaneously;
-- Logs reconstruct cause and effect through Trace/Span relationships, not just sorted by timestamp;
-- Set alarms for clock rollback and jumps;
-- Scheduled tasks use stable trigger identities to deduplicate tasks instead of believing that "this time only occurs once".
+- Monitor clock offset and synchronization status;
+- Record both wall-clock timestamps and elapsed durations in traces;
+- Reconstruct causality using span relationships, not timestamp order alone;
+- Alert on clock rollback and jumps;
+- Give each scheduled occurrence a stable ID so a clock adjustment cannot trigger its effect twice.

@@ -10,7 +10,7 @@ After inserting all candidates with scores, compute each node's top-$K$ by mergi
 
 - Pointer-based tries waste memory (8-byte pointers, per-node objects). Production indexes use compact arrays: nodes serialized in DFS order, children as sorted byte ranges, candidate IDs as varints.
 - Radix (compressed) tries merge single-child chains, cutting node count several times.
-- FSTs share both prefixes and suffixes; Lucene's suggesters use them and load from immutable files via memory mapping.
+- FSTs share both prefixes and suffixes; the resulting automaton can be stored as an immutable snapshot.
 - Memory-mapped snapshot files make "load new version" a file swap and let the OS page cache share memory.
 
 ## 3. Hash map variant

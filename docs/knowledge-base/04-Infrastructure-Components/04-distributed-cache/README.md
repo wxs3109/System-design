@@ -2,16 +2,15 @@
 
 A distributed cache stores reusable in-memory data on a set of independent nodes, allowing multiple application instances to share low-latency read results. It usually sits between a service and a slower authoritative data source.
 
-```text
-Client -> Service -> Distributed Cache
-                     | miss / bypass
-                     v
-                Authoritative Store
+```mermaid
+flowchart LR
+  C[Client] --> S[Service] --> K[Distributed Cache]
+  S -. miss or bypass .-> A[Authoritative store]
 ```
 
-This section treats a cache as a component that can be purchased, deployed, and called, and discusses only its external contract. Complete read/write flows such as Cache-Aside belong in [General Design Patterns](../../05-general-design-patterns/). The principles behind staleness, hot spots, and failure tradeoffs belong in [Core Concepts](../../02-core-concepts/).
+This section treats a cache as a component that can be purchased, deployed, and called, and discusses only its external contract. For application behavior, see [cache-aside](../../05-general-design-patterns/01-cache-read-path/README.md#from-direct-reads-to-cache-aside). The principles behind staleness, hot spots, and failure tradeoffs belong in [Core Concepts](../../02-core-concepts/README.md).
 
-## The Immediate Problem It Solves
+## When a distributed cache helps
 
 Signals that a distributed cache may be appropriate include:
 
@@ -48,7 +47,7 @@ Redis is used not only as a cache but also for sessions, rate-limit counters, lo
 | Rate-limit counter | The system may under-limit or over-limit | Define fail-open or fail-closed behavior during failures |
 | Business balance or inventory | Facts may become permanently wrong | Usually should not be stored solely as ordinary cache data |
 
-Enabling persistence alone cannot determine whether the component can serve as an authoritative store. Also examine the meaning of an acknowledged write, possible data loss during replica failover, backup and recovery, concurrency constraints, and audit requirements. For authoritative-data boundaries, see [Authoritative Data and Derived Views](../../03-data-and-storage/05-source-of-truth-and-derived-view/).
+Enabling persistence alone cannot determine whether the component can serve as an authoritative store. Also examine the meaning of an acknowledged write, possible data loss during replica failover, backup and recovery, concurrency constraints, and audit requirements. For authoritative-data boundaries, see [Authoritative Data and Derived Views](../../03-data-and-storage/05-source-of-truth-and-derived-view/README.md).
 
 ## Key and Value Contract
 
@@ -56,7 +55,7 @@ A maintainable key usually contains a business namespace, tenant or principal, o
 
 ```text
 profile:v2:tenant-42:user-9001
-feed-head:v3:user-9001
+feed-head:v3:tenant-42:user-9001
 ```
 
 Decide in advance:
@@ -68,7 +67,7 @@ Decide in advance:
 - whether a new schema deployment reads old values compatibly or switches the key version;
 - whether a business object is stored as a complete object, a field projection, or only a list of IDs.
 
-Do not depend on scanning every key for online business queries. A cache is generally suited to point lookups of known keys; design complex access patterns in [Data and Storage](../../03-data-and-storage/) first.
+Do not depend on scanning every key for online business queries. A cache is generally suited to point lookups of known keys; design complex access patterns in [Data and Storage](../../03-data-and-storage/README.md) first.
 
 ## TTL, Eviction, and Memory Limits
 
@@ -80,7 +79,7 @@ TTL specifies when a value should no longer be returned normally. Eviction means
 - At the memory limit, the product may evict values, reject writes, or behave differently according to configuration.
 - “No expiration” does not mean “never lost”; eviction, restarts, and failover still apply.
 
-Define TTL from acceptable business staleness, then tune it using hit rate and database-fallback capacity instead of treating TTL as a purely performance setting. Combining TTL jitter—adding a small random amount to expiration—with request coalescing and Cache-Aside belongs in [Cache Read Flows](../../05-general-design-patterns/01-cache-read-path/).
+Choose a TTL within the freshness budget, allowing for source lag, delayed fills and any stale-on-error policy. Expiration alone does not bound time since the last authoritative update. Combining TTL jitter—adding a small random amount to expiration—with request coalescing and Cache-Aside belongs in [Cache Read Flows](../../05-general-design-patterns/01-cache-read-path/README.md).
 
 ## Limits Exposed by Clusters and Replicas
 
@@ -94,7 +93,7 @@ A cache cluster typically distributes keys among nodes and uses replicas for ava
 - whether clients cache topology and how they refresh stale routes;
 - whether one hot key still concentrates load on one node.
 
-“The cluster scales horizontally” means total capacity or throughput can grow; it does not remove limits on a single key's capacity and QPS. For hot-spot principles, see [Partitioning, Sharding, and Hot-Spot Management](../../02-core-concepts/08-partition-sharding-and-hotspot/).
+“The cluster scales horizontally” means total capacity or throughput can grow; it does not remove limits on a single key's capacity and QPS. For hot-spot principles, see [Partitioning, Sharding, and Hot-Spot Management](../../02-core-concepts/08-partition-sharding-and-hotspot/README.md).
 
 ## Capacity and Cost Considerations
 
@@ -111,7 +110,7 @@ Selection must estimate more than the raw bytes of cached data:
 
 Hit rate must be evaluated with source load. Even with a 99% hit rate, the 1% of misses can still create a cache stampede and overwhelm the downstream system if they concentrate on expensive queries or one hot key.
 
-## What Callers Observe During Failures
+## Cache failures and fallback limits
 
 | Failure | External behavior | What the application must decide in advance |
 |---|---|---|
@@ -164,10 +163,3 @@ Specific guarantees depend on the product, version, and deployment mode. In an i
 - [ ] Estimated the working set, peak QPS, hot keys, and post-failure capacity.
 - [ ] Explained cluster-mode limits on multiple keys, stale reads, and failover.
 - [ ] Set an explicit limit and degradation policy for database fallback after total cache loss.
-
-## Not Covered in Depth Here
-
-- complete flows for Cache-Aside, Read-Through, double deletion, and request coalescing;
-- underlying algorithms for cache staleness, sharding, replication, and hot keys;
-- exhaustive Redis data-structure commands, persistence files, and cluster protocols;
-- designing Redis itself as a distributed system.

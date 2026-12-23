@@ -1,22 +1,22 @@
-# Metrics: definition and correct measurement
+# Measuring Latency, Throughput and Utilization
 
-"Interface took 100 ms" has little information without measuring boundaries and distribution. The first step should be to define the metrics into a repeatable and verifiable contract.
+“The API took 100 ms” needs a measurement boundary and a distribution. Define both before comparing systems.
 
 ## Basic terminology
 
 | Indicators | Meaning | Common misuses |
 |---|---|---|
-| Latency | The time for an operation from the specified starting point to the end point | Does not indicate whether to include network, queuing and retries |
-| Service Time Service Time | The time it takes the resource to actually process the request | Treat it as the user's end-to-end delay |
-| Response Time | Waiting time plus service time | Ignore client connection and download time |
-| Throughput Throughput | The effective amount of work completed per unit time | Treat "received" as "successfully completed" |
-| Arrival Rate | The amount of work entering the system per unit time | Confused with the completion rate |
-| Concurrency | The number of requests, connections or tasks in the system at the same time | Directly equivalent to QPS |
-| Utilization Utilization | The busy time or capacity ratio of a resource | Only look at the average CPU, ignoring single core, sharding and quota saturation |
+| Latency | Elapsed time between two specified points | Leaving network time, queueing and retries unspecified |
+| Service time | Time a resource actively spends processing a request | Confusing it with end-to-end latency |
+| Response time | Waiting plus service time at the chosen boundary | Ignoring connection and download time in a client measurement |
+| Throughput | Work completed per unit time | Counting accepted requests as completions |
+| Arrival rate | Work entering the system per unit time | Assuming it always equals throughput |
+| Concurrency | Requests, connections or tasks in progress at once | Confusing a count with a rate such as QPS |
+| Utilization | Fraction of resource capacity in use | Looking only at average CPU and missing a saturated shard, core or quota |
 
-The unit of throughput needs to match the resource: APIs look at requests/s, streaming systems look at records/s and bytes/s, storage looks at IOPS and MB/s, and video systems look at concurrent streams and egress Gbps. A single QPS is misleading when costs vary widely across requests and should be weighted by route or work unit.
+Match the unit to the resource: requests/s for an API, records/s and bytes/s for a stream, IOPS and MB/s for storage, and egress Gbit/s for video. Track concurrent viewers separately. Break down traffic by route when requests have very different costs.
 
-## Why we must look at distribution
+## Why latency percentiles matter
 
 If 99 requests take 10 ms each and one takes 5 s, the average is about 60 ms. It overstates the wait for most requests and hides the 5-second delay for the slowest 1%.
 
@@ -27,66 +27,60 @@ The percentile $P_k$ is the value at or below which approximately $k\%$ of sampl
 - P99/P99.9: tail and large-scale user experience;
 - Max: Useful for anomalies, but extremely sensitive to individual noise and cannot replace quantiles.
 
-Quantiles cannot be added. The sum of the P99s for each of the two stages does not necessarily equal the end-to-end P99; whether they both slow down on the same request depends on the correlation. End-to-end SLO should be measured directly at the end-to-end boundary, with stage quantiles used for positioning.
+Stage percentiles do not add up to an end-to-end percentile. The slowest requests at different stages may not be the same requests. Measure end-to-end latency directly and use stage distributions to locate delays.
 
 ## Clear measurement boundaries
 
-There can be at least three sets of delays for the same API:
+The same API can have several latency measurements:
 
 1. Client: DNS, connection establishment, TLS, upload, server processing, download and client retry;
 2. Gateway: from receiving the complete request to writing the response;
 3. Business services: internal queuing, computing, database and downstream RPC.
 
-Therefore, the indicator name should have range and dimensions, such as `http.server.duration{route,status,region}`, rather than the general `latency`. Do not use unbounded labels such as original URLs and user IDs, otherwise the monitoring system itself will be overwhelmed by High-cardinality Labels.
+Name the boundary and use bounded dimensions, as in `http.server.duration{route,status,region}`. Use route templates rather than raw URLs. User IDs and other high-cardinality labels can overwhelm the monitoring system.
 
 ## Correct bucketing and aggregation
 
 - The buckets of the histogram should cover the vicinity of the SLO. For example, if the target is 200 ms, there must be sufficient accuracy nearby.
-- Multi-instance average P99 is not statistically significant. Aggregable histograms should be merged and the quantiles should be recalculated, or a sketch that supports merging should be used.
-- Segment by Route, Region, Status and Key Account levels while retaining the global view. Global normality may mask a partition being completely abnormal.
-- Errors and timeout requests cannot disappear from latency statistics. Success latency, end-to-end latency, error rate, and timeout rate are reported separately.
+- Do not average per-instance p99 values. Merge compatible histograms or sketches and recalculate the percentile for the combined distribution.
+- Break down results by route, region, status and tenant tier. A healthy global percentile can hide a failed partition.
+- Count errors and timeouts explicitly. Report successful-request latency separately from the distribution of all observed durations.
 
 ## Common measurement traps
 
 ### Coordinated Omission
 
-If Load Generator "sends the next request only after the previous request is completed", it will actually reduce the sending rate when the service becomes slow. Requests that were supposed to arrive during the blocking period did not make it into the sample, and Tail Latency was systematically underestimated.
+A closed-loop generator that waits for one response before sending the next reduces its arrival rate when the service slows down. If real arrivals would continue, the test omits requests that would have queued and understates tail latency.
 
-When verifying capacity, you should try to use the Open Workload Model: send requests according to the scheduled arrival rate, and count client waiting and unfinished requests into the results. The load generator itself must have sufficient CPU, connectivity, and bandwidth.
+For independent arrivals, use an open workload model. Schedule requests at the intended rate and count client waits and unfinished requests. Ensure the generator has sufficient CPU, connections and bandwidth.
 
-### Preheating and cold start mixed together
+### Mixing cold starts and warm traffic
 
-JIT, connection pooling, caching, and page caching can all change the results. Cold start, post-warm steady state, and cache invalidation scenarios should be reported separately, rather than haphazardly discarding the "unsightly" first few minutes.
+Just-in-time compilation, connection setup and empty caches affect early requests. Report cold starts, steady state and cache invalidation separately instead of silently dropping the first few minutes.
 
 ### Test data is too uniform
 
-Real systems often have Zipf hotspots, large objects, deep paging, and large tenants. A stress test with uniform keys and a fixed response size can only obtain the upper limit of the experimental environment. Workloads should be generated from production masked distributions or well-defined worst-case scenarios.
+Uniform keys and fixed response sizes hide hotspots, large objects, deep pagination and tenant skew. Use anonymized workload distributions and test explicit worst cases.
 
-### Only test successful steady state
+### Testing only a healthy steady state
 
-You should also inject slow dependencies, a shard hotspot, full cache invalidation, an availability zone offline, retries and reconnections. The safe capacity of a system depends on maintaining the SLO in the event of a failure, not just the highest QPS when healthy.
+Test slow dependencies, hot shards, cache invalidation, zone loss, retries and reconnects. Safe capacity is the load that still meets the SLO under the failures the service promises to tolerate.
 
-## A set of executable SLOs
+## Example feed SLOs
 
-```text
-Scenario: The logged in user reads the first page of the feed
-Border: North American client edge ingress to complete received JSON response
-Window: Rolling 28 days
-Target: 99.95% non-server errors; successful requests P95 < 200 ms, P99 < 500 ms
-Load premise: the regional peak does not exceed the declared safe capacity; 20 responses and the total text does not exceed 128 KiB
-Segmentation: region, client type, cache_hit, downgrade status
-```
+- **Scenario:** a signed-in user reads the first page of the feed.
+- **Boundary:** from arrival at the North American edge to the last response byte sent by that edge.
+- **Window:** rolling 28 days.
+- **Targets:** 99.95% of valid requests succeed. For successful requests, p95 is below 200 ms and p99 below 500 ms.
+- **Workload:** at most 20 items and 128 KiB per page. Validate at the declared safe regional peak and report overload separately.
+- **Breakdown:** region, client type, cache hit or miss and degradation mode.
 
-This contract clarifies who is testing, what will be tested, and when it will be established, and it also avoids using abnormally large responses to undermine unachievable unified delay goals.
+## Minimum monitoring set
 
-## Minimum observation combination
-
-Adopt two perspectives: RED and USE:
+Combine request and resource measurements:
 
 - Request: Rate, Errors, Duration;
 - Resources: Utilization, Saturation, Errors;
-- Added queue depth/oldest task age, cache hit rate, dependency latency and Trace critical path.
+- Supporting signals: queue depth, oldest task age, cache hit rate, dependency latency and traces of the critical path.
 
-The quantile tells "how slow the user is" and the saturation tells "why it is immediately slower". Both must be seen together.
-
-[Return to the entrance of this chapter](README.md)
+Percentiles show how long users wait. Saturation helps explain which resource is running out of capacity.

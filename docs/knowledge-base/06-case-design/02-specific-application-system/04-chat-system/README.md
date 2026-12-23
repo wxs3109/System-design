@@ -8,7 +8,7 @@ Default learning path:
 2. [Progressive Design Main Line](01-chat-system-the-main-line-of-progressive-design.md).
 3. [Review and Practice](02-chat-system-review-and-practice.md).
 
-Message ordering / delivery states and the connection layer are deepened in [`optional/`](optional/). End-to-end encryption protocols, very large channels, calls, search and multi-Region active-active stay in the [Parking Lot](PARKING-LOT.md).
+For optional topics, see [further practice](#further-practice). End-to-end encryption protocols, very large channels, calls, search and multi-Region active-active stay in the [Parking Lot](PARKING-LOT.md).
 
 ## Interview guide
 
@@ -26,7 +26,7 @@ Message ordering / delivery states and the connection layer are deepened in [`op
 | Dimension | This case |
 |---|---|
 | Primary archetype | Realtime messaging with connection state |
-| Core invariants | An acknowledged message is durable and recoverable; within one conversation every member sees messages in the same server-assigned sequence; client retries never produce user-visible duplicates |
+| Core invariants | An acknowledged message is durable and recoverable; within one conversation every member sees messages in the same server-assigned sequence; retries within the 24-hour deduplication window do not produce user-visible duplicates |
 | Quality-attribute priority | Realtime latency → message durability → availability |
 | Traffic / data shape | 10 M concurrent long connections; peak 1 M messages/s of ~1 KB; average group Fan-out ~5; reconnection bursts after gateway or network failures |
 | Failure strategy | Presence may be stale (30 s); after disconnect the client catches up by cursor; the server never returns a durable ack before persistence |
@@ -46,7 +46,7 @@ In scope:
 
 Out of scope:
 
-- Channels / broadcast groups beyond 1,000 members (an independent Fan-out design; see [Parking Lot](PARKING-LOT.md)).
+- Channels / broadcast groups beyond 1,000 members (an independent Fan-out design; see [Parking Lot](PARKING-LOT.md#1-very-large-groups-and-broadcast-channels)).
 - End-to-end encryption protocol design (the boundary is described; the protocol is not).
 - Voice / video calls, stories, payments, bots platform.
 - Message search, editing history, global ordering across conversations.
@@ -80,7 +80,7 @@ Out of scope:
 ## 5. Target architecture map
 
 ```mermaid
-flowchart LR
+flowchart TD
     Dev[Devices] <-->|WebSocket| GW[Connection Gateways]
     GW --> Chat[Chat Service]
     Chat --> Seq[Per-conversation sequencer = owner of conversation shard]
@@ -94,31 +94,23 @@ flowchart LR
     Dev -->|attachments| Obj[(Object Storage via pre-signed URL)]
 ```
 
-Pressure chain:
+What justifies each part of the design?
 
-```text
-Two clients, one server, HTTP polling
-→ latency and polling cost
-→ long-lived WebSocket connections
-→ 10 M connections across hundreds of gateways
-→ session routing registry
-→ concurrent senders in one conversation
-→ per-conversation sequence, single writer per conversation
-→ client retries after timeout
-→ client_msg_id dedup, ack only after durable write
-→ devices go offline and reconnect in storms
-→ cursor-based catch-up, jittered reconnect, push notifications
-→ groups of 1,000
-→ Fan-out on write to online devices, read from the conversation log
-→ presence at scale
-→ heartbeat TTL, subscribe only to visible contacts
-```
+| Pressure | Mechanism |
+|---|---|
+| latency and polling cost | long-lived WebSocket connections |
+| 10 M connections across hundreds of gateways | session routing registry |
+| concurrent senders in one conversation | per-conversation sequence, single writer fenced by an ownership epoch |
+| client retries after timeout | commit the message and `client_msg_id` deduplication record atomically, then ACK after cross-zone durability |
+| devices go offline and reconnect in storms | cursor-based catch-up, jittered reconnect, push notifications |
+| groups of 1,000 | Fan-out on write to online devices, read from the conversation log |
+| presence at scale | heartbeat TTL, subscribe only to visible contacts |
 
 ## 6. Core invariants
 
 1. The server returns a durable ack (`SENT`) only after the message is persisted across fault domains with its sequence.
 2. `(conversation_id, seq)` is unique and gap-free per conversation as observed by readers of the log; every member sees the same order.
-3. `(conversation_id, sender_device, client_msg_id)` maps to at most one stored message.
+3. Within the 24-hour retry window, `(conversation_id, sender_device, client_msg_id)` identifies at most one stored message.
 4. Real-time push is an optimization; the conversation log plus cursors is the source of truth, so any lost push is recovered by catch-up.
 5. Sending to and reading from a conversation require current membership.
 6. Presence is advisory: no correctness decision depends on it.
@@ -143,15 +135,6 @@ Without the documents you can:
 - Recover a device that was offline for an hour, and a gateway that crashed with 50 k connections.
 - Explain when Fan-out on write stops working for large groups.
 
-## 9. Directory
+## Further practice
 
-```text
-README.md
-01-chat-system-the-main-line-of-progressive-design.md
-02-chat-system-review-and-practice.md
-optional/
-  optional-ordering-and-delivery-states.md
-  optional-connection-layer-and-reconnect-storms.md
-PARKING-LOT.md
-REVIEW.md
-```
+[Connection layer and reconnect storms](optional/optional-connection-layer-and-reconnect-storms.md), [Ordering and delivery states](optional/optional-ordering-and-delivery-states.md). See also the [case review](REVIEW.md) and [deferred design questions](PARKING-LOT.md).

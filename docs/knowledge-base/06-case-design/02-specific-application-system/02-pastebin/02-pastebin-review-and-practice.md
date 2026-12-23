@@ -14,21 +14,21 @@ Read the [main line](01-pastebin-the-main-line-of-progressive-design.md), close 
 | 30–36 | Access control | Fail-closed private reads, 404 not 403, unguessable IDs, short pre-signed URLs |
 | 36–41 | Lifecycle | Read-time expiry check, sweeper, purge; per-layer 5-min bound; burn via conditional update |
 | 41–44 | Abuse | Rate limits, async moderation, sandbox domain for raw, client-side encryption limits |
-| 44–45 | Wrap-up | Parking Lot items and their triggers |
+| 44–45 | Wrap-up | [Parking Lot](PARKING-LOT.md) items and their triggers |
 
 ## 2. Follow-up questions with model answers
 
 **Why not store content in the database?** 60 TB/year of bytes nobody indexes; replication, backups and cache memory are wasted on it, and large reads contend with small metadata lookups. Object storage is cheaper and more durable per byte. Tiny pastes may be inlined as an optimization.
 
-**What if the server crashes between uploading the blob and writing metadata?** The paste is `PENDING` (or has no row); it is never visible. A cleaner deletes `PENDING` rows and their blobs after 1 h. The client retries with the same Idempotency-Key.
+**What if the server crashes between uploading the blob and writing metadata?** The paste is `PENDING` (or has no row); it is never visible. Retry with the same idempotency key to resume a live attempt. After one hour, the cleaner marks the row `DELETED` only if it is still `PENDING` with the same `content_key`, then deletes that blob. An expired attempt requires a new key.
 
-**How do you make expiry exact?** The read path compares `expires_at` with the current time on every read; cleanup only reclaims storage. Exactness is bounded by caches: public content can be served up to `max-age=300` after expiry from a CDN unless the response's max-age is capped at `min(300, expires_at − now)`. Capping is cheap and closes that gap.
+**How do you make expiry exact?** Check `expires_at` on every origin read. Cap public `max-age` and any pre-signed read URL lifetime at `min(300 − metadata age, expires_at − now)` seconds. This prevents a cached metadata entry and a fresh edge copy from each using the full five-minute deletion budget. Cleanup only reclaims storage.
 
 **How do you implement burn after reading?** A conditional update `ACTIVE → DELETED` is the claim; only the winner reads the blob. Never cache it. Trade-off: if delivery fails after the claim, the paste is gone (at most once).
 
 **How do you add one-time links that survive link-preview bots?** Bots fetch URLs pasted in chat apps and would burn the paste. Require an explicit click (a confirmation page that does a POST) before the claim.
 
-**How do you support version history?** Blobs are already immutable; add a `versions` table and make metadata point to the current version. Then deletion must cover all versions. See the [Parking Lot](PARKING-LOT.md).
+**How do you support version history?** Blobs are already immutable; add a `versions` table and make metadata point to the current version. Then deletion must cover all versions. See the [Parking Lot](PARKING-LOT.md#1-editing-and-version-history).
 
 **What does encryption give the user?** With client-side encryption and the key in the URL fragment, the server cannot read content; it still sees metadata. Moderation becomes impossible for those pastes, so rate limits and reports carry more weight.
 

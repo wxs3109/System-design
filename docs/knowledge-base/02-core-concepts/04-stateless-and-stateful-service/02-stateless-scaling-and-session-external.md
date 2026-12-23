@@ -1,87 +1,49 @@
-# Stateless Scaling and Session external
+# Stateless Scaling and Session Externalization
 
-## 1. When to prioritize statelessness?
+## When to keep compute stateless
 
-When the request meets the following conditions, priority is given to making it a stateless computing layer:
+Can any healthy instance validate the request, fetch the required state within the deadline and finish without implicit ordering in another process? If acknowledged results survive instance loss, a gateway, CRUD API or read aggregator can usually scale by adding interchangeable instances. The shared stores are still stateful.
 
-- The request itself carries the identity and parameters required for processing;
-- Business facts are stored in a shared authoritative store;
-- Any Instance can access dependencies within Deadline;
-- There is no requirement for the same process to maintain an implicit order between requests;
-- Instance exit will not cause the data that has been successfully confirmed to disappear.
+## Three ways to manage sessions
 
-Typical scenarios are API Gateway, CRUD API, authentication service and read aggregation layer. The benefit is not that the database is no longer needed, but that the Instance can be replaced by the Load Balancer at will: expansion only requires registering a new instance, failure only requires removing the Endpoint, and rolling release does not require relocating any user sessions.
+### Signed token
 
-## 2. Three designs of Session
+A client presents a signed token with an expiry. Local verification works well for small, relatively stable claims when limited staleness is acceptable.
 
-### Solution A: Signature Token
+- Validate signature, issuer, audience and expiry. Plan key rotation.
+- A signature does not hide the payload. Avoid sensitive or large mutable data.
+- Revocation does not automatically invalidate issued tokens. For immediate revocation, check current authority or a sufficiently current revocation record. A short lifetime only bounds the exposure.
 
-The client carries a token with signature and expiration time, and the instance can verify it locally.
+### Shared session store
 
-Suitable for: The identity statement is relatively small, reads more and writes less, and can accept the Token to continue to be valid in the short term.
+Place an opaque random session ID in the cookie. Any instance can retrieve mutable state from a shared store. This makes centralized logout easier, but the store becomes a request dependency.
 
-Prices and considerations:
+- Rotate the session ID on login and privilege changes.
+- Define expiry, renewal, concurrent device and cross-region semantics.
+- Fail closed if required authorization cannot be verified. Measure lookup latency and plan for store failure.
 
-- Revoking permissions will not make the issued Token disappear automatically - this is its biggest weakness;
-- Token is not suitable for holding large objects that change frequently or are sensitive;
-- Must verify signature, Issuer, Audience, expiration time, and process Key Rotation;
-- High-risk permission changes should be protected by revocation lists or very short TTLs.
+### Instance memory with sticky routing
 
-### Solution B: Shared Session Store
+Affinity can avoid remote lookups, but instance failure, scaling or deployment can discard the session. Use it only if losing the state is acceptable or a recovery source exists. Routing is not persistence.
 
-Only a random Session ID is placed in the Cookie, and the Instance reads the Session content from Redis or the database.
+## When local caching is compatible with stateless compute
 
-Suitable for: Session content changes frequently, active logout is required, and unified control by the server is required.
+Losing a cache should change performance, not business facts. Refill misses from the authority, tolerate version differences only where permitted and recheck sensitive visibility decisions. Protect the origin with jittered expiry, request coalescing, bounded concurrency and selective prewarming.
 
-Prices and considerations:
+A balance updated only in a local cache is authoritative state, regardless of its label. A process restart would lose money.
 
-- Session Store enters the critical path of every request;
-- To clearly define whether it is rejected, downgraded, or falls back to Source of Truth when it is unavailable;
-- To prevent Session Fixation attacks, the Session ID must be rotated after successful login;
-- The semantics of TTL, renewal, multi-end concurrent login and cross-region must be clearly written.
+## Limits of horizontal scaling
 
-### Solution C: Instance memory Session + Sticky Routing
+Adding instances does not increase database throughput, downstream quotas or a hot key's capacity. It can increase connection pressure and fan-out. Track queue length, p99, errors, pool occupancy and tenant skew. Limit aggregate connections and the rate at which new instances start.
 
-The implementation is the simplest, but once the instance fails, the session will be gone, the expansion and contraction will be remapped, and the release of Connection Draining will take a long time. It is only suitable for small systems or temporary transition scenarios that can accept "letting users log in again". Don't think of Sticky Routing as a means of persistence - it only guarantees that the request returns to the same machine, not that the machine is still there.
+## API Gateway: configuration and rate limiting
 
-## 3. Local Cache is not equal to stateful business service
-
-Stateless Instance can have Local Cache, as long as this Cache maintains the following boundaries:
-
-- Losing it only affects performance and does not change any business facts;
-- Cache Miss can return to the source to read the Source of Truth;
-- Allow each Instance to temporarily see different versions;
-- High-risk reads such as permissions and deletions have authoritative verification, or the invalidation window is extremely short;
-- Cold Start and full Invalidation won't knock Origin down.
-
-Common protection methods include TTL plus Jitter, Request Coalescing, Origin Concurrency Limit, Negative Cache and hotspot Key preheating.
-
-There is a clear criterion: if the code increments the "balance" or "inventory" in the Local Cache, then it is no longer a Cache - it is secretly saving the Source-of-Truth State, and this state is not persisted, not copied, and disappears as soon as the process exits.
-
-## 4. Stateless expansion also has boundaries
-
-Expanding API instances only increases calculation concurrency, and the following will not be automatically expanded:
-
-- Number of database connections and write throughput;
-- Quotas for downstream services;
-- The carrying capacity of a single tenant or a single hotspot Key;
-- Cost aggregation across Shards;
-- Synchronized Tail Latency for Fan-out.
-
-Therefore, the indicators of Autoscaling cannot only look at CPU, but also look at request queue length, P99, error rate, downstream connection pool occupancy and load of each tenant. The expansion speed itself must also have an upper limit - if the expansion is faster than the connection growth that the downstream can bear, it is to DDoS your own database.
-
-## 5. Case: API Gateway
-
-Gateway's routing rules, traffic limiting policies, and certificates all come from Control Plane, but the instances that handle requests should be as replaceable as possible:
-
-```text
-Control Plane publishes versioned configuration snapshots
-             ↓
-The Gateway instance reads the local snapshot and handles the request
-             ↓
-Rate Limiting status by user/tenant count, placed in a clear consistency boundary
+```mermaid
+flowchart TD
+    C[Control plane] -->|Versioned snapshot| G[Gateway]
+    R[Request] --> G
+    G -->|Allocated share| L[Local quota]
+    G -->|Global check| S[Shared counter]
 ```
 
-Local configuration snapshots allow business to continue even if the Control Plane fails briefly - snapshots are derived states that can be re-pulled. The global accurate current limit count requires remote coordination, which will increase the delay of each request; a common practice in engineering is to pre-allocate a batch of quotas locally, trading a little accuracy for availability and throughput. See [API Gateway: Control Plane and Data Plane](../../06-case-design/01-common-basic-system/02-api-gateway/02-control-plane-and-data-plane.md).
-
-[Previous section: State and its Owner](01-first-identify-the-state-and-its-owner.md) · [Return to the entrance of this chapter](README.md) · [Next section: Long connection and Connection Draining](03-long-connection-sticky-routing-and-connection-draining.md)
+A gateway can use a validated local configuration while the control plane is briefly offline, subject to a freshness limit. The two rate-limiting paths are alternatives. A precise global count needs coordination. Allocating bounded quota blocks locally reduces round trips but can leave capacity stranded at idle gateways. See [API Gateway: Control Plane and Data Plane](../../06-case-design/01-common-basic-system/02-api-gateway/02-control-plane-and-data-plane.md).

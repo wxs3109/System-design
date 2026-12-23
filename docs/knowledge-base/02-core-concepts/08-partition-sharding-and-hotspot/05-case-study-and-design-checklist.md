@@ -1,67 +1,65 @@
-# Case study and design checklist
+# Sharding Case Studies and Design Checklist
 
-## 1. News Feed: Why separate Feed Inbox by viewer?
+## News Feed: partition the inbox by viewer
 
-The main access to the home page is to "read a user's recent FeedItem and perform cursor paging". Sharding by `viewer_id` enables reading, sorting, and paging to fall into one logical partition.
+A home feed query reads one viewer's recent entries in rank order. Sharding by `viewer_id` keeps sorting and cursor pagination within one logical partition.
 
-The price is that Fan-out on Write needs to write to a large number of Viewer partitions, and Celebrity Author posts will produce extreme Fan-out. The solution is not to change to a global random key, but to Hybrid Fan-out: ordinary authors write to Inbox asynchronously; Celebrity Author maintains the Author Timeline and merges it when reading. For the case, see [News Feed Sharding Extension](../../06-case-design/02-specific-application-system/03-news-feed/07-sharding-extension-news-feed/README.md).
+Fan-out on write touches many viewer partitions. Distribute ordinary posts asynchronously and merge high-follower accounts' timelines at read time. See [News Feed sharding](../../06-case-design/02-specific-application-system/03-news-feed/07-sharding-extension-news-feed/README.md#what-this-version-adds).
 
-## 2. Chat: Session order and very large sessions
+## Chat: ordering in large conversations
 
-Sharding by `conversation_id` allows the same session to be assigned increasing sequence numbers by an authoritative partition, making regular reads and writes local. Large group chats can create hot spots:
+Route writes by `conversation_id` so one authority can assign sequence numbers per conversation. For a large group, separate ordering from delivery:
 
-- Message facts are still ordered by the session partition;
-- Online push is performed in parallel by receiver or Gateway partition;
-- History records are stored as `(conversation_id, time_bucket)`;
-- Use stable Cursor for cross-bucket paging;
-- Member changes are versioned to prevent old members from receiving new messages.
+- Order message records within the conversation partition;
+- Deliver messages in parallel by recipient or gateway;
+- Partition history by `(conversation_id, time_bucket)`;
+- Use a stable cursor across time buckets;
+- Check current membership before delivery and replay so removed members cannot read new messages.
 
-This separates "sequential facts" from "Fan-out derivation work" rather than giving up conversational order for throughput.
+Keep ordering at the authority, but parallelize delivery and history reads.
 
-## 3. Ticket Booking: Consistency-first hotspot
+## Ticket booking: protect seat ownership under contention
 
-The popular event became a hot spot for single-partition writing as soon as it went on sale. Can:
+When a sale opens, one event can saturate its inventory shard. Protect the critical path:
 
-- Entrance queue and issue short-term admission token;
-- Pre-zoning by seat area, and continuous seat query spans a small number of areas;
-- Reserve usage conditions writing and expiration time;
-- Only the inventory owner of the current epoch is allowed to confirm;
-- The seat map is read from the cache and the confirmation is still returned to the authoritative shard.
+- Admit requests through a bounded queue with expiring admission tokens;
+- Give a hot event a dedicated shard so multi-seat holds stay local. If you shard by seating area instead, restrict each atomic hold to one area and limit the areas scanned for adjacent seats;
+- Grant holds with conditional writes and authoritative expiry times;
+- Allow only the current inventory owner to confirm a valid hold;
+- Cache the map for browsing but confirm at the authoritative shard.
 
-Multiple Regions cannot confirm the same seat and then merge it later; this will violate the overbooking policy. Choosing lower write availability is a clear trade-off of the consistency boundary.
+Never confirm the same seat in two regions and merge later. Refuse confirmation when authority is uncertain.
 
-## 4. Multi-tenant platform: Directory + Cell
+## Multi-tenant platform: routing tenants to cells
 
-Small tenants share the Cell, and large tenants can migrate to dedicated Cells. Control plane maintenance `tenant_id -> cell_id, placement_epoch`; data plane request carries mapping version, old Cell rejects newer epoch.
+The control plane maps each tenant to a cell and placement epoch. Small tenants can share a cell; large tenants may need dedicated capacity. Fence the old cell before enabling writes in the new one. Both check the request epoch against their current authority.
 
 Migration uses snapshots, incremental catch-up, verification, and short cutovers. Analysis tasks, backfill, and online queries use independent concurrency budgets to prevent migration traffic from creating noisy neighbors. For the case, see [Multi-tenant Platform](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/README.md).
 
-## 5. Common mistakes
+## Common mistakes
 
-| Expression | Question | What should be added |
+| Claim | Missing constraint | Design response |
 |---|---|---|
-| "Hash by user ID, the data will be uniform" | User load is highly skewed | Top-K, large splitters and hotspot paths |
-| "Adding nodes will automatically balance" | Data migration is not instantaneous | Snapshots, log catch-up, epoch, verification |
-| "Each Shard has a unique index" | Not globally unique | Authoritative routing or Registry |
-| "Query accesses all Shards concurrently" | P99 and cost scale with N | Derived indexes, fan-out caps, partial results |
-| "Dual-write Migration implements Zero Downtime" | Possible Out-of-order, Missing Writes, Hard Rollback | Single Writer, Idempotent Log and Reconciliation |
-| "Hotspot solves the problem by splitting Buckets" | Read/transaction costs are transferred | Aggregation, Freshness and Consistency semantics |
+| Hashing user IDs balances load | Activity can be skewed even with equal key counts. | Measure top keys and plan for large tenants. |
+| Adding nodes balances load immediately | Existing records must move. | Plan snapshots, catch-up, fencing and verification. |
+| A unique index on each shard is enough | Two shards may accept the same key. | Route each key to one authority or use a registry. |
+| Parallel queries make full fan-out cheap | More calls add work and can worsen tail latency. | Build a derived index, cap fan-out or allow partial results. |
+| Dual writes guarantee seamless migration | Writes can arrive out of order or reach only one store. | Keep one writer, replay its log idempotently and reconcile. |
+| Bucketing eliminates hotspots | Read and transaction costs move elsewhere. | Define aggregation and freshness guarantees. |
 
-## 6. Design Checklist
+## Sharding design checklist
 
 - What is the measurable hard upper limit that sharding needs to break?
 - Why are replicas, caches, indexes, or vertical scaling not enough?
 - How many shards do the most common reads and writes access?
 - What invariants and ordering requirements must be colocated?
-- Are the data volume, QPS, CPU and growth rate of the key uniform?
-- Can a single key be split after it becomes hot? How to queue and limit the flow when it cannot be split?
-- Who maintains the routing table, and how to detect version expiration?
-- How do new writes after the Snapshot catch up to the target during capacity expansion?
-- How to ensure a single writer and fencing the old owner during Cutover?
-- Does Migration cover Tombstone, Index, Message Offset and Deduplication Record at the same time?
+- How skewed are bytes, QPS, CPU and growth across keys?
+- Can a hot key be split safely? If not, which queue and rate limits protect it?
+- Who maintains routing metadata, and how do clients detect stale versions?
+- How does the target catch up with writes committed after the snapshot?
+- How does cutover fence the old owner and enforce a single writer?
+- Does migration include tombstones, indexes, consumer offsets and deduplication records?
 - What are the deadline, partial failure and paging semantics for cross-shard queries?
 - Where are global unique constraints enforced?
-- Does migration/backfill have independent speed limit, pause and rollback capabilities?
-- How to observe loads and hotspots by tenant, key, and partition?
-
-[Previous section: Hotspots and cross-shard operations](04-hotspot-and-cross-shard-operation.md) · [Return to the entrance of this chapter](README.md)
+- Can migration and backfill be rate-limited, paused or reversed safely?
+- Which metrics reveal hotspots by tenant, key and partition?

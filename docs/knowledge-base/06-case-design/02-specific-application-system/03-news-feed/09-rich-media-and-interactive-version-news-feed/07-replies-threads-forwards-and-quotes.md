@@ -1,4 +1,4 @@
-# Replies, threads, forwards and quotes
+# Replies, threads, reposts and quotes
 
 ## Reply
 
@@ -18,7 +18,7 @@ You cannot recursively query the session from the entire Post Store table every 
 
 | Partition key | Sort key | Value |
 |---|---|---|
-| `conversation_id` | `created_at, post_id` | parent_id、author_id、visibility、deleted |
+| `conversation_id` | `created_at, post_id` | parent_id, author_id, visibility, deleted |
 
 The detail page usually does not display the entire tree at once. The read strategy is:
 
@@ -29,9 +29,9 @@ The detail page usually does not display the entire tree at once. The read strat
 
 ## Thread
 
-A "thread" is usually not an independent entity, but rather a series of posts in which the author replies to himself. Optionally add Thread Metadata, which can be used to atomically publish multiple Posts during the draft phase, or record the order of author declarations.
+A thread is a sequence of posts in which the author replies to their own earlier posts. Optional thread metadata can preserve an explicit order or let the author publish a draft sequence together.
 
-When publishing threads in batches, each Post still has an independent post_id. The failure strategy should be clear: all atoms are visible, or the first N are successfully published and allowed to continue to be reissued.
+Each post in a batch has its own `post_id`. Define what happens on failure: either all posts become visible atomically, or the first N are published and the author can retry the rest.
 
 ## Repost
 
@@ -42,12 +42,12 @@ Repost(user_id, post_id, created_at)
 unique(user_id, post_id)
 ```
 
-It does not copy the original Post. RepostCreated event driven:
+A repost does not copy the original post. Consumers of `RepostCreated`:
 
-- Notification from the original author;
-- repost_count；
-- Distribute the original Post as a candidate to Reposter fans;
-- Search and analyze events.
+- Send a notification to the original author;
+- Increment `repost_count`;
+- Distribute the original post as a candidate to the reposter's followers;
+- Update search and analytics.
 
 FeedItem needs to record `reason = REPOST` and `actor_id` to display "Carol reposted". The same viewer may receive the same Post through the original author and multiple Reposters. Feed Query must remove duplicates by post_id and select the display reason.
 
@@ -57,7 +57,7 @@ Quote is a new Post with `quoted_post_id`, with its own text, media, Like, Reply
 
 Delete semantics:
 
-- The Quote author deletes his Post: the entire Quote disappears.
+- The Quote author deletes their post: the entire Quote disappears.
 - The original Post is deleted or does not have permission to view: Quote author's comments can be retained, but the quote card is displayed as unavailable.
 - Do not copy the original text in Quote, otherwise the content may still be leaked after the original author deletes it.
 
@@ -65,10 +65,10 @@ Delete semantics:
 
 Check the current policy of the root Post before creating a Reply:
 
-- everyone；
-- accounts followed by author；
-- mentioned users；
-- no replies。
+- everyone;
+- accounts followed by author;
+- mentioned users;
+- no replies.
 
 Policy judgment requires author relationships, mention lists, block/mute and visibility. It's an authorization check and shouldn't be relied upon solely on front-end hidden buttons.
 
@@ -76,4 +76,4 @@ Policy judgment requires author relationships, mention lists, block/mute and vis
 
 A single viral post may have millions of replies. The Conversation Index must be partitioned by conversation_id before adding buckets to avoid hot spots in a single physical partition; the reading layer searches the buckets in parallel and then merges them according to the sorting rules.
 
-[Return to the ninth edition directory](README.md)
+[Back to the version guide](README.md)
