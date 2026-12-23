@@ -46,6 +46,22 @@ const legacyPresetProject = {
   }],
 }
 
+test('keeps the run action clear of the language button at every window width', async ({ page }) => {
+  await page.goto('/')
+  const run = page.getByRole('button', { name: 'Run simulation' })
+  await expect(run).toBeEnabled()
+  for (const view of ['Definitions', 'Topology']) {
+    await page.getByRole('group', { name: 'Workbench view' }).getByRole('button', { name: view }).click()
+    for (const width of [1_700, 1_440, 1_280, 1_100, 1_024]) {
+      await page.setViewportSize({ width, height: 900 })
+      await expect.poll(async () => {
+        const [action, language] = await Promise.all([run.boundingBox(), page.locator('.language-toggle').boundingBox()])
+        return action && language ? action.x + action.width <= language.x : false
+      }, { message: `${view} at ${width}px` }).toBe(true)
+    }
+  }
+})
+
 test('switches theme and preserves it after reload', async ({ page }) => {
   await page.goto('/')
   await page.evaluate(() => window.localStorage.setItem('theme', 'dark'))
