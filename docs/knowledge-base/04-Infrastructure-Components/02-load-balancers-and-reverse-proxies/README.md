@@ -49,6 +49,10 @@ An L7 proxy should distinguish among no matching route, no healthy backend, a co
 | Least connections | Workloads with significantly different connection durations | The amount of work per connection may still differ |
 | Hash | Cache affinity or bounded session affinity | Instance changes remap keys, and popular keys remain hot spots |
 
+Round robin only equalises the *number* of requests. Suppose one request in ten takes 2 s and the others 20 ms. An instance that happens to receive several slow ones falls behind but keeps getting its turn. Selecting the instance with the fewest **requests in progress** avoids this.
+
+Counting connections is not the same. One HTTP/2 connection carries many requests at once, so an instance with 2 connections can be busier than one with 20. For HTTP/2 and gRPC, count requests in progress, not connections.
+
 Business correctness must not depend on “always selecting the same instance.”
 
 ## Health Checks and Connection Draining
@@ -61,6 +65,15 @@ At minimum, verify:
 - whether existing connections close immediately or wait for connection draining;
 - what is returned when all backends are unhealthy;
 - how long control-plane updates take to reach every data plane.
+
+### Choosing the failure threshold
+
+Remove an instance only after several failed probes in a row, and add it back after several successes. With a probe every 5 s and a threshold of 3, a broken instance can receive traffic for about 15 s, plus the probe timeout.
+
+- A threshold that is **too low** removes healthy instances after one lost packet or a short pause. The others then get more traffic and may fail too.
+- A threshold that is **too high** keeps sending users to a broken instance.
+
+Measure both sides: how often a healthy instance was removed, and how long a broken one was still selected. After recovery, raise its share of traffic step by step, because its caches and connection pools are cold.
 
 Readiness means that an instance can safely accept new requests; it is not the same as the process still being alive. Endpoint removal by the load balancer cannot undo a write already in progress. For safe retries, see [Idempotency, Retries, and Deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md).
 

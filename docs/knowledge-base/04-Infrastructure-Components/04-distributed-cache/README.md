@@ -77,6 +77,7 @@ TTL specifies when a value should no longer be returned normally. Eviction means
 - A TTL that is too short refreshes data sooner but increases misses, database reads, and writes.
 - Many keys expiring together can create a concentrated database-fallback spike.
 - At the memory limit, the product may evict values, reject writes, or behave differently according to configuration.
+- A common eviction rule is **LRU** (least recently used): remove the value that has not been read for the longest time. It suits traffic where a few popular keys receive most reads.
 - “No expiration” does not mean “never lost”; eviction, restarts, and failover still apply.
 
 Choose a TTL within the freshness budget, allowing for source lag, delayed fills and any stale-on-error policy. Expiration alone does not bound time since the last authoritative update. Combining TTL jitter—adding a small random amount to expiration—with request coalescing and Cache-Aside belongs in [Cache Read Flows](../../05-general-design-patterns/01-cache-read-path/README.md).

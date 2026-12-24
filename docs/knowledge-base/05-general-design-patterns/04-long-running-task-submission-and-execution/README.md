@@ -56,7 +56,7 @@ Record the last progress time and stage separately. Report percentages only when
 
 ### Rejecting stale attempts
 
-Lease expiry or queue visibility timeout makes recovery possible, but does not stop the original process. A new claim increments a generation. Guard progress and completion writes with the current state and generation. Require downstream resources to reject obsolete generations where supported.
+Lease expiry or queue visibility timeout makes recovery possible, but does not stop the original process. A new claim increments a generation. Guard progress and completion writes with the current state and generation. Check in the same update that the lease has not expired, using the database clock: a worker whose lease has run out must be refused even if no other worker has claimed the job yet. Require downstream resources to reject obsolete generations where supported.
 
 Use an operation-scoped key for an external effect, not a fresh key per attempt. A conditional status update alone cannot undo an external action. If the outcome is unknown, query the authoritative service before retrying. See [idempotency and retry](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md).
 
@@ -71,6 +71,70 @@ Cancellation is cooperative. Record `CancelRequested`, stop at a safe checkpoint
 Compare arrival rate with sustainable completion throughput and the oldest acceptable task age. If 120 tasks arrive per second and workers finish 100, the backlog grows by 1,200 tasks per minute. A queue absorbs bursts, not a permanent deficit.
 
 Limit concurrency by database connections, memory and downstream quotas as well as CPU. Separate large imports from interactive reports. Use quotas or weighted scheduling so high-priority work cannot starve other tenants. For timed triggers and placement, see the [Job Scheduler case](../../06-case-design/01-common-basic-system/06-job-scheduler/README.md).
+
+## Finding work that is due
+
+So far a task could start as soon as it was accepted. Some work has a later start time. A parcel locker company must release a locker 48 hours after delivery if nobody collects the parcel, and it tests every locker each Monday at 06:00. How does the system notice that a time has come?
+
+### An index on the due time
+
+Store each planned run as a row with a status and a due time:
+
+```sql
+SELECT run_id FROM runs
+WHERE status = 'WAITING' AND due_at <= CURRENT_TIMESTAMP
+ORDER BY due_at, run_id
+LIMIT 200;
+```
+
+With an index on `(status, due_at, run_id)`, the scan starts at the oldest waiting run and stops at the current time. Ten million runs planned for next week cost it nothing.
+
+The scan returns candidates, not ownership. The scheduler claims each run with a conditional update from `WAITING` to `QUEUED`. If the parcel was collected and the run cancelled a moment earlier, the update changes no row. In the same transaction it writes the message for the workers to an [outbox](README.md#dispatch-from-a-transactional-outbox), so a crash cannot lose a claimed run. Claim in small batches to keep transactions short.
+
+In a small system, workers can run this scan themselves and [claim runs under a lease](README.md#claim-work-directly-from-the-operation-store), without a queue.
+
+### Several schedulers without fighting
+
+Suppose 24,000 locker tests are due at 06:00, and one scheduler claims 200 runs in 50 ms. That is 4,000 per second, so the last test is claimed after 6 seconds. If several schedulers run the same query, they pick the same oldest rows and most of their updates fail.
+
+(A very large system can also put the due *minute* first, as a **time bucket**: schedulers then read only the buckets of the current and earlier minutes. The index above gives the same effect with less work.)
+
+Give each run a fixed shard number, for example a hash of its ID modulo 8, and put it first in the index: `(shard, status, due_at, run_id)`. Four schedulers each scan two shards. With an even split and a database that can handle 16,000 claims per second, the work takes 1.5 seconds.
+
+Each scheduler holds its shards under a lease. If it stops, the lease expires and another takes over. For a short time two may scan the same shard. That wastes some work but is still safe, because the conditional update decides who owns a run.
+
+If the tests need not start exactly at 06:00, spread their due times over several minutes to remove the peak.
+
+### The other option: a delayed queue
+
+Some queues can hide a message until a given delay has passed. This is a good fit for short, fixed waits such as "retry in 30 seconds": no scan is needed. Check what it lacks:
+
+- **Cancel or change.** Often you cannot find and remove one waiting message. When it arrives, the worker must check the run's current status and due time, and ignore it if it is outdated.
+- **Far future.** Many queues limit the delay or how long a message is kept.
+
+You can combine them: keep every run in the table, and move it to the delayed queue only when it is due within the next few minutes.
+
+### Lateness and catching up
+
+*Lateness* is the actual start time minus `due_at`. Measure it at p95 or p99, use the database clock to decide what is due, and alert on the oldest waiting run.
+
+After a 20-minute outage, nothing is lost: the same query finds all overdue runs. Limit the catch-up speed so the backlog does not overload the workers. Decide per job what a late run means:
+
+- Run it anyway: a locker must be released even if late.
+- Skip it if it is too old: a reminder for yesterday helps nobody.
+- Run only the latest: after four missed 5-minute checks, one check is enough.
+
+### Recurring jobs
+
+Keep the rule ("each Monday at 06:00") in a job row, and create one run row for each planned time. A unique key on `(job_id, scheduled_for)` means that two schedulers creating the same Monday run produce only one row. Create the next run in the transaction that claims the current one, and have a periodic check add any that are missing.
+
+Calculate the next time from the planned time, not from when the last run finished; otherwise a weekly job slowly drifts. Store the time zone with the rule, and decide what happens when a local time is skipped or repeated because clocks change.
+
+The unique key prevents a second *run*, not a second *attempt*. A retry after a crash can repeat the work, so pass the same run ID on every attempt and let the receiver recognise it.
+
+### When this is too much
+
+For a few jobs, one scheduler and one table with the index are enough. Add shards when measured lateness, not the number of stored runs, breaks the target.
 
 ## Recovery and verification
 

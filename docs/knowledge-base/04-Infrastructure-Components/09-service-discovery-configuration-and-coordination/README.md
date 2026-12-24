@@ -124,6 +124,86 @@ The client observes changes late, or must list all state again after old history
 
 The system may degrade broadly and simultaneously. It needs schema validation, canaries, pinned versions, rapid rollback, and change auditing.
 
+## Evaluating a feature flag
+
+A feature flag is a configuration value that decides whether new code runs for a given user. You can turn it on for a few users and switch it off again without a new release. The configuration service delivers the rules; this section shows how a program turns them into one answer.
+
+A bakery's ordering site adds gift wrapping behind the flag `gift-wrap`.
+
+### Check the rules in a fixed order
+
+The first rule that matches decides:
+
+1. **Kill switch.** If it is on, everyone gets "off". It comes first so that nothing else can keep a broken feature running.
+2. **Individual override.** Named users get a fixed value, for example a tester.
+3. **Segment rule.** Users with a shared property, such as country, tenant or app version.
+4. **Percentage.** A stable share of the remaining users.
+5. **Default.** The value when nothing matched, normally the old behaviour.
+
+### A percentage that stays stable
+
+Choosing at random on every request would make the button appear and disappear. Calculate a bucket instead:
+
+```text
+bucket = hash(flag key + ":" + user ID) mod 10,000      // 0 to 9,999
+on if bucket < percentage × 100                         // 10% means bucket < 1,000
+```
+
+The same user and flag always give the same bucket, so no assignment needs to be stored. Every service must use the same hash function and the same text format.
+
+Suppose version 41 of the rules has the kill switch off, user `u-9` set to "on", a segment rule "country is Canada: on", 10%, and default "off". These buckets use the first eight hex digits of SHA-256:
+
+| User | Country | Bucket | At 10% | At 20% | Deciding rule |
+|---|---|---|---|---|---|
+| `u-9` | France | 2,611 | On | On | Individual override |
+| `u-24` | Canada | 7,513 | On | On | Segment |
+| `u-13` | France | 716 | On | On | Percentage |
+| `u-14` | France | 1,016 | Off | On | Default, then percentage |
+| `u-5` | France | 3,690 | Off | Off | Default |
+
+Raising 10% to 20% moves the limit from 1,000 to 2,000. It adds `u-14` and removes nobody. If the kill switch is turned on, all five users get "off".
+
+The flag key makes flags independent. For `fast-checkout`, `u-13` has bucket 5,628 and is off at 10%. With the user ID alone, the same 10% of users would receive every unfinished feature. With the key included, only about 10% × 10% = 1% of users get both.
+
+Use an ID that fits the feature. If a whole team must see the same screen, hash the team ID. An anonymous visitor ID may change after sign-in, and so may the answer. To split users into A and B groups for an experiment, give each group its own bucket range.
+
+### Evaluate locally
+
+A network call for every check would add delay and another way to fail. Each server therefore downloads the complete rule set, validates it, and replaces the old version in memory as one unit. A request reads one version from start to finish.
+
+The cost is delay. If servers check for new rules every 20 s and open pages ask again every 30 s, a kill switch can take up to about 50 s plus request time to reach every page. Choose the intervals from how fast an emergency stop must work.
+
+### When no rules have loaded
+
+Prefer the current rules, then the last valid rules saved locally, then the default written in the code. The code default must be safe, because it is what users get when everything else fails.
+
+A browser follows the same idea. It waits for the answers only for a short fixed time, then starts with its last saved answers or the defaults. The flag service must not be able to stop the page from opening. Values that arrive later can wait for the next visit, so that the screen does not change while someone is using it. An emergency "off" is the exception.
+
+### Send answers to browsers, not rules
+
+Rules can reveal customer names, tester IDs and unreleased features, and anyone can read what a browser receives. Evaluate on the server and send only the result:
+
+```json
+{ "version": 41, "flags": { "gift-wrap": true } }
+```
+
+This response depends on the user, so a CDN must not share it between users. The user can also change values in their own browser. Hiding a button is therefore not permission control: the server must still check every protected action. ### Let developers override a value
+
+A developer may want to try a flag without changing the rules for anyone. Use one fixed order in the browser, where a later source wins:
+
+1. the default in the code;
+2. the server's answer;
+3. a URL parameter such as `?gift-wrap=1`, which affects only this visit;
+4. a value saved in this browser, read only when the developer has switched on "keep my overrides".
+
+The last step needs its own switch because a forgotten saved value makes the page differ from what users see. Show a visible mark while an override is active, and allow overrides only for internal users or debugging.
+
+### Record the version, then remove the flag
+
+Record the flag key, value, deciding rule and rule version when the feature is used. You can then explain what one user saw and compare error rates for "on" and "off".
+
+Give each flag an owner and an end date. At 100%, delete the old code path and the flag, because every remaining flag adds combinations to test. Do not use flags for secrets or permissions.
+
 ## Comparing discovery and coordination services
 
 | Product or platform | Common role | Verify first |
@@ -161,6 +241,7 @@ The coordination store records ownership, not the entire payload or proof of com
 - [ ] Bounded key count, object size, write rate, and watch count.
 - [ ] Defined data-plane behavior while the control plane is unavailable.
 - [ ] Kept secrets in an appropriate dedicated store.
+- [ ] Gave feature flags a fixed rule order, stable percentages, and safe defaults.
 - [ ] Verified that the protected resource enforces fencing.
 
 [Back to this chapter's contents](../README.md)

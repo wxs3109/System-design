@@ -18,6 +18,7 @@ Work through the first five topics in order. Then choose the remaining topics ac
 | [Online and analytical data](07-online-data-and-analytical-data/README.md) | How do reports avoid interfering with transactions? |
 | [Multi-tenant data layout](08-multi-tenant-data-layout/README.md) | How does tenant scope affect keys, queries, placement and deletion? |
 | [Schema evolution and data lifecycle](09-schema-evolution-and-data-life-cycle/README.md) | How can old and new versions coexist safely? |
+| [Specialized indexes](10-specialized-indexes/README.md) | How are prefix, ranking and nearby queries answered without reading every match? |
 
 ## Data design deliverables
 
