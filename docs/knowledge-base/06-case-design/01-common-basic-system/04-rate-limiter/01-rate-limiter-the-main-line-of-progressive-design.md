@@ -237,7 +237,7 @@ flowchart TB
 CP -.Immutable Snapshot.->RLS
 ```
 
-| Component | What pressure is introduced | What is not responsible for |
+| Component | Pressure addressed | What is not responsible for |
 |---|---|---|
 | Local Protection | Instance overload and rapid peak clipping | Region precise quota |
 | Stateless RLS | Unified decision-making for multiple gateways | Save authority Counter |

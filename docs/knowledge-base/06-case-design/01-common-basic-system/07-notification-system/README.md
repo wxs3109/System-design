@@ -69,10 +69,10 @@ These numbers drive reasoning, not a product SLA.
 | Concept | Meaning |
 |---|---|
 | Notification request | What the caller submitted: tenant, category, template, variables, audience, channels, priority, idempotency key, optional send time |
-| Delivery task | One (request, user, channel) unit of work; the unit of queueing, retry and status |
+| Delivery task | One (request, user, channel) unit of work; the unit of queueing, retry and status. A push task has one send record per device, each with its own queue message, retries and result; the task is `SENT` once one device is |
 | Preference | Per user and category: allowed channels, opt-out, quiet hours, frequency cap |
 | Contact | Email address, phone number, device tokens; owned by the user profile service |
-| Attempt | One call to one provider for one task, with result and provider message ID |
+| Attempt | One call to one provider for one task (for push, one device), with result and provider message ID |
 | Final status | `SENT` (accepted by provider), `DELIVERED` / `BOUNCED` / `FAILED` (receipt), `SUPPRESSED` (preference), `EXPIRED`, `CANCELLED`, `DEAD` |
 
 ## 5. Target architecture map
@@ -81,10 +81,10 @@ These numbers drive reasoning, not a product SLA.
 flowchart TB
     Svc["Caller services"] --> API["Notification API"]
     API --> DB[("Request store and outbox")]
-    DB -->|Relay| Q[("Durable queue by priority")]
+    DB -->|Relay| Q[("Durable intake queues by priority")]
     DB -->|scheduled| Sched["Scheduler"]
     Sched --> Q
-    Q --> Fan["Fan-out workers"]
+    Q --> Fan["Fan-out workers, one pool per priority"]
     Fan --> Pref["Preference and contact lookup"]
     Fan --> TQ[("Task queues per channel x priority")]
     TQ --> Disp["Channel dispatchers"]
@@ -103,7 +103,7 @@ flowchart TB
 ## 6. Core invariants
 
 1. A request acknowledged with `202` is durably stored before the acknowledgement.
-2. Each (request, user, channel) task has a stable task ID; at most one successful provider hand-off is recorded per task within the dedup window.
+2. Each (request, user, channel) task has a stable task ID; at most one successful provider hand-off is recorded per task (per device for push) within the dedup window.
 3. Opt-out, block and authorization are evaluated as close to the provider call as possible; a retry re-evaluates them.
 4. Reserve queue, worker and provider capacity for `critical` traffic so `bulk` cannot consume its entire allocation.
 5. Every task ends in exactly one terminal status, and a task past its expiry is not sent (a 2FA code after 10 minutes is harmful, not late).

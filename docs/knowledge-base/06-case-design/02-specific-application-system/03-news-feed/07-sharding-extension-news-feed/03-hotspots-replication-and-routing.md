@@ -30,7 +30,7 @@ Many followers read the same author timeline. Cache recent entries, coalesce mis
 
 ### Hot FeedItem Users
 
-The FeedItem partition of a small number of high-profile users is more read- and write-heavy. Use time bucket, read replica and head cache; they cannot be easily separated by random salt, otherwise the home page will have to be fully fan-in every time.
+The FeedItem partition of a small number of high-profile users is more read- and write-heavy. Use a read replica and head cache, and add a time bucket only for a very large history. They cannot be easily separated by random salt, otherwise the home page will have to be fully fan-in every time.
 
 ## Replication
 

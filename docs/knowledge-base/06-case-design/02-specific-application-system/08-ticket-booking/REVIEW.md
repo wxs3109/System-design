@@ -30,7 +30,7 @@ What happens when a charge succeeds after another buyer has acquired the seat?
 | Uncontrolled holds | ~100k/s |
 | Shard capacity | ~2,000–5,000 seat updates/s |
 | Admission | ~2,000 buyers/min, ~6,000 in selection |
-| Hold | 5 min TTL, back on sale within 30 s |
+| Hold | 5 min TTL, back on sale within 30 s; ~15,000 seats held on average (3 min per hold), 25,000 at most without payment extensions |
 
 ## Known uncertainties
 

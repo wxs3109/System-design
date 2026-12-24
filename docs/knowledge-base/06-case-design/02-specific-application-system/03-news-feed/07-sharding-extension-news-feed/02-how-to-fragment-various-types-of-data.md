@@ -8,7 +8,7 @@
 | Follow | Facts | follower_id | Keep each reader’s follow intervals together |
 | Following | Derived | follower_id | Home page answer "Who do I follow" |
 | Followers | Derived | followee_id + bucket | Partition large follower lists across multiple buckets and page through each bucket during fan-out |
-| FeedItem | Derived | user_id + time bucket | Partial reading of home page, very large history bucketed by time |
+| FeedItem | Derived | user_id; add a time bucket only for a very large history | One partition answers the home page read |
 | Author Timeline | Derived | author_id + time bucket | READ Author reads by time |
 | Mode | Control plane | author_id | Check when Post is created |
 | Fan-out Job | Task | job_id | Batch progress and retries |
@@ -33,7 +33,7 @@ If the indexes disagree, use the active `follow_id` in the Follow store.
 
 ## FeedItem
 
-The unique key is still `(user_id, post_id)` and the read order is still `(rank_time DESC, post_id DESC)`. Time bucket only controls the physical partition size, Feed Query merges the same sort key across adjacent time buckets.
+The unique key is still `(user_id, post_id)` and the read order is still `(rank_time DESC, post_id DESC)`. A time bucket, if used, only controls the physical partition size, and Feed Query merges the same sort key across adjacent time buckets.
 
 The bucket is determined by the Post's rank_time, so retries of the same `(user_id, post_id)` always fall into the same bucket; otherwise the unique constraint degenerates into "unique within each bucket".
 

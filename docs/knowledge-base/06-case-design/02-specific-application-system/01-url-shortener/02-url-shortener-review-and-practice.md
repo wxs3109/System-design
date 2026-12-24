@@ -66,7 +66,7 @@ Read the [main line](01-url-shortener-the-main-line-of-progressive-design.md), c
 3. Why does the Negative Cache get a shorter TTL than the positive cache?
 4. List every layer that can still redirect a disabled link and its time bound.
 5. Why must the disable write go to the database before the cache delete?
-6. What fraction of clicks can be lost, and when?
+6. When can clicks be lost, and why does this not slow down redirects?
 7. What is the one store feature a Link Store must have for aliases?
 8. Which component would you remove first if traffic were 1,000 redirects/s?
 

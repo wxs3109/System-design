@@ -110,7 +110,7 @@ flowchart TB
 
 Check that you can do the following without notes:
 
-- Draw the final architecture from a single node in five minutes and explain what pressures are introduced for each mechanism.
+- Draw the final architecture from a single node in five minutes and explain which pressure each mechanism addresses.
 - Explain why the Cache can be lost as a whole, and what `HIT/MISS/ERROR` means.
 - Use working set, QPS and Origin Miss QPS to make a magnitude estimate.
 - Explain why sharding is based on Key, and why node changes require stable routing and batch switching.

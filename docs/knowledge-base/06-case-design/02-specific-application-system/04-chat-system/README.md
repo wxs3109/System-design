@@ -27,9 +27,9 @@ For optional topics, see [further practice](#further-practice). End-to-end encry
 |---|---|
 | Primary archetype | Realtime messaging with connection state |
 | Core invariants | An acknowledged message is durable and recoverable; within one conversation every member sees messages in the same server-assigned sequence; retries within the 24-hour deduplication window do not produce user-visible duplicates |
-| Quality-attribute priority | Realtime latency → message durability → availability |
+| Quality-attribute priority | Message durability → availability → realtime latency |
 | Traffic / data shape | 10 M concurrent long connections; peak 1 M messages/s of ~1 KB; average group Fan-out ~5; reconnection bursts after gateway or network failures |
-| Failure strategy | Presence may be stale (30 s); after disconnect the client catches up by cursor; the server never returns a durable ack before persistence |
+| Failure strategy | Presence may be stale (90 s); after disconnect the client catches up by cursor; the server never returns a durable ack before persistence |
 | Security boundaries | Device identity, conversation membership checks on send and read, message privacy, spam and malicious attachments |
 | Key patterns | WebSocket Gateway, session routing, per-conversation message log, per-conversation sequence, idempotent send, cursor catch-up, Fan-out, push notification |
 
@@ -62,7 +62,7 @@ Out of scope:
 | Latency | Online end-to-end (sender send → recipient device receives) P99 < 500 ms within a Region |
 | Durability | Ack only after the message is durable across fault domains (replicated to ≥ 2 zones) |
 | Ordering | Per conversation, by server sequence; no global ordering across conversations |
-| Presence | May be up to 30 s stale |
+| Presence | May be up to 90 s stale, counted from the last good heartbeat |
 | Reconnect | After disconnect, the client starts cursor catch-up within 10 s of reconnecting |
 | Retention | Server history 1 year → ~17 TB/day × 365 ≈ 6 PB raw, ~18 PB with 3 replicas |
 | Group size | ≤ 1,000 members in the basic design |
@@ -84,7 +84,7 @@ flowchart TD
     Dev[Devices] <-->|WebSocket| GW[Connection Gateways]
     GW --> Chat[Chat Service]
     Chat --> Seq[Per-conversation sequencer = owner of conversation shard]
-    Chat --> Log[(Message Store, partitioned by conversation)]
+    Chat --> Log[(Message Store, partitioned by conversation + time bucket)]
     Chat --> Members[(Membership Store)]
     Chat --> Fan[Fan-out workers]
     Fan --> Route[(Session Route Registry)]

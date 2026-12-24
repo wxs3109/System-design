@@ -71,7 +71,7 @@ Check post visibility, region, age and viewer permissions before granting playba
 - High bitrate transcoding fails: publish only approved, complete lower-bitrate renditions. Retry optional outputs separately.
 - Cover generation fails: use a safe default cover or extract another frame.
 - CDN failure: switch to an alternate delivery path and cap origin traffic.
-- The video is still PROCESSING: Post display processing placeholder, does not return 404 repeatedly.
+- The video is still PROCESSING: the Post cannot be published yet. The client shows the processing progress in the draft and publishes when Media is READY.
 - Original file is damaged: Media flag FAILED, client can re-upload.
 
 ## Cost Control

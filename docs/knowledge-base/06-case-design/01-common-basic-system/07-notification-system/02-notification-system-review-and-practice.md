@@ -8,9 +8,9 @@ Read the [Progressive design](01-notification-system-the-main-line-of-progressiv
 |---|---|---|
 | 0–5 | Clarify | Callers are internal services; channels email, SMS, push, in-app; three priority classes; success = provider hand-off, not device receipt; at-least-once with dedup; opt-out must be honored at send time |
 | 5–10 | Estimate | 10 B tasks/day, 115 k/s average, 500 k/s peak; at least 1.5 M task writes/s at peak; 90 TB status for 30 days; SMS cost dominates; providers are the bottleneck |
-| 10–15 | API and model | `POST` with idempotency key → `202`; request → tasks (user × channel); status enum and what each proves |
+| 10–15 | API and model | `POST` with idempotency key → `202`; request → tasks (user × channel; push adds one send record per device); status enum and what each proves |
 | 15–22 | Minimal design → queue | Synchronous send fails; accept-then-queue; outbox for the dual write |
-| 22–30 | Isolation and fan-out | Priority queues, pools and reserved provider share; staged chunked fan-out with deterministic task IDs; campaign pacing |
+| 22–30 | Isolation and fan-out | Priority queues and pools from the intake on, reserved provider share; staged chunked fan-out with deterministic task IDs; campaign pacing |
 | 30–38 | Failures | Provider 429 and outage: token bucket, backoff with jitter, breaker, failover, delay queue, expiry, DLQ; duplicates from timeouts |
 | 38–42 | Consent and status | Dispatch-time re-check, 60 s invalidation; receipts, monotonic status |
 | 42–45 | Wrap up | Trade-offs, metrics, what you would do next (multi-region, inbox) |
@@ -20,10 +20,10 @@ Draw the final diagram by minute 30 at the latest; deep dives follow the intervi
 ## 2. Follow-up questions with model answers
 
 **How do you stop a marketing campaign from delaying OTP codes?**
-Separate queues, worker pools and a reserved provider-capacity share per priority; optionally a separate provider account for OTP. One queue with a priority field still shares partitions and consumer lag.
+Separate intake queues, fan-out and dispatch pools, and a reserved provider-capacity share per priority; optionally a separate provider account for OTP. One queue with a priority field still shares partitions and consumer lag.
 
 **Can you guarantee exactly-once delivery?**
-No. A provider timeout is ambiguous. We guarantee one recorded successful hand-off per task via deterministic task IDs and a CAS lease, pass the task ID to providers that support idempotency, and choose per category whether to retry after ambiguity.
+No. A provider timeout is ambiguous. We guarantee one recorded successful hand-off per task (per device for push) via deterministic task IDs and a CAS lease, pass the task ID to providers that support idempotency, and choose per category whether to retry after ambiguity.
 
 **A user unsubscribes during a 20 M campaign. What happens?**
 Invalidate cached preferences on change. Recheck before each send and refresh or defer if the authoritative snapshot may be 60 s old. Do not restart the freshness clock on a delayed fill. Tasks already handed off cannot be recalled.
@@ -35,7 +35,7 @@ Timeouts and 5xx trip the breaker; `critical` fails over to provider B; `bulk` g
 Fan out at planning time into per-time-zone buckets, each a scheduled job for its local 9 a.m.; quiet hours handled the same way. Do not create 20 M individual timers.
 
 **How do you know APNs tokens are still valid?**
-APNs/FCM return errors for unregistered tokens; the receipt path removes them from the contact store. Sending to dead tokens wastes quota.
+APNs/FCM return an error for an unregistered token in the send response. The dispatcher marks that device's send as failed and removes the token from the contact store; the user's other devices still get theirs. Sending to dead tokens wastes quota.
 
 **Where does the status store sit and what if it is down?**
 The reporting view can lag: dispatch continues and queries are stale until the log replays. The task row is different: a dispatcher that cannot claim it must wait, or two workers could send the same task.

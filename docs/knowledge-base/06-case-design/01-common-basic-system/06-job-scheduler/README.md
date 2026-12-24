@@ -23,7 +23,7 @@ Optional: [Cron scheduling semantics](optional/optional-cron-scheduling-semantic
 |---|---|
 | Core Scenario | The user creates a one-time or recurring Job, or triggers a Job on demand; every occurrence becomes an Execution that follows the same reliable Worker path |
 | Core Guarantee | Accepted tasks will not be silently missed due to ordinary process failures; the authoritative state is restored according to At-least-once semantics |
-| Scale assumptions | 100 million active tasks, peak 100,000 triggers/second; 99% of ordinary tasks are claimed within 5 seconds after the planned time |
+| Scale assumptions | 100 million active tasks, peak 100,000 triggers/second; 99% of ordinary tasks are claimed within 5 seconds after the due time (planned time plus any allowed offset) |
 | Real-time boundary | Soft real-time, no commitment to millisecond-level precise triggering |
 | Digging deep into problems | Reliable execution; horizontal scaling while maintaining correctness |
 | Clearly not researching | DAG, resource orchestration, complete multi-tenant governance, global scheduling platform |
@@ -102,7 +102,7 @@ Publisher["Outbox Publisher"] -->|Read PENDING| DB
     Worker -->|Pull| MQ
 Worker -->|Claim, Heartbeat, Result| API
 
-Reaper["Lease Reaper"] -->|Scan expired Lease| DB
+Reaper["Lease Reaper"] -->|Scan expired Lease and stuck QUEUED| DB
 ```
 
 ## 5. Core invariants
@@ -123,7 +123,7 @@ Work must not disappear silently. Make duplicate attempts identifiable and rejec
 
 Check that you can do the following without notes:
 
-- Draw the final architecture from the minimal system in five minutes and explain what stresses are introduced into each component.
+- Draw the final architecture from the minimal system in five minutes and explain which pressure each component addresses.
 - Track the process of Job from creation through dispatch and claim to final state.
 - Explain why an outbox prevents lost publications but permits duplicates.
 - Distinguish between Job, Execution, Attempt and Lease.

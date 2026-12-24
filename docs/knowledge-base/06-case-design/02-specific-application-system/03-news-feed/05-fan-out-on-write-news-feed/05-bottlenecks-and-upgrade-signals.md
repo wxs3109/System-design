@@ -9,7 +9,7 @@
 
 ## New problems brought by Celebrity Account
 
-The average author has 500 followers, and one Post generates about 500 FeedItems. Celebrity Account has 100 million followers, and one Post generates about 100 million writes.
+The average author has 200 followers, and one Post generates about 200 FeedItems. Celebrity Account has 100 million followers, and one Post generates about 100 million writes.
 
 This results in:
 

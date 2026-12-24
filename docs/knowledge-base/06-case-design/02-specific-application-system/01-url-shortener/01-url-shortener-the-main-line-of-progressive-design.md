@@ -207,7 +207,7 @@ The redirect path never calls the safety service synchronously: it only reads `s
 | One Link Store shard primary down | Creates for new codes on that shard fail briefly; redirects continue from replicas and caches | Failover; resume the original reservation after failover |
 | ID allocator down | No new blocks; instances keep using remaining IDs (100,000 per instance ≈ minutes of headroom) | Restore allocator; alert at block-low watermark |
 | Event log down | Click counts gap; redirects unaffected | Bounded buffer, then drop with a metric |
-| Region down | Redirects served from CDN for cached codes only; creates fail | [Parking Lot](PARKING-LOT.md#2-multi-region-reads-and-writes): read replicas in a second Region |
+| Region down | Redirects served from CDN for cached codes only, and only for their remaining lifetime (at most 60 s); after that they fail too. Creates fail | [Parking Lot](PARKING-LOT.md#2-multi-region-reads-and-writes): read replicas in a second Region |
 
 Recovery and failover background: [Replication, failover and disaster recovery](../../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/03-replication-failover-and-disaster-recovery.md).
 

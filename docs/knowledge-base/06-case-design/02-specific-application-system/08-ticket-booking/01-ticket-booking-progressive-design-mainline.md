@@ -13,13 +13,13 @@ Clarify first:
 
 | Quantity | Calculation | Result | Decision it forces |
 |---|---|---|---|
-| Normal traffic | Assume 10M daily visitors × 10 reads/day and 100 reads per booking write | ~1,160 reads/s and ~12 writes/s on average | Cache browsing independently; these averages cannot size an on-sale burst |
+| Normal traffic | Assume 10M daily visitors × 10 reads/day and 100 reads per booking write | ~1,160 reads/s and ~12 writes/s on average (≈ 200 orders/min at 3–4 writes each); ~5,000 reads/s at the normal daily peak | Cache browsing independently; these averages cannot size an on-sale burst |
 | Demand vs supply | 2M arrivals, 50k seats, ~2.5 seats/order | ~20,000 orders can succeed; ~99% of arrivals will not get tickets | Fairness and honest "sold out" matter more than raw throughput; most traffic must be turned away cheaply |
 | Reads | 2M users refreshing seat map every few seconds | ~1M QPS on one event | Availability must come from a cache / read model and CDN; the inventory DB cannot serve it |
 | Uncontrolled holds | Everyone clicks at T+0 | ~100k hold attempts/s, mostly on the best few thousand seats | Contention, not throughput, is the problem; admission control is required |
 | Core write capacity | One event's inventory on one shard; a conditional update ~1–2 ms, a few thousand/s per shard | ~2,000–5,000 seat updates/s | Admit buyers at a rate the shard sustains with headroom |
-| Admission | 2,000 buyers/min × 3 min in selection | About 6,000 concurrent buyers; 20,000 orders in 10–20 min at 50–100% conversion | Two million arrivals would take 1,000 minutes to admit. Stop admission on sellout and notify the remaining queue. |
-| Holds pending | ~6,000 active holds × 2.5 seats | ~15,000 seats held at once | Hold expiry must return seats quickly (30 s) or the show looks sold out while seats are idle |
+| Admission | 2,000 buyers/min × 3 min choosing seats | About 6,000 concurrent buyers; 20,000 orders in 10–20 min at 50–100% conversion | Two million arrivals would take 1,000 minutes to admit. Stop admission on sellout and notify the remaining queue. |
+| Holds pending | 2,000 holds/min × 2.5 seats = 5,000 seats/min; a hold lasts 3 min on average (assumed) and at most 5 min (TTL, without a payment extension) | ~15,000 seats held at once on average; 25,000 is the upper bound | Hold expiry must return seats quickly (30 s) or the show looks sold out while seats are idle |
 
 Key insight to say aloud: the inventory core handles only thousands of writes/s per event; the design's job is to make sure only that much reaches it. Note that 2,000 admissions/min is only ~35 buyers/s, i.e. ~100–200 seat writes/s including retries on taken seats, far below the shard ceiling. The rate is set by how fast the seats can usefully be sold (20,000 orders in 10–20 min) and by keeping hold contention low, not by raw write capacity; that headroom is what lets a failover or retry burst be absorbed.
 
@@ -98,7 +98,7 @@ Guarantee: invariant 1 and 2 hold even with retries and many service instances, 
 
 Why TTL, not "until the user leaves": you cannot detect leaving; abandoned carts are the majority on hot sales.
 
-Cost: a 5-minute TTL locks ~15,000 seats at peak that may never sell; shorter TTL frees them faster but fails slow payers. TTL is a business knob, not a technical one.
+Cost: with a 5-minute TTL, ~15,000 seats are held at once if a hold lasts 3 minutes on average, and up to 25,000 if every hold runs to the TTL. Some of them never sell; shorter TTL frees them faster but fails slow payers. TTL is a business knob, not a technical one.
 
 ## 7. Pressure: payment is remote, slow and sometimes unknown
 
@@ -111,23 +111,25 @@ Cost: a 5-minute TTL locks ~15,000 seats at peak that may never sell; shorter TT
 
 ### Mechanism: order state machine with idempotency and reconciliation
 
-The diagram shows **immediate capture**: `Paid` proves a charge, not ownership. The authorize-first variant below avoids most refunds.
+The diagram shows the recommended **authorize first** flow: the card is charged (captured) only after all seats are secured. The other option is to **charge first** (immediate capture). Then a successful charge does not prove seat ownership: if the seats cannot be secured, the order must go through `RefundPending` to `Refunded`. Authorize first avoids most refunds.
 
 ```mermaid
 stateDiagram-v2
     [*] --> PendingPayment: CreateOrder from valid hold
     PendingPayment --> PaymentInFlight: Pay(idempotency key)
-    PaymentInFlight --> Paid: provider success
+    PaymentInFlight --> Authorized: provider authorizes
     PaymentInFlight --> PaymentFailed: provider declined
     PaymentInFlight --> PaymentUnknown: timeout / crash
-    PaymentUnknown --> Paid: query or webhook says success
-    PaymentUnknown --> PaymentFailed: query says no charge
+    PaymentUnknown --> Authorized: query or webhook says authorized
+    PaymentUnknown --> PaymentFailed: query says not authorized
     PaymentFailed --> PendingPayment: retry within hold
     PaymentFailed --> Expired: hold expired
     PendingPayment --> Expired: hold TTL passed
-    Paid --> Confirmed: all seats secured conditionally
-    Paid --> RefundPending: cannot secure all seats
-    RefundPending --> Refunded
+    Authorized --> Capturing: all seats SOLD conditionally
+    Authorized --> Expired: cannot secure all seats, void authorization
+    Capturing --> Capturing: timeout, query the same capture
+    Capturing --> Confirmed: capture succeeds
+    Capturing --> Expired: capture fails for certain, release seats
     Confirmed --> Issued: tickets generated
     Issued --> Cancelled: refund policy
 ```

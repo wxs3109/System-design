@@ -231,7 +231,7 @@ flowchart TB
     CP -.ownership generation.-> PN
 ```
 
-| Mechanism | What pressure is introduced | What is not responsible for |
+| Mechanism | Pressure addressed | What is not responsible for |
 |---|---|---|
 | In-memory Node | Repeated read latency and Origin cost | Saving business facts |
 | TTL + Eviction | Freshness and limited memory | Guarantee Entry survives to TTL |

@@ -11,7 +11,7 @@ Can the metadata authorize a read before its blob exists, or after the paste exp
 | Pressure | Mechanism |
 |---|---|
 | 60 TB/year of blobs bloat the database | Metadata / content separation + object storage |
-| Two stores, one logical version | Write ordering: blob first, metadata commits visibility |
+| Two stores, one logical version | Write ordering: `PENDING` metadata, then the blob, then `ACTIVE` makes it visible |
 | Reads at 10 k/s and viral pastes | Cache metadata, CDN only for PUBLIC |
 | Private and unlisted access | Check private ACLs, randomize unlisted IDs and avoid shared caching |
 | Expiry, delete, take-down within 5 min | Read-time check + sweeper + purge |

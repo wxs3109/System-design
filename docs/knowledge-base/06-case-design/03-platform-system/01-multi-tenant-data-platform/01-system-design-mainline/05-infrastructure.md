@@ -41,7 +41,7 @@ Proxying every multi-gigabyte transfer through the control plane would consume t
 
 ## Scaling metadata, queues and storage
 
-- **Metadata:** Start with `hash(tenant_id, workspace_id)`. Keep most Workspace transactions local while distributing a large tenant's Workspaces across shards.
+- **Metadata:** Start with `hash(tenant_id, workspace_id)`. Keep most Workspace transactions local while distributing a large tenant's Workspaces across shards. A route such as `GET /items/{itemId}` does not name the Workspace, so keep a small lookup table `ItemLocation(tenant_id, item_id) → workspace_id`, sharded by `hash(tenant_id, item_id)`. The catalog takes the tenant from the caller's token, reads the lookup and then goes to the Workspace shard.
 - **Queues:** Partition by tenant, Capacity, Workload and priority. Enforce fair scheduling as well as partitioning so a busy queue cannot take every worker.
 - **Data:** Shard and replicate storage independently of API request volume. Return authorized locations or handles, not the entire dataset.
 

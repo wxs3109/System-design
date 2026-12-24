@@ -55,7 +55,7 @@ Out of scope:
 | Item | Assumption |
 |---|---|
 | Catalog | ~100,000 events on sale at once, venues up to 80,000 seats |
-| Normal load | ~5,000 reads/s, ~200 orders/min |
+| Normal load | ~1,200 reads/s on average, ~5,000 reads/s at the daily peak; ~200 orders/min on average |
 | Hot on-sale | 2,000,000 users arrive within minutes for one 50,000-seat stadium show; seat-map and availability reads peak at 1,000,000 QPS; hold attempts would be ~100,000/s without control |
 | Admission | The waiting room admits ~2,000 buyers/minute into seat selection for that event (tunable) |
 | Hold | TTL 5 minutes (example); expired seats return to sale within 30 s |
@@ -72,7 +72,7 @@ Hold(event, seats[] | qty, idempotency_key)
 CreateOrder(hold_id, idempotency_key)
   → order_id (PENDING_PAYMENT)
 Pay(order_id, payment_token, idempotency_key)
-  → PAID | PAYMENT_PENDING | FAILED
+  → CONFIRMED | PAYMENT_PENDING | FAILED
 GetOrder(order_id)
   → state, tickets[] when ISSUED
 ```

@@ -79,7 +79,7 @@ Writes include `follow_id`, `rank_time`, `inserted_at`, and `mode_version`.
 
 For each batch, the worker proceeds in this order:
 
-1. For each new candidate, write the FeedItem, advance `feed_version` and record `FeedChanged` in the outbox in one local transaction. A duplicate neither advances the version nor creates another event.
+1. For each new candidate, write the FeedItem, advance `feed_version` and record `FeedChanged` in the outbox in one local transaction. All three are in the user's own partition ([layout](03-list-of-roles-components-and-data.md#where-to-put-the-persistent-version)). A duplicate neither advances the version nor creates another event.
 2. Update batch progress only after the writes are durable.
 3. Acknowledge the queue message last.
 

@@ -29,7 +29,7 @@ How can a device resume a large upload without losing an offline edit on another
 | Commits | 2B/day, ~23k/s avg, ~70k/s peak |
 | Upload | ~2 PB/day ≈ 23 GB/s |
 | Stored | ~1 EB logical |
-| Metadata | ~1.5T file rows, ~4.5T with versions |
+| Metadata | ~300B file rows, ~360B with 30 days of versions ≈ 36 TB before inactive users, indexes and logs |
 | Connections | ~100M concurrent, ~1,000 notification nodes |
 | Block size | 4 MB fixed (basic); CDC average ~4 MB in optional |
 | Retention | Trash and versions 30 days; journal 90 days; signed URL ≤ 15 min |

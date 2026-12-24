@@ -14,7 +14,7 @@ GET /raw/{id}          → 200 text/plain
 DELETE /pastes/{id}    → 204
 ```
 
-- `201` means the content and its metadata are durable (RPO < 1 min covers replica lag of the metadata store, not loss of an acknowledged write in the primary's quorum).
+- `201` means the content and its metadata are durable. A normal failover inside the metadata store's quorum loses no acknowledged write. RPO < 1 min applies only to disaster recovery from an asynchronous copy.
 - For `PRIVATE` pastes, unauthorized readers get `404`, not `403`, so existence is not leaked.
 - A read never returns content whose metadata is deleted, expired or not visible to the caller — at the time the metadata was checked, which may be up to 5 min ago for public cached content.
 
@@ -163,7 +163,7 @@ With `encrypted=true`, the client encrypts before upload and puts the key in the
 | Failure | Visible result | Recovery |
 |---|---|---|
 | Object storage slow / unavailable | Creates fail with 503; reads of uncached content fail; cached small pastes still served | Retry with backoff; the `PENDING` cleaner removes leftovers |
-| Metadata store primary down | Creates fail; reads continue from cache and replicas; private reads that cannot authorize fail-closed | Failover; RPO < 1 min from replication |
+| Metadata store primary down | Creates fail; reads continue from cache and replicas; private reads that cannot authorize fail-closed | Failover to another quorum member; no acknowledged write is lost. Only disaster recovery from the asynchronous copy can lose up to 1 min of writes |
 | Auth service down | Public and unlisted reads continue; private reads return 503 | Bulkhead the auth dependency so it cannot slow public reads |
 | Sweeper stopped | Expired pastes still return 404 (read-time check); storage grows | Alert on sweeper lag |
 | CDN purge fails | Public deleted content may be served until max-age (≤ 5 min) | The remaining freshness budget enforces the bound without a purge |

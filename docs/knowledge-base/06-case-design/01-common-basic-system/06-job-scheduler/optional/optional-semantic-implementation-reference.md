@@ -8,10 +8,10 @@ These SQL examples use data-modifying common table expressions. Assume unique ex
 BEGIN;
 WITH queued AS (
     UPDATE executions
-    SET status = 'QUEUED'
+    SET status = 'QUEUED', queued_at = CURRENT_TIMESTAMP
     WHERE execution_id = :execution_id
       AND status = 'SCHEDULED'
-      AND scheduled_at <= CURRENT_TIMESTAMP
+      AND due_at <= CURRENT_TIMESTAMP
     RETURNING execution_id
 )
 INSERT INTO execution_outbox(message_id, execution_id, status)
@@ -71,12 +71,12 @@ A downstream receiver can reject older attempt numbers after seeing a higher one
 ## 4. Keyset Pagination
 
 ```sql
-SELECT execution_id, scheduled_at
+SELECT execution_id, due_at
 FROM executions
 WHERE status = 'SCHEDULED'
-  AND scheduled_at <= :cutoff
-  AND (scheduled_at, execution_id) > (:last_time, :last_id)
-ORDER BY scheduled_at, execution_id
+  AND due_at <= :cutoff
+  AND (due_at, execution_id) > (:last_time, :last_id)
+ORDER BY due_at, execution_id
 LIMIT :batch_size;
 ```
 

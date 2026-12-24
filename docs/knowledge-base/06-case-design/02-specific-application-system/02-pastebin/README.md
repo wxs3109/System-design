@@ -59,7 +59,7 @@ Out of scope:
 | Storage growth | 3 billion pastes/year × 20 KB ≈ 60 TB/year of content; metadata ~300 B each → ~1 TB/year |
 | Retention | ~70 % of pastes carry an expiry ≤ 1 month; the rest are kept → long-term growth ~20 TB/year of content |
 | Read latency | Public read P99 < 200 ms end to end; metadata lookup P99 < 20 ms |
-| Durability | Confirmed content: RPO < 1 min, RTO < 1 h; object-store durability is the content source of truth |
+| Durability | Normal failover inside the quorum: no acknowledged paste is lost. Disaster recovery from an asynchronous copy: RPO < 1 min, RTO < 1 h; object-store durability is the content source of truth |
 | Deletion | Expired, deleted or taken-down content disappears from all read paths within 5 min |
 | Privacy | Private reads fail-closed: if the authorization check cannot run, return an error, never the content |
 
@@ -101,7 +101,7 @@ What justifies each part of the design?
 | Pressure | Mechanism |
 |---|---|
 | 60 TB/year of blobs bloat the database | Metadata / content separation + object storage |
-| Two stores, one logical version | Write ordering: blob first, metadata commits visibility |
+| Two stores, one logical version | Write ordering: `PENDING` metadata, then the blob, then `ACTIVE` makes it visible |
 | Reads at 10 k/s and viral pastes | Cache metadata, CDN only for PUBLIC |
 | Private and unlisted access | Check private ACLs, randomize unlisted IDs and avoid shared caching |
 | Expiry, delete, take-down within 5 min | Read-time check + sweeper + purge |

@@ -286,12 +286,12 @@ Factual data requires correctness, idempotent constraints, and outbox atomic com
 
 ## 6. Derived indexes
 
-Derived indexes emphasize high-throughput reading and writing by partition key and time sorting. The reference implementation uses Cassandra, ScyllaDB, DynamoDB, or Bigtable.
+Derived indexes emphasize high-throughput reading and writing by partition key and time sorting. The reference implementation uses Cassandra, ScyllaDB or DynamoDB, because they can commit several rows of one partition together under a condition. Bigtable commits atomically only within one row, so it does not fit the FeedItem layout below.
 
 | Database | Type | Partition key | Sort / clustering key | Value |
 |---|---|---|---|---|
 | Author Timeline Store | Wide Column/KV | `author_id` | `rank_time DESC, post_id DESC` | mode, mode_version |
-| FeedItem Store | Wide column/KV | `user_id`, add time bucket if necessary | `rank_time DESC, post_id DESC` | author_id, follow_id, inserted_at, mode_version |
+| FeedItem Store | Wide column/KV | `user_id` | `rank_time DESC, post_id DESC` | author_id, follow_id, inserted_at, mode_version |
 | Following Index | Wide Column/KV | `follower_id` | `followee_id` | follow_id, followed_at |
 | Followers Index | Wide-column or key-value store | `followee_id` and bucket for large lists | `follower_id` | follow_id, followed_at |
 | Fan-out Job Store | Distributed SQL or persistent KV | `job_id` | `batch_id` | Target shards, status, retries |
@@ -306,6 +306,18 @@ Version metadata should be placed in the same logical partition as the correspon
 | `timeline_version(Alice)` | Alice's Author Timeline partition metadata |
 | `follow_version(Bob)` | Bob's Follow Store partition; the Following index tracks the version it has applied |
 | `post_version(post-123)` | Post Store |
+
+For FeedItem the atomic update is required, so one user's partition (`user_id`) holds three kinds of rows:
+
+| Row | Content |
+|---|---|
+| Version | `feed_version` |
+| Candidate, one per FeedItem | The FeedItem fields, sorted by `rank_time, post_id` |
+| Event, one per version | The `FeedChanged` outbox record; the relay reads it from the store's change stream, and it expires by TTL |
+
+The worker commits the new candidate, the next `feed_version` and the event in one conditional write: a lightweight-transaction batch in Cassandra or ScyllaDB, a transaction in DynamoDB. The condition is that the candidate does not exist and `feed_version` has not changed since it was read. A retry finds the candidate and changes nothing. This costs more than a plain write.
+
+A time bucket in the partition key would put candidates and `feed_version` in different partitions. It is not needed here: with 30-day retention, an average user has about 20 × 30 = 600 candidates, or about 40 KB. If a very large history is bucketed later, use a store that can commit across partitions, such as DynamoDB transactions or distributed SQL.
 
 The Version Cache in Redis is just a fast copy of these persistent versions.
 

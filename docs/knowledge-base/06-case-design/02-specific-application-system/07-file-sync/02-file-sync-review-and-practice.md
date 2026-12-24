@@ -13,7 +13,7 @@ Read the [Progressive Design Mainline](01-file-sync-progressive-design-mainline.
 | Minute | What to do | Key points to say |
 |---|---|---|
 | 0–5 | Clarify | Sync across devices with offline edits; file-level conflict unit; files to 100 GB; sharing and revocation; out: co-editing, E2EE |
-| 5–10 | Estimates | 100M DAU, 23k commits/s avg (70k peak), ~2 PB/day uploads, ~100M concurrent connections, metadata ~4.5T rows |
+| 5–10 | Estimates | 100M DAU, 23k commits/s avg (70k peak), ~2 PB/day uploads, ~100M concurrent connections, metadata ~360B rows ≈ 36 TB before indexes and logs |
 | 10–15 | API and model | Namespace, file_id, rev, block list, journal, cursor; `CommitFile` with `base_rev`; `NEED_BLOCKS` |
 | 15–20 | Minimal design and why it breaks | Whole-file upload + polling; four failures |
 | 20–27 | Content path | Chunk + hash, signed URLs direct to object store, commit after blocks, resumable, dedup scope |
@@ -34,7 +34,7 @@ It silently discards an accepted edit, which violates the primary invariant, and
 Commits are idempotent: a retry with the same (namespace, path, base_rev, content hash) returns the original `new_rev` instead of `CONFLICT`. That makes timeouts safe.
 
 **Q: How does a device that was offline for a month catch up?**
-It pages `ListChanges` from its cursor. If the cursor is past journal retention, the server returns `CURSOR_RESET`; the device lists the namespace and reconciles by file_id and rev, creating conflict copies for any local edits whose base no longer matches.
+It pages `ListChanges` from its cursor. If the cursor is past journal retention, the server returns `CURSOR_RESET` with the current journal position; the device lists the namespace, reads `ListChanges` from that position to catch changes made during the listing, and reconciles by file_id and rev, creating conflict copies for any local edits whose base no longer matches.
 
 **Q: An attacker knows the SHA-256 of a file someone else uploaded. Can they get it?**
 Not if the commit's block-existence check is scoped to the caller's namespace (or to blocks they just uploaded). An unscoped check would turn a hash into a capability: commit the hash list, then download.

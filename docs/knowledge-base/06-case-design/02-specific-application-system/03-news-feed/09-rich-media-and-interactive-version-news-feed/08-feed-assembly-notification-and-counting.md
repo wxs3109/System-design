@@ -2,7 +2,7 @@
 
 ## FeedItem does not copy media
 
-As in version 08, each FeedItem keeps the post and author IDs, `follow_id`, ordering and distribution metadata. Fetch media URLs, counts and author profiles separately rather than copying them into millions of FeedItems:
+As in version 08, each FeedItem keeps the post and author IDs, `follow_id`, ordering and distribution metadata. A repost candidate also keeps `reason` and `actor_id`; its `rank_time` is the repost time and its `follow_id` is the reader's follow of the reposter ([repost rules](07-replies-threads-forwards-and-quotes.md#repost)). Fetch media URLs, counts and author profiles separately rather than copying them into millions of FeedItems:
 
 - Video status and thumbnail will change;
 - Count high-frequency changes;

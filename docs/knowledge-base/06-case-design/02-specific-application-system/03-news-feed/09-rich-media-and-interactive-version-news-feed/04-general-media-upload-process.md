@@ -42,7 +42,7 @@ flowchart LR
   n0 --> n1 --> n2 --> n3
 ```
 
-The server detects the actual media type, verifies size and checksum, performs malicious file scanning, content security detection and transcoding. Only Media that is `status = READY` and allowed by the audit policy can be bound to a public Post.
+The server detects the actual media type, verifies size and checksum, performs malicious file scanning, content security detection and transcoding. Only Media that is `status = READY` and allowed by the audit policy can be bound to a Post.
 
 ## Referencing media in a post
 
@@ -59,7 +59,7 @@ Client call:
 Post Service must verify:
 
 - Media belongs to the current user;
-- Media is READY; a processing placeholder, if supported, must not expose unfinished media;
+- Media is READY. A Post with media that is still processing is rejected, so a published Post never needs a processing placeholder;
 - The type, quantity and combination comply with the rules;
 - Media has not been bound to other Posts that do not allow reuse;
 - moderation_state allows publishing.
