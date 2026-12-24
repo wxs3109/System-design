@@ -10,7 +10,7 @@ Per idle WebSocket: kernel socket buffers, TLS session state and per-connection 
 
 - Client → gateway ping every ~30 s keeps NAT mappings alive and detects dead connections.
 - Gateway → registry and presence refresh in batches (one write per gateway per few seconds listing its devices), not one write per heartbeat.
-- A connection with no heartbeat for ~2 intervals is closed; the device route expires by TTL.
+- A connection with no heartbeat for ~2 intervals (60 s) is closed. If the gateway itself has failed, the device route and the presence entry expire by TTL, 90 s after the last good heartbeat. So presence is at most 90 s stale.
 
 ## 3. Reconnect storms
 
@@ -20,7 +20,7 @@ A gateway crash, a load-balancer failover or a mobile network outage makes many 
 |---|---|
 | Exponential backoff with full jitter on the client | Spreads 50 k reconnects over ~10 s instead of one second |
 | Connection admission rate limit per gateway | Protects TLS CPU; excess clients get a retry-after |
-| Cheap SYNC (inbox version first, then only changed conversations) | Reconnect cost is proportional to what changed, not to the number of conversations |
+| Cheap SYNC (send one per-user `inbox_version`, get only the changed conversations) | Reconnect cost is proportional to what changed, not to the number of conversations |
 | Server-initiated drain with spread reconnect hints | Deploys never cause a storm |
 
 The README's "catch-up within 10 s" is the target of this combination: reconnect admitted within a few seconds, SYNC started immediately after.

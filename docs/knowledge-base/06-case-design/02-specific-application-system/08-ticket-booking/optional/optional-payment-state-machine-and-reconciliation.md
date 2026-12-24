@@ -28,7 +28,7 @@ Webhooks must be authenticated (provider signature) before they change state.
 
 ## 3. Reconciliation
 
-- Near-real-time: a poller for orders in `PaymentInFlight`/`PaymentUnknown` older than N seconds.
+- Near-real-time: a poller for orders in `PaymentInFlight`, `PaymentUnknown`, `Authorized` or `Capturing` for more than N seconds.
 - Daily: match provider settlement files against orders by key and amount. Classes of mismatch: captured but not confirmed (refund or confirm), confirmed but not captured (capture or cancel), amount mismatch (investigate).
 - Every mismatch is a ticket with an owner; the metric "captured without outcome after 1 hour" must be zero.
 

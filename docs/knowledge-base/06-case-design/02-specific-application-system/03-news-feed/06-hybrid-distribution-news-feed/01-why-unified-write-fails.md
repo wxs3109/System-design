@@ -2,7 +2,7 @@
 
 ## Write amplification with uniform fan-out
 
-A post by an average author with 500 followers generates about 500 FeedItems. A post by a celebrity with 100 million followers may generate 100 million logical writes.
+A post by an average author with 200 followers generates about 200 FeedItems. A post by a celebrity with 100 million followers may generate 100 million logical writes.
 
 A small number of authors then dominate:
 

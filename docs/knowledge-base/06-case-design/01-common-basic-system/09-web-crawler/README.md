@@ -36,7 +36,7 @@ Core functions:
 - Accept seed URLs and discovered URLs; canonicalize them.
 - Schedule fetches by priority and recrawl policy while obeying `robots.txt` and per-host limits.
 - Fetch over HTTP(S) with DNS resolution, redirects, timeouts and size limits.
-- Store raw responses and metadata; extract text and links from HTML; publish "page fetched" events to downstream consumers.
+- Store raw responses and metadata; extract text and links from HTML; publish "page fetched" events to downstream consumers when content or status is new or changed.
 - Detect duplicate URLs and near-duplicate content; recrawl pages based on change rate and importance.
 
 Out of scope:

@@ -38,7 +38,7 @@ Each post in a batch has its own `post_id`. Define what happens on failure: eith
 Repost is a relation:
 
 ```text
-Repost(user_id, post_id, created_at)
+Repost(user_id, post_id, created_at, distribution_mode, mode_version)
 unique(user_id, post_id)
 ```
 
@@ -49,7 +49,16 @@ A repost does not copy the original post. Consumers of `RepostCreated`:
 - Distribute the original post as a candidate to the reposter's followers;
 - Update search and analytics.
 
-FeedItem needs to record `reason = REPOST` and `actor_id` to display "Carol reposted". The same viewer may receive the same Post through the original author and multiple Reposters. Feed Query must remove duplicates by post_id and select the display reason.
+FeedItem needs to record `reason = REPOST` and `actor_id` (the reposter) to display "Carol reposted". Rules for a repost candidate:
+
+- **Sort time:** `rank_time` is the repost time (`Repost.created_at`), not the publishing time of the original Post. The candidate from the original author keeps the publishing time.
+- **Who receives it:** readers who follow the reposter. `follow_id` is the reader's follow of the reposter, and `followed_at <= rank_time` must hold. The reader does not need to follow the original author. After the reader unfollows Carol, the candidate from Carol is no longer valid.
+- **Checks before display:** the repost still exists, the original Post is not deleted, and the reader is allowed to see it.
+- **Unique key:** `(user_id, post_id, reason, actor_id)`. The same viewer may receive the same Post through the original author and multiple reposters, and each of these candidates depends on a different follow. So the FeedItem sort key, the Feed Head member and the `follow_id` hash key of the previous version now also include `reason` and `actor_id`. The Author Timeline key also includes `reason`, because an author can repost their own post.
+
+The reposter's own `distribution_mode`, recorded on the Repost when it is created, decides the path: WRITE creates FeedItems for the reposter's followers, READ adds an entry to the reposter's Author Timeline.
+
+Feed Query shows a Post only once. After the checks, keep the valid candidate with the newest `rank_time` inside the snapshot, take the display reason from it and skip the others. Apply the same rule on later pages: skip a candidate if the same Post already had a newer valid candidate.
 
 ## Quote Post
 

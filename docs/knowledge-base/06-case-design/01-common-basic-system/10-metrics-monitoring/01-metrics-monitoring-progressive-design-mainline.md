@@ -56,7 +56,7 @@ Start with targets × series per target ÷ collection interval. For example, 500
 | Head memory | ~5 KB per in-memory series (labels, index postings, open chunk) × 200M × 3 | ~3 TB RAM | **Memory per series, not samples/s, sizes the ingester fleet**: ~60 ingesters at ~50 GB usable each |
 | Raw storage | ~1.5 B/sample with delta-of-delta + XOR compression × 10M × 86,400 | ~1.3 TB/day, ~19 TB for 15 days (one copy after dedup) | Local disk cannot keep 15 days cheaply per replica; flush to object storage |
 | Rollup storage | 200M series × 288 points/day × ~10 B (min, max, sum, count, last) | ~0.6 TB/day, ~230 TB for 13 months | Rollups mainly buy **query speed** (20× fewer points), not dramatic storage savings; object storage makes 230 TB affordable |
-| Dashboard query | 30-day panel over 10,000 series at 15 s = 10,000 × 172,800 | ~1.7 billion raw samples | Must read 5-minute rollups (~86M points) or it never meets 2 s |
+| Dashboard query | 30-day panel over 10,000 series at 15 s = 10,000 × 172,800 | ~1.7 billion raw samples | Read 5-minute rollups instead (~86M points, 20× fewer). The 2 s target covers only last-hour dashboards; agree a separate target for 30-day panels |
 | Alert load | 200,000 rules / 15 s evaluation interval | ~13,000 evaluations/s, each touching recent data only | Rule evaluation can query ingesters directly; it must not wait behind dashboard scans |
 
 Compression numbers are typical of Gorilla-style encoding; see [Storage Encoding and Downsampling](optional/optional-storage-encoding-and-downsampling.md). They are estimates for elimination, not a benchmark.
@@ -273,6 +273,6 @@ General patterns: [Failure Model, Timeout and Overload Protection](../../../02-c
 | Retention | Raw 15 d, 5-minute rollups 13 mo | Keeping raw 13 mo would be ~510 TB (26× the 15-day raw tier, ~2× raw + rollups) and makes long-range queries read 20× more points |
 | Alerting | Separate evaluation path, duplicate-tolerant HA manager | Shared query path risks silence during incidents |
 
-Stop here when: one region holds the load, tenants are isolated, dashboards meet 2 s, alerts meet 30 s and an outside signal watches the platform. Global query views, logs/traces correlation and streaming pre-aggregation are reopened only on real signals listed in the [Parking Lot](PARKING-LOT.md).
+Stop here when: one region holds the load, tenants are isolated, last-hour dashboards meet 2 s, alerts meet 30 s and an outside signal watches the platform. Global query views, logs/traces correlation and streaming pre-aggregation are reopened only on real signals listed in the [Parking Lot](PARKING-LOT.md).
 
 Validation signals to state in an interview: end-to-end freshness from the synthetic probe, discarded-sample rate by reason and tenant, ingester memory per series, query P99 by range bucket, alert evaluation lag, dead-man heartbeat age.

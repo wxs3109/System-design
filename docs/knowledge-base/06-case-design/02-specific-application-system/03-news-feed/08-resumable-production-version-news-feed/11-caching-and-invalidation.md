@@ -56,7 +56,7 @@ The cache can be warmed up after a new Post is committed, but a cache write fail
 
 You can use Redis Sorted Set or ordered list:
 
-- Member: `post_id`;
+- Member: `post_id`. Redis orders members with equal scores as strings, so use fixed-length IDs (for example, padded with leading zeros). Then the string order is the same as the `post_id` order in the sort key;
 - Score: `rank_time`;
 - Head metadata: `feed_version`;
 - Per-candidate metadata: `follow_id`, for example in a companion hash keyed by `post_id` for the same feed version.

@@ -50,7 +50,7 @@ Copy these prompts into your notes. For each one, explain what breaks, the small
 
 Choose a boundary question: The Store has deducted but the response is lost. Why is it possible to consume again after retrying? Why doesn't strongly consistent storage itself provide request idempotence?
 
-Passing criteria: There is only one authoritative atomic sequence for the same Key; Local `ALLOW` cannot bypass Shared Decision. The optional questions only identify boundaries and do not deploy the duplicate removal system.
+Passing criteria: There is only one authoritative atomic sequence for the same Key; Local `ALLOW` cannot bypass Shared Decision. Growing from 2 to 10 instances raises the fleet limit from 200 to 1,000 req/s and the burst from 400 to 2,000 requests. The optional questions only identify boundaries and do not deploy the duplicate removal system.
 
 ## 5. Capacity, Sharding and Hot Key
 

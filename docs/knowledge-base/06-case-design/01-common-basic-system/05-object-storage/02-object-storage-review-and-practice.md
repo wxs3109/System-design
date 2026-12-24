@@ -78,7 +78,7 @@ Passing criteria: A single Key version/Tombstone is in a Metadata consistency do
 2. Three replicas are all in the same rack. What can and cannot resist?
 3. Under what conditions can PUT publish the manifest? Why might PUT be rejected when the dependency is unavailable?
 4. Compare the capacity, normal read, degraded read, write and repair of three replicas and $(k+m)$ EC.
-5. Why doesn’t $m=4$ automatically equal “four AZs to lose”? How should $(8+4)$ be placed to resist complete failure of any one of the three AZs?
+5. Why doesn’t $m=4$ automatically equal “four AZs to lose”? How should $(8+4)$ be placed to resist complete failure of any one of the three AZs? How many spare fragments are left afterwards?
 6. Why can old and new Fragments coexist in Layout Migration, but Manifest can only point to a complete Generation?
 7. When is small Object more suitable for Replica/Packing rather than direct EC?
 

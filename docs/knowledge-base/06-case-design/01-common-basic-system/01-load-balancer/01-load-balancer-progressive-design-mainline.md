@@ -259,7 +259,7 @@ flowchart TB
     DN -.local health.-> Pool
 ```
 
-| Mechanism | What pressure is introduced | What is not responsible for |
+| Mechanism | Pressure addressed | What is not responsible for |
 |---|---|---|
 | L7 Reverse Proxy | Stable entry and request-level routing | Business success and data persistence |
 | Membership + Health | Instance changes and failures | Predicting that the next request will be successful |

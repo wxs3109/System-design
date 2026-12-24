@@ -46,12 +46,14 @@ When the job is submitted but the response is lost, the client retries. The crea
 Use a time index in the relational database to find due executions:
 
 ```sql
-SELECT execution_id, scheduled_at
+SELECT execution_id, due_at
 FROM executions
-WHERE status = 'SCHEDULED' AND scheduled_at <= CURRENT_TIMESTAMP
-ORDER BY scheduled_at, execution_id
+WHERE status = 'SCHEDULED' AND due_at <= CURRENT_TIMESTAMP
+ORDER BY due_at, execution_id
 LIMIT :batch_size;
 ```
+
+`scheduled_at` is the planned time and part of the occurrence's identity. `due_at` is when the scheduler may enqueue it. They are equal unless a job allows a [random offset](01-job-scheduler-progressive-design-mainline.md#84-hotspots-and-data-life-cycle).
 
 A scan returns candidates, not execution rights. Recheck status and due time when writing: a cancellation or another coordinator may have won the race. If the coordinator crashes before commit, a later scan can pick up the same work.
 
@@ -99,6 +101,8 @@ Only one worker can win **per enqueue cycle**. A retry can legitimately create a
 
 The execution row already serializes the claim; a separate lock would add another authority. Acknowledging before the work finishes is safe only if the scheduler can recover a stranded attempt independently of the queue.
 
+An execution can also stay `QUEUED` with no message left, for example when the broker loses it after the outbox row is `SENT`. A periodic job looks for rows that have been `QUEUED` much longer than the normal queue wait. If the row is still `QUEUED`, one transaction updates its `queued_at` and inserts a fresh outbox row. If the old message was only slow, the claim above absorbs the duplicate.
+
 ## 5. Lease expiry and bounded retries
 
 A worker can crash immediately after acknowledging the message. To avoid a permanently `RUNNING` execution, the claim transaction stores the attempt ID, a fresh lease token and the expiry together. The worker renews its lease with periodic heartbeats.
@@ -137,12 +141,16 @@ stateDiagram-v2
     [*] --> SCHEDULED
 SCHEDULED --> QUEUED: Due and outbox committed
 SCHEDULED --> CANCELLED: Cancel before enqueue
+SCHEDULED --> SKIPPED: Previous run still active and overlap policy is Skip
+QUEUED --> QUEUED: Queued too long, fresh outbox row
 QUEUED --> RUNNING: Claim with attempt and lease
 RUNNING --> SUCCEEDED: Success under valid lease
 RUNNING --> RETRY_WAIT: Retryable failure or lease expiry with retries left
 RUNNING --> FAILED: Permanent failure or retries exhausted
 RETRY_WAIT --> QUEUED: Backoff elapsed and outbox committed
 ```
+
+`SKIPPED` is a final state used only by recurring jobs; see the [overlap policy](optional/optional-cron-scheduling-semantics.md#4-overlap-policy).
 
 Each transformation has to answer: who executed it, what was revalidated on write, and what side effects must be committed with the transaction.
 
@@ -180,7 +188,7 @@ There is no `jobId` when it is created, so the same `(tenantId, idempotencyKey)`
 
 ### 8.2 Finding due work after sharding
 
-Each Shard holds its own `scheduledAt` and `nextAttemptAt` time index. $N$ Coordinators divide the work and cover $M$ Shards:
+Each Shard holds its own `dueAt` and `nextAttemptAt` time index. $N$ Coordinators divide the work and cover $M$ Shards:
 
 - Within each shard, index due work by `(minuteBucket, dueTime, executionId)`. Scan the current bucket up to now plus any overdue buckets not yet drained; never scan the entire history.
 - Every Shard eventually has a Scanner.
@@ -196,7 +204,7 @@ Publish in parallel by shard. Separate urgent and bulk queues, then cap concurre
 
 ### 8.4 Hotspots and data life cycle
 
-Hashing does not smooth hourly cron spikes. If a job allows a minute of slack, persist a random 0–59 s offset for that occurrence and measure claim delay from the agreed due time. Keep the original scheduled time in its identity. Never shift jobs that require an exact start time.
+Hashing does not smooth hourly cron spikes. If a job allows a minute of slack, choose a random 0–59 s offset once and store `due_at = scheduled_at + offset` with that occurrence. The scan, its index and the enqueue check all compare `due_at`; otherwise the offset spreads nothing. Measure claim delay from `due_at`, and keep `scheduled_at` in the identity. Never shift jobs that require an exact start time.
 
 Execution, Attempt, and Outbox will continue to grow. Outboxes that have not yet been confirmed, Executions that may still be retried, and data that are still in the idempotent window cannot be cleared in advance; the final state history can be archived to the cold path.
 

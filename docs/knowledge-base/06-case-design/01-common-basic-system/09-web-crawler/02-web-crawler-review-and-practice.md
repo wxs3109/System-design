@@ -29,7 +29,7 @@ Read the [Progressive design](01-web-crawler-the-main-line-of-progressive-design
 
 **How do you decide when to recrawl?** Estimate change rate from history, weight by importance, clamp intervals, use conditional GET and sitemaps.
 
-**Bloom filter false positives?** New URLs wrongly marked seen are skipped; at 1% this is acceptable for low-priority sources; confirm against the store for important ones.
+**Bloom filter false positives?** New URLs wrongly marked seen are skipped until the filter is rebuilt; at 1% this is acceptable for low-priority sources; confirm against the store for important ones.
 
 **How do you handle JavaScript-heavy sites?** Separate rendering tier for a small, high-value subset with its own budget; much more CPU per page (see the [Parking Lot](PARKING-LOT.md)).
 
@@ -59,7 +59,7 @@ Read the [Progressive design](01-web-crawler-the-main-line-of-progressive-design
 2. Why does discovery dominate writes, and what does that change?
 3. Draw the two-layer frontier and explain each layer's job.
 4. What happens when `robots.txt` returns 503?
-5. Which loss of discovered links do you accept, and why is it safe?
+5. Which loss of discovered links do you accept, and which one must durable acceptance prevent? Why does neither fix itself on the next crawl?
 6. How does a lease turn "lost" into "duplicate"?
 7. Name four trap defenses.
 8. Write the recrawl interval rule.

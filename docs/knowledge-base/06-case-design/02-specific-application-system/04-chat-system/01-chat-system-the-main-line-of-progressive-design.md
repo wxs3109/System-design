@@ -13,7 +13,7 @@ Client ↔ server frames over one connection per device:
 ← MSG    {conversation_id, seq, sender, body, ...}  -- new message for this device
 → RECEIVED {conversation_id, up_to_seq}             -- device cursor (drives "delivered")
 → READ     {conversation_id, up_to_seq}             -- user read cursor (drives "read")
-→ SYNC   {conversation_id → last_seq, ...}          -- after reconnect
+→ SYNC   {inbox_version}                            -- after reconnect; returns changed conversations
 ```
 
 State definitions — the most common interview follow-up:
@@ -33,25 +33,27 @@ Timeout without `ACK`: the outcome is unknown. Within the deduplication window t
 | Gateways | 10 M connections ÷ ~50 k per instance (memory and file descriptors, TLS) ≈ 200; ×2 for headroom and failure → ~400 | Connection state must be distributed; routing to the right gateway is a first-class problem |
 | Ingest | 1 M msg/s × 1 KB = 1 GB/s at peak | Message store must be partitioned; one database cannot take it |
 | Deliveries | 1 M × 5 = 5 M device pushes/s | Fan-out must be parallel and asynchronous with respect to the sender's ack |
-| Storage | ~200 k/s avg × 86,400 × 1 KB ≈ 17 TB/day; 1 year ≈ 6 PB raw | Append-optimized, partitioned by conversation and time; cold tiering later |
+| Storage | ~200 k/s avg × 86,400 × 1 KB ≈ 17 TB/day; 1 year ≈ 6 PB raw | Append-optimized, partitioned by conversation plus a time bucket; cold tiering later |
 | Heartbeats | 10 M ÷ 30 s ≈ 330 k/s | Presence writes are larger than many systems' total traffic; keep them in memory with TTL, never in the message store |
 | Reconnect storm | One gateway with 50 k connections dies; clients reconnect within ~10 s → 5 k connects/s, each with a SYNC | Reconnect must be jittered and SYNC must be cheap (only conversations with new messages) |
 
 ## 3. Data model
 
 ```text
-messages     partition key: conversation_id   clustering: seq
+messages     partition key: (conversation_id, time_bucket)   clustering: seq
              (seq, sender_device, client_msg_id, server_ts, body | attachment_ref)
+message_buckets (conversation_id, time_bucket, first_seq)  -- finds the bucket that holds a seq
 conversations (conversation_id, type, member_count, owner_epoch, last_seq)
 members      (conversation_id, user_id, role, joined_seq, left_seq?)
              index: user_id → conversations
-user_inbox   (user_id, conversation_id, last_seq, last_preview)  -- for the chat list
+user_inbox   (user_id, conversation_id, last_seq, last_preview, inbox_version)  -- for the chat list
+inbox_heads  (user_id, inbox_version)  -- per-user counter of inbox changes
 cursors      (user_id, device_id, conversation_id, received_seq, device_read_seq)
 user_reads   (user_id, conversation_id, read_seq)  -- max reported read across devices
 dedup        (conversation_id, sender_device, client_msg_id) → (seq, payload_hash), TTL 24 h
 ```
 
-Store the log **once per conversation**, not once per recipient. A wide-column store such as Cassandra, ScyllaDB or HBase fits the pattern of appending to a partition and reading ranges by sequence. Transaction support can be limited. Verify that the chosen layout supports a [fenced append](01-chat-system-the-main-line-of-progressive-design.md#6-pressure-2--ordering-inside-a-conversation): check the epoch and `last_seq`, append the message, advance `last_seq` and save the deduplication record in one atomic operation. See [Data model, primary key and schema](../../../03-data-and-storage/02-data-model-primary-key-and-schema/README.md).
+Store the log **once per conversation**, not once per recipient. `time_bucket` (for example one day) keeps a long conversation from growing one partition forever. The sequencer chooses it from the server time and never goes back to an older bucket, so `seq` still rises from bucket to bucket. A wide-column store such as Cassandra, ScyllaDB or HBase fits the pattern of appending to a partition and reading ranges by sequence. Transaction support can be limited. Verify that the chosen layout supports a [fenced append](01-chat-system-the-main-line-of-progressive-design.md#6-pressure-2--ordering-inside-a-conversation): check the epoch and `last_seq`, append the message, advance `last_seq` and save the deduplication record in one atomic operation. When a new bucket starts, the same operation inserts its `message_buckets` row. These rows are in different tables, so the store must be able to commit them together, for example because it keeps all rows of one conversation on one shard. See [Data model, primary key and schema](../../../03-data-and-storage/02-data-model-primary-key-and-schema/README.md).
 
 `joined_seq` limits what a new group member may read (no history before joining, if that is the product rule).
 
@@ -99,7 +101,7 @@ sequenceDiagram
 ```
 
 - Ordering is per conversation only; nothing orders messages across conversations, which is exactly what keeps the sequencer shardable.
-- A hot group (1,000 members all typing) is still a single partition; at 1 KB messages one owner handles thousands of messages/s, far above any human group. Truly hot broadcast channels are a [Parking Lot](PARKING-LOT.md#1-very-large-groups-and-broadcast-channels) topic.
+- A hot group (1,000 members all typing) still has a single owner. Each append waits for the one before it, so with 2–5 ms per cross-zone commit, one message per append gives only ~200–500 messages/s. If the owner puts the waiting messages together in one append (batching), it handles a few thousand messages/s, far above any human group. Truly hot broadcast channels are a [Parking Lot](PARKING-LOT.md#1-very-large-groups-and-broadcast-channels) topic.
 - Clients display by `seq`; if a device sees `seq` 41 then 43, it knows 42 is missing and fetches it. Gaps are detectable because the sequence is dense.
 
 Details, including how to resolve a timed-out append without creating a gap: [Ordering and delivery states](optional/optional-ordering-and-delivery-states.md). Background: [Event ordering and logical clock](../../../02-core-concepts/10-time-ordering-and-unique-id/02-event-ordering-and-logical-clock.md).
@@ -124,9 +126,11 @@ Devices go offline for seconds (tunnel) or days. A user has three devices. Pushi
 **Mechanism: cursor-based sync from the conversation log.**
 
 - Each device advances `received_seq` only through the last contiguous message stored locally. Its `device_read_seq` records how far the user has read on that device. Apply receipts with `max(old, reported)` so a delayed receipt cannot move a cursor back.
-- On reconnect, the client sends `SYNC` with its per-conversation cursors, or a single `inbox_version` it last saw; the server compares with `user_inbox.last_seq` and returns only conversations with new messages; the client then pages `messages WHERE conv = ? AND seq > cursor` with [cursor pagination](../../../02-core-concepts/10-time-ordering-and-unique-id/04-stable-ordering-and-cursor-pagination.md).
+- `inbox_version` counts the inbox changes of one user. Each `user_inbox` update adds 1 to the user's counter in `inbox_heads` and stores the new value in the changed row, in one transaction. It is not a message `seq` and is never compared with one.
+- On reconnect, the client sends `SYNC` with the `inbox_version` it last saved. The server returns the `user_inbox` rows with a higher `inbox_version` (the conversations that changed, each with its `last_seq`) and the current version. For each of them the client pages `messages WHERE conv = ? AND seq > cursor`, starting in the bucket that holds the cursor, with [cursor pagination](../../../02-core-concepts/10-time-ordering-and-unique-id/04-stable-ordering-and-cursor-pagination.md).
+- The client saves the new `inbox_version` only after it has stored those messages. If it stops halfway, the next `SYNC` returns the same conversations again.
 - Real-time pushes and catch-up use the same `seq`, so duplicates are ignored by the client (it already has that `seq`).
-- A new device starts with an empty cursor and loads recent history on demand.
+- A new device starts with no `inbox_version` and an empty cursor and loads recent history on demand.
 
 **Example:** the phone received through 42 and read through 40. The laptop received and read through 45. The sender sees 45 as read, and the user-level cursor clears the unread badge on both devices. The phone still syncs from 42, not 45, or it would skip messages 43–45. If only a shared unread badge is needed, keep the user read maximum without persisting individual device read positions.
 
@@ -144,7 +148,7 @@ A message to a 1,000-member group means up to 1,000 inbox updates and up to ~3,0
 | Store once in the conversation log, Fan-out **notifications** on write | O(members) small inbox / cursor updates + pushes to online devices | One range read per conversation | Groups up to ~1,000 — this design |
 | Fan-out on read (members pull) | O(1) | Members poll many conversations | Huge channels where most members are idle |
 
-**Decision:** store once; Fan-out workers, partitioned by conversation, read the member list (cached), update `user_inbox.last_seq` (can be batched / coalesced), and push to online devices grouped by gateway. Fan-out runs after the ACK, asynchronously, through a durable queue keyed by conversation so a worker crash resumes delivery. The owner can crash between the ACK and the enqueue, so the queue must not be the only record: the owner keeps a per-conversation `fanned_out_seq`, and a new owner (or a periodic sweep) re-enqueues `(fanned_out_seq, last_seq]` from the log. Duplicates are harmless because devices dedup by `(conv, seq)`. Average Fan-out 5 → 5 M device deliveries/s; a 1,000-member group burst is bounded by the group limit.
+**Decision:** store once; Fan-out workers, partitioned by conversation, read the member list (cached), update `user_inbox.last_seq` and `inbox_version` (can be batched / coalesced), and push to online devices grouped by gateway. Fan-out runs after the ACK, asynchronously, through a durable queue keyed by conversation so a worker crash resumes delivery. The owner can crash between the ACK and the enqueue, so the queue must not be the only record: the owner keeps a per-conversation `fanned_out_seq`, and a new owner (or a periodic sweep) re-enqueues `(fanned_out_seq, last_seq]` from the log. Duplicates are harmless because devices dedup by `(conv, seq)`. Average Fan-out 5 → 5 M device deliveries/s; a 1,000-member group burst is bounded by the group limit.
 
 Beyond 1,000 members the inbox update cost and push storms change the design (pull model, sampled read receipts, no per-member "delivered" tracking): [Parking Lot](PARKING-LOT.md#1-very-large-groups-and-broadcast-channels). See [Fan-out and aggregation](../../../05-general-design-patterns/05-fan-out-and-aggregation/README.md).
 
@@ -154,9 +158,9 @@ Read receipts in groups: store per-user read cursors; show "read by N" computed 
 
 330 k heartbeats/s and "who is online" queries for every contact list.
 
-- Presence lives in an in-memory store: `user_id → {online, last_seen}` with TTL ~30 s, refreshed by gateway heartbeats (batched per gateway, not one write per device).
+- Presence lives in an in-memory store: `user_id → {online, last_seen}` with a TTL of 90 s counted from the last good heartbeat, refreshed by gateway heartbeats (batched per gateway, not one write per device). Devices send a heartbeat every 30 s, so one lost heartbeat does not show a user as offline.
 - Clients subscribe to presence only for contacts on screen; changes are pushed through the same gateway path, debounced (no flapping on short disconnects).
-- Presence may be stale for up to 30 s. No delivery decision depends on it; delivery uses the session registry.
+- Presence may be stale for up to 90 s: a device that disappears right after a heartbeat looks online until the TTL ends. No delivery decision depends on it; delivery uses the session registry.
 
 For users with huge contact lists, presence Fan-out is capped (only mutual contacts, or lazy query). This is the easiest place to save cost and the hardest to get exactly right, so it is explicitly advisory.
 

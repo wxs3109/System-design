@@ -1,0 +1,226 @@
+[
+ {
+  "id": "quality-goals",
+  "title": "返回成功，目标就达成了吗？",
+  "summary": "固定需求与故障，分别检查请求可用、确认后数据保留和允许降级；观察增加副本解决了什么、没有解决什么。",
+  "minutes": 20,
+  "kind": "algorithm"
+ },
+ {
+  "id": "resource-budget",
+  "title": "用户数怎样变成请求、字节和排队？",
+  "summary": "逐项推导平均/峰值需求，再让同一批请求经过计算、存储和共享网络，检查增加哪种资源才有效。",
+  "minutes": 25,
+  "kind": "algorithm"
+ },
+ {
+  "id": "data-access-paths",
+  "title": "同一批数据，为什么查询成本和结果不同？",
+  "summary": "实际扫描记录、按主键读取或走用户/时间索引，比较读取字节、索引维护和更新后的完整性。",
+  "minutes": 25,
+  "kind": "algorithm"
+ },
+ {
+  "id": "state-placement",
+  "title": "换一个实例，刚才的会话状态还在吗？",
+  "summary": "实际写入和读取实例内存或共享状态，比较轮询、会话亲和、故障接管与共享存储恢复。",
+  "minutes": 20,
+  "kind": "algorithm"
+ },
+ {
+  "id": "cache-coherence",
+  "title": "缓存删了，为什么旧值还会回来？",
+  "summary": "实际交错读取、源数据更新和延迟回填，比较 TTL、失效、版本保护及同键请求合并。",
+  "minutes": 25,
+  "kind": "protocol"
+ },
+ {
+  "id": "authorization-boundaries",
+  "title": "已经登录，就能读取这个对象吗？",
+  "summary": "实际读取私有对象，比较身份检查、对象授权、过粗缓存键和撤销后的旧授权。",
+  "minutes": 20,
+  "kind": "protocol"
+ },
+ {
+  "id": "tenant-isolation",
+  "title": "总吞吐正常，小租户为什么一直失败？",
+  "summary": "固定大租户突发与小租户请求，区分队列接纳、配额保护和服务次序，按租户检查实际结果。",
+  "minutes": 20,
+  "kind": "protocol"
+ },
+ {
+  "id": "safe-evolution",
+  "title": "回滚了代码，数据也会回去吗？",
+  "summary": "实际写入两种字段格式，交错新旧读者、迁移和回滚；按版本检查错误，观察代码回滚为何不能撤销数据变化。",
+  "minutes": 20,
+  "kind": "protocol"
+ },
+ {
+  "id": "service-queue-replicas",
+  "title": "增加副本能否解决排队？",
+  "summary": "预测瓶颈，调整副本，再用到达期间的队列和延迟验证。",
+  "minutes": 10,
+  "kind": "simulation"
+ },
+ {
+  "id": "database-bottleneck",
+  "title": "为什么增加 API 副本没有改善延迟？",
+  "summary": "沿请求链路寻找真正的受限资源，比较扩容 Service 与数据库的效果。",
+  "minutes": 12,
+  "kind": "simulation"
+ },
+ {
+  "id": "cache-pressure",
+  "title": "缓存为什么没有减轻数据库压力？",
+  "summary": "从真实命中、淘汰和回源请求中，观察缓存容量与数据库负载的关系。",
+  "minutes": 12,
+  "kind": "simulation"
+ },
+ {
+  "id": "consistent-hashing",
+  "title": "扩容时，哪些 key 需要换节点？",
+  "summary": "亲手比较取模、哈希环与虚拟节点，追踪每个 key 的归属变化，区分重映射范围与分布均衡。",
+  "minutes": 20,
+  "kind": "algorithm"
+ },
+ {
+  "id": "hot-key",
+  "title": "数据均匀，为什么请求仍集中？",
+  "summary": "对同一批 key 添加热点读取，观察虚拟节点的边界，再用逐条读缓存证据比较后端访问。",
+  "minutes": 25,
+  "kind": "algorithm"
+ },
+ {
+  "id": "retry-idempotency",
+  "title": "任务创建了，响应却丢了",
+  "summary": "亲手递送或丢弃请求与响应，推进超时，观察普通重试如何重复创建任务，以及原子幂等怎样重放结果。",
+  "minutes": 25,
+  "kind": "protocol"
+ },
+ {
+  "id": "ack-checkpoint",
+  "title": "Worker 崩溃后，消息会丢还是重做？",
+  "summary": "亲手投递消息、选择 ACK 与 Checkpoint 时机，制造崩溃和 ACK 丢失，再观察重投、重复效果与安全恢复。",
+  "minutes": 25,
+  "kind": "protocol"
+ },
+ {
+  "id": "transactional-outbox",
+  "title": "任务保存了，转码事件去哪了？",
+  "summary": "比较直接双写与事务 Outbox，在业务提交、消息接纳、发送标记和消费之间崩溃，查看漏发、重复与恢复。",
+  "minutes": 25,
+  "kind": "protocol"
+ },
+ {
+  "id": "heartbeat",
+  "title": "没收到心跳，节点真的死了吗？",
+  "summary": "暂停、分区或崩溃 Worker，递送或丢弃心跳，比较实际状态与观察者的怀疑及恢复。",
+  "minutes": 20,
+  "kind": "protocol"
+ },
+ {
+  "id": "lease-fencing",
+  "title": "新 Worker 接管后，旧写入还能成功吗？",
+  "summary": "申请租约、暂停持有者、让新 Worker 接管，再递送旧写入，比较资源端是否执行 fencing 校验。",
+  "minutes": 25,
+  "kind": "protocol"
+ },
+ {
+  "id": "saga-recovery",
+  "title": "视频流程部分成功，怎样收场？",
+  "summary": "预留配额、生成产物后让发布失败，逐步补偿，并处理补偿响应丢失、协调者崩溃与补偿失败。",
+  "minutes": 30,
+  "kind": "protocol"
+ },
+ {
+  "id": "concurrent-update",
+  "title": "两个任务争抢名额，库存没负数就安全吗？",
+  "summary": "交错读取与提交，观察超卖和丢失更新，比较幂等去重、版本 CAS 与行锁，并在提交前制造崩溃。",
+  "minutes": 25,
+  "kind": "protocol"
+ },
+ {
+  "id": "overload",
+  "title": "服务已经很慢，重试为什么让它更忙？",
+  "summary": "固定原始需求和处理能力，观察超时重试如何增加工作，比较退避、发送窗口、有限队列与截止期过后的无效工作。",
+  "minutes": 30,
+  "kind": "protocol"
+ },
+ {
+  "id": "replica-consistency",
+  "title": "写入成功后，为什么还能读到旧值？",
+  "summary": "延迟副本同步、切换读取目标，比较任意副本、会话版本令牌和固定主节点读取，并检查完整历史。",
+  "minutes": 25,
+  "kind": "protocol"
+ },
+ {
+  "id": "quorum-reads",
+  "title": "R + W > N，就一定能读到正确结果吗？",
+  "summary": "逐条递送三个副本的写确认与读回复，观察 quorum 交集、异步读修复，以及局部版本号造成的反例。",
+  "minutes": 30,
+  "kind": "protocol"
+ },
+ {
+  "id": "raft-consensus",
+  "title": "选出 Leader 以后，哪些日志真的提交了？",
+  "summary": "手动触发选举、递送投票与 AppendEntries，观察分票、少数派旧 Leader、冲突后缀，以及旧任期多数副本为何不能直接提交。",
+  "minutes": 40,
+  "kind": "protocol"
+ },
+ {
+  "id": "two-phase-commit",
+  "title": "已经投了 YES，超时后还能自行退出吗？",
+  "summary": "观察准备记录、资源锁、持久决议与业务提交的不同阶段；让协调者或参与者崩溃，再从各自日志恢复。",
+  "minutes": 30,
+  "kind": "protocol"
+ },
+ {
+  "id": "durability-recovery",
+  "title": "进程重启了，已经确认的数据还在吗？",
+  "summary": "区分内存、稳定日志、数据页、备份和归档；亲手刷盘、崩溃、重放，并从指定提交边界或损坏材料中恢复。",
+  "minutes": 30,
+  "kind": "protocol"
+ },
+ {
+  "id": "design-short-link",
+  "title": "短链接设计：跳转读取路径",
+  "summary": "从空白搭建短码读取路径，比较数据库扩容与缓存方案，用每次请求的证据验证设计。",
+  "minutes": 30,
+  "kind": "design"
+ },
+ {
+  "id": "design-news-feed",
+  "title": "News Feed 设计：分发与名人热点",
+  "summary": "实际发布帖子、分发收件箱并读取 Feed，比较推、拉和混合策略，重现双写中断与重复投递。",
+  "minutes": 40,
+  "kind": "product-design"
+ },
+ {
+  "id": "design-object-storage",
+  "title": "S3 类设计：对象提交与持久性",
+  "summary": "上传真实的虚拟分片，处理未完成上传、提交重试、节点数据丢失、校验失败和版本化读取。",
+  "minutes": 45,
+  "kind": "product-design"
+ },
+ {
+  "id": "design-maps",
+  "title": "Google Maps 类设计：附近查询与路线",
+  "summary": "在真实小点集和道路图上检验空间索引、精确距离、更新滞后、路线缓存失效和不可达结果。",
+  "minutes": 40,
+  "kind": "product-design"
+ },
+ {
+  "id": "design-dispatch",
+  "title": "Uber 类设计：附近司机与竞争派单",
+  "summary": "让两个乘客竞争司机，交错查询、预占与确认，检验位置新鲜度、原子预占、租约和迟到请求。",
+  "minutes": 40,
+  "kind": "product-design"
+ },
+ {
+  "id": "design-cloud-drive",
+  "title": "云盘设计：文件、同步、冲突与分享",
+  "summary": "串起不可变内容、目录元数据、并发编辑、同步进度、离线删除、回收站和分享撤销，验证完整的有限用户流程。",
+  "minutes": 60,
+  "kind": "product-design"
+ }
+]

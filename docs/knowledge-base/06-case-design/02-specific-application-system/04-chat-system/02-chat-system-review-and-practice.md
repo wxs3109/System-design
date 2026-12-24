@@ -8,7 +8,7 @@ Read the [main line](01-chat-system-the-main-line-of-progressive-design.md), clo
 |---|---|---|
 | 0–5 | Requirements | 1:1 and groups ≤ 1,000, multi-device, offline, sent/delivered/read, presence, push. Out: huge channels, calls, E2EE protocol, search |
 | 5–10 | Estimates | 10 M connections → ~400 gateways; 1 M msg/s × 1 KB = 1 GB/s; × 5 Fan-out = 5 M deliveries/s; 17 TB/day; 330 k heartbeats/s |
-| 10–15 | Contract + model | SEND / ACK / MSG / RECEIVED / READ / SYNC; define sent, delivered, read; messages partitioned by conversation, ordered by seq |
+| 10–15 | Contract + model | SEND / ACK / MSG / RECEIVED / READ / SYNC; define sent, delivered, read; messages partitioned by conversation plus a time bucket, ordered by seq |
 | 15–20 | Minimal → WebSocket | Polling cost; gateways; session registry; draining |
 | 20–27 | Ordering | Single sequencer per conversation via partition ownership; dense seq and gap detection |
 | 27–32 | Retries | client_msg_id, dedup at the sequencer, ACK after cross-zone durability |
@@ -27,7 +27,7 @@ Read the [main line](01-chat-system-the-main-line-of-progressive-design.md), clo
 
 **What if the server crashes after storing but before Fan-out?** Fan-out is driven by a durable queue (or by scanning the log from the last delivered `seq`), so it resumes. Even if a push is lost, recipients get the message on SYNC.
 
-**How does a phone that was offline for a day catch up?** SYNC returns conversations whose `last_seq` exceeds the device's cursors; the client pages messages by `seq`. No per-device queue exists.
+**How does a phone that was offline for a day catch up?** SYNC sends the last `inbox_version` the device saved and returns the conversations that changed after it; the client pages messages by `seq` from its cursor in each one. No per-device queue exists.
 
 **How do you know which gateway a user is on?** Session route registry `device_id → gateway_id` with heartbeat TTL. Fan-out groups recipients by gateway and sends one batch per gateway.
 
@@ -37,7 +37,7 @@ Read the [main line](01-chat-system-the-main-line-of-progressive-design.md), clo
 
 **How is "read" shown in a group?** Per-user read cursors; "read by N" is computed on demand by counting cursors ≥ seq. No per-message, per-member rows.
 
-**Where does presence come from?** Gateway heartbeats into an in-memory store with TTL; clients subscribe for visible contacts. Stale up to 30 s by contract.
+**Where does presence come from?** Gateway heartbeats into an in-memory store with TTL; clients subscribe for visible contacts. Stale up to 90 s by contract (heartbeat every 30 s, TTL 90 s).
 
 **What about end-to-end encryption?** The server handles ciphertext; sequencing, dedup, Fan-out and cursors still work. What changes is key management per device and the loss of server-side search and moderation.
 

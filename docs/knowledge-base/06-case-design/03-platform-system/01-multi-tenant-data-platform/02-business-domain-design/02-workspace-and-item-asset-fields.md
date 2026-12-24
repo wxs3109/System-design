@@ -12,6 +12,7 @@ Item(
   tenant_id, workspace_id, item_id, item_type, owner_id, state,
   definition_version, etag
 )
+ItemLocation(tenant_id, item_id, workspace_id)
 DefinitionVersion(
   tenant_id, item_id, version, content_uri, content_hash, schema_version
 )
@@ -45,6 +46,8 @@ GET /items/{itemId}/definitions/{version}
 DELETE /items/{itemId}
 POST /items/{itemId}:restore
 ```
+
+Routes under `/items/{itemId}` do not name the Workspace, but Item records are sharded by tenant and Workspace. Find the Workspace in `ItemLocation` with the tenant from the caller's token and the Item ID. Write this lookup row before the new Item becomes visible, and update it when the Item moves. It only locates the Item; the Item record still decides whether the Item exists.
 
 To save a definition use:
 

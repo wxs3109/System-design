@@ -33,7 +33,7 @@ Without the base tree the client cannot tell "I deleted it" from "it was never d
 
 ## 3. Ordering and crash safety
 
-- Apply journal entries in order, then persist the new cursor **after** applying; a crash replays entries, so application must be idempotent (applying "rev 8" when rev 8 is already present is a no-op).
+- Apply journal entries in order, then persist the new cursor **after** applying; a crash replays entries, so application must be idempotent (applying "rev 8" when rev 8 or a later one is already present is a no-op).
 - The local database (base tree and cursor) is updated transactionally with the operation's completion.
 
 ## 4. Filesystem realities

@@ -7,8 +7,8 @@ A provider accepts an SMS, but the dispatcher crashes before saving the reply. A
 ## Design checks
 
 - Accept/dispatch split, outbox, and what `202`, `SENT`, `DELIVERED` prove.
-- Deterministic task IDs, CAS lease, honest duplicate windows.
-- Priority bulkheads including reserved provider capacity.
+- Deterministic task IDs, one send record per device for push, CAS lease, honest duplicate windows.
+- Priority bulkheads from the intake on, including reserved provider capacity.
 - Staged fan-out and campaign pacing.
 - Dispatch-time consent re-check.
 - Provider rate limit, breaker, failover, delay queue, expiry, DLQ.

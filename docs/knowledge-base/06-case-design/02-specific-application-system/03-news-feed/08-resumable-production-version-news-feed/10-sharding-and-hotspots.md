@@ -134,7 +134,7 @@ When the same user_id is refreshed frequently:
 - Merge identical concurrent requests;
 - Use read replicas of FeedItem.
 
-Don't split a user's latest feed into multiple shards too early, otherwise the homepage will need to be merged across shards. Only when the history of a single user is indeed too large, the old data will be split by time bucket; the latest time bucket will remain a single shard.
+Don't split a user's latest feed into multiple shards too early, otherwise the homepage will need to be merged across shards. Only when the history of a single user is indeed too large, the old data will be split by time bucket; the latest time bucket will remain a single shard. The store must then [commit across partitions](03-list-of-roles-components-and-data.md#where-to-put-the-persistent-version).
 
 ## Noisy shard
 

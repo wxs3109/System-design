@@ -57,13 +57,13 @@ Out of scope:
 | Freshness | Trends in ≤ 5 min; full rebuild daily |
 | Removals | ≤ 60 s across all servers and caches |
 | Availability | 99.99% monthly; on index failure, serve the previous validated version |
-| Privacy | Logs de-identified, minimum distinct-user threshold per suggestion, limited retention (for example raw logs 30 days) |
+| Privacy | Logs hold a pseudonym (a keyed hash whose key changes daily), not a user ID; minimum distinct-user threshold per suggestion, limited retention (for example raw logs 30 days) |
 
 ## 4. Core model
 
 | Concept | Meaning |
 |---|---|
-| Query log event | (normalized query, locale, region, timestamp); no user ID after ingestion |
+| Query log event | (normalized query, locale, region, timestamp, daily pseudonym). The user ID is dropped at intake; the pseudonym is used only to count distinct users and never enters the aggregates or the index |
 | Candidate | A normalized completion string with scores per locale/region |
 | Score | Decayed frequency plus quality signals (click-through, freshness boost) |
 | Index version | Immutable snapshot: prefix → top-$K$ candidates, per locale shard |

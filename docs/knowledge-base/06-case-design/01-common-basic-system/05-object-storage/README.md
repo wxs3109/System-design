@@ -26,7 +26,7 @@ Optional: [Data integrity, repair and durability verification](optional/optional
 | Scale assumptions | 1 billion Objects added every day, average 1 MB, retention for 5 years; peak 30,000 PUT/s, 300,000 GET/s |
 | Consistency | After the PUT / DELETE of a single Key is successful, the newly started GET observes the new Version / Tombstone; concurrent conditional writing uses Version / ETag |
 | LIST boundary | Each page is ordered by Key, and concurrent change semantics are explained; by default, multiple pages are not promised to form a global Snapshot |
-| Availability | GET/PUT monthly availability target 99.99%; control plane or partial Storage Node failure should not enter the single point path for every normal read and write |
+| Availability | GET/PUT monthly availability target 99.99% (about 4.3 minutes of downtime), so losing one AZ must not stop PUT; control plane or partial Storage Node failure should not enter the single point path for every normal read and write |
 | Durability goal | Design goal is to achieve extremely low annual loss probability, but it must be proven with fault domains, Checksum, Scrub, Repair Window and drills, and cannot just write "11 nines" |
 | Digging deeper | Object Commit; Metadata/Data separation and sharding; redundancy, verification and Repair; large objects and Multipart |
 | Out of scope | POSIX file system, cross-Object transactions, arbitrary queries, cross-Region strong consistency, complete S3 products |
@@ -114,7 +114,7 @@ flowchart TB
 5. Current Version / Tombstone update of single Key is serialized; conditional write failure will not overwrite the updated version.
 6. DELETE publishes a tombstone before asynchronous reclamation of the old bytes; GC must not delete data that is still referenced by visible Manifest, Reader, Repair or retention policy.
 7. Each fragment has content identity and checksum; it must be verified after reading, copying, migrating and repairing.
-8. Redundancy must span the declared Failure Domain; multiple copies of the same machine or rack cannot pretend to be AZ failure protection.
+8. Redundancy must span the declared Failure Domain; multiple copies of the same machine or rack cannot pretend to be AZ failure protection. Normal placement is one copy per AZ; while an AZ is down, the declared degraded write rule puts three copies in the other two AZs.
 9. Repair writes new fragments to separate locations, verifies them and uses CAS to switch the manifest to the new layout. Defer reclamation of the old fragments. Never overwrite the only good copy in place.
 10. Separate Durability from Availability: Reject PUT when safe writes cannot be proven, rather than quietly reducing redundant acknowledgment semantics.
 

@@ -171,8 +171,8 @@ A single disk, a single machine, a rack, or even an AZ can fail. Checksum can on
 
 First use the easy-to-reason three-copy baseline:
 
-1. Placement: Select three Storage Nodes with different Failure Domains for each Chunk.
-2. This baseline requires that all three target replicas have been persistently written across three Failure Domains and passed Checksum before the Manifest can be released. If lower Quorum or Degraded Write is used, different contracts must be defined and the redundancy reduction window must be quantified.
+1. Placement: the Failure Domain here is the AZ. Select three Storage Nodes for each Chunk, one in each of three AZs. If one node is down, use another node in the same AZ.
+2. This baseline requires that all three target replicas have been persistently written across three Failure Domains and passed Checksum before the Manifest can be released. With only three AZs, this rule alone would stop every PUT while one AZ is down. So this case defines one degraded write rule: while an AZ is declared down, write three verified copies on different nodes in the other two AZs (two in one, one in the other) and mark the Manifest as degraded. There are still three copies, and losing a second AZ still leaves at least one. When the AZ returns, Repair moves one copy back. Measure how long objects stay degraded.
 3. Manifest records Placement Generation and Fragment Checksum.
 4. GET reads healthy copies first; when a bad copy is found, good data is returned and queued for Repair.
 5. When a failure causes redundancy to fall below the target, the Repair Worker creates and verifies a copy in a new location, and then updates the Manifest atomically.
@@ -182,7 +182,8 @@ If three copies fall on the same Failure Domain, they cannot be claimed to be re
 ### Separate availability and durability
 
 - When there are enough copies left, GET can continue; when there are not enough copies, it fails explicitly instead of returning unverified content.
-- If the new PUT cannot meet the required redundancy for validation, the system can reject the write to preserve the Durability Contract.
+- If a new PUT cannot get three verified copies even under the degraded write rule, reject it to preserve the Durability Contract.
+- The 99.99% PUT target allows only about 4.3 minutes of downtime in a 30-day month. Rejecting all PUTs during a longer AZ outage would miss it, which is why the degraded write rule exists. It needs enough spare capacity in the other two AZs.
 - The recovery of the confirmed object depends on whether the remaining good copies and Repair are completed before the next related failure.
 
 ### Cost and Boundary
@@ -205,7 +206,7 @@ $$
 A_{EC}=\frac{k+m}{k}
 $$
 
-For example, the theoretical Data Amplification of $(8+4)$ is $1.5\times$, and encoding 1.825 EB of logical data requires about 2.738 EB of physical storage before overhead. When 12 fragments are placed in three AZs at a rate of 4 per AZ, losing any AZ will result in the loss of 4 fragments, leaving the 8 required for reconstruction. In reality, Padding, small object packaging, Checksum, Staging, Repair Space and Headroom will be added.
+For example, the theoretical Data Amplification of $(8+4)$ is $1.5\times$, and encoding 1.825 EB of logical data requires about 2.738 EB of physical storage before overhead. When 12 fragments are placed in three AZs at a rate of 4 per AZ, losing any AZ will result in the loss of 4 fragments, leaving exactly the 8 required for reconstruction and no spare. Until the AZ returns or Repair rebuilds the lost fragments, one more lost or corrupt fragment makes that data unreadable. Repair these groups first; a larger $m$ or more Failure Domains keeps a spare at a higher cost. In reality, Padding, small object packaging, Checksum, Staging, Repair Space and Headroom will be added.
 
 - Under common MDS encoding assumptions, any $k$ intact fragments among $k+m$ fragments can reconstruct the original content; $m$ is the upper limit of the number of tolerable fragment losses, but does not automatically represent a Failure Domain guarantee.
 - Manifest record `layoutGeneration + codec + fragment locations + checksums`.
@@ -298,7 +299,7 @@ flowchart TB
     R --> D
 ```
 
-| Mechanism | What pressure is introduced | What is not responsible for |
+| Mechanism | Pressure addressed | What is not responsible for |
 |---|---|---|
 | Immutable Chunk + Manifest | Crashes and partial objects | Cross-Object Transactions |
 | Request ID + Conditional PUT | Timeout retry and concurrency coverage | Permanent Exactly-once |

@@ -38,7 +38,7 @@ Three decisions are made before drawing anything:
 
 Reads are sent to all three replicas (or to $R$ plus a digest request to the rest), which is why replica reads are counted ×3. With values capped at 10 KB, a single request never dominates bandwidth; the tail comes from slow replicas and compaction, not size.
 
-A larger data set can reverse the conclusion. At 100 TB raw and three copies, 3 TB usable per node means at least 100 nodes before compaction and failure headroom. At 1 M client operations/s with three replica contacts per operation, that fleet averages 30 k replica operations/s per node. Compare both bounds and check skew before choosing a fleet size.
+A larger data set can reverse the conclusion. At 100 TB logical and three copies (300 TB raw), 3 TB usable per node means at least 100 nodes before compaction and failure headroom. At 1 M client operations/s with three replica contacts per operation, that fleet averages 30 k replica operations/s per node. Compare both bounds and check skew before choosing a fleet size.
 
 ## 3. Minimal system: one node
 
@@ -92,7 +92,7 @@ Why $N=3$: with independent node failures, losing three specific nodes at once i
 
 ### First attempt: write to all $N$ synchronously
 
-Correct but brittle: latency equals the slowest replica, and one dead replica blocks all writes for a third of its ranges. Asynchronous replication to the other two (ack after one) is fast but loses acknowledged writes when that one node dies before copying.
+Correct but brittle: latency equals the slowest replica, and one dead node blocks writes for every key it holds a copy of, about $3/36 \approx 8.3\%$ of all keys. Asynchronous replication to the other two (ack after one) is fast but loses acknowledged writes when that one node dies before copying.
 
 ## 6. Pressure: latency and availability vs consistency → tunable quorum
 
@@ -250,7 +250,7 @@ flowchart TB
 - Read path: memtable, then SSTables newest to oldest; a Bloom Filter per SSTable (~1% false-positive rate at ~10 bits/key) skips files that do not contain the key, and a sparse index plus block cache finds the block.
 - Compaction merges SSTables and reclaims overwritten versions. Drop tombstones only after checking both repair coverage and older files. Leveled compaction lowers read and space amplification at higher write amplification; size-tiered does the opposite.
 
-Why not a B-Tree engine: it is a fine choice for read-heavy, update-in-place workloads (InnoDB, WiredTiger). For this write-heavy, small-value workload the LSM's sequential writes win, at the cost of compaction I/O that can hurt tail latency if not throttled. Details: [optional: LSM storage engine](optional/optional-lsm-storage-engine.md) and [Storage type and selection](../../../03-data-and-storage/03-storage-type-and-selection/README.md).
+Why not a B-Tree engine: it is a fine choice for read-heavy, update-in-place workloads (InnoDB, WiredTiger). This workload has more reads than writes (3:1), but the write rate is still high: about 8,300 small replica writes/s on every node. The LSM's sequential writes handle that well. The cost is on the read side: a lookup may check several SSTables, so it depends on Bloom Filters, the block cache and compaction that keeps up. Compaction I/O can also hurt tail latency if not throttled. Details: [optional: LSM storage engine](optional/optional-lsm-storage-engine.md) and [Storage type and selection](../../../03-data-and-storage/03-storage-type-and-selection/README.md).
 
 ## 10. Pressure: hot keys and noisy tenants
 

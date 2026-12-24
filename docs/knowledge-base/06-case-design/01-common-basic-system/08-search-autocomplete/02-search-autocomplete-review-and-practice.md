@@ -25,7 +25,7 @@ Read the [Progressive design](01-search-autocomplete-the-main-line-of-progressiv
 
 **How do you remove an offensive suggestion?** Blocklist published to all servers in seconds, applied after merge on every response, CDN purge of all its prefixes, excluded from the next build, verified by a prober.
 
-**How do you personalize?** Re-rank a larger candidate set (for example 50) with user features in a separate step; personal responses are not edge-cacheable; keep the generic path as fallback.
+**How do you personalize?** Re-rank the 20 candidates stored per prefix, not just the 10 returned, with user features in a separate step (a larger set needs a larger stored K and more memory); personal responses are not edge-cacheable; keep the generic path as fallback.
 
 **How do you prevent manipulation?** Count distinct clients, bot filtering, rate limits on log events, thresholds, human review for trend spikes on sensitive topics.
 

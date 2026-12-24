@@ -8,7 +8,7 @@ Clarify:
 
 1. **Purpose.** General web for a search index? Then breadth, freshness and politeness all matter. A single-site scraper is a different, much smaller problem.
 2. **Content types.** HTML only in the core; PDFs and images may be stored but not parsed.
-3. **Output.** Raw page + metadata in storage, and an event per fetched page for downstream indexers. The crawler does not index.
+3. **Output.** Raw page + metadata in storage, and an event for downstream indexers when a URL's content or status is new or changed. An unchanged recrawl sends no event. The crawler does not index.
 4. **Freshness and coverage targets.** Important pages hourly, others daily to weekly.
 5. **Rules.** Obey `robots.txt`, identify ourselves, honor per-host limits.
 
@@ -154,7 +154,7 @@ See [timeouts and overload](../../../02-core-concepts/07-fault-tolerance-gracefu
 
 1. **Canonicalize:** resolve relative paths, lowercase the scheme and host, and remove the default port and fragment. Drop known tracking and session parameters only when they do not affect the content. Preserve query order unless a site-specific rule proves it irrelevant. Treat canonical links as hints, not permission to merge arbitrary URLs.
 2. **Batch and route** canonical URLs to the owner shard by host. Compute a URL fingerprint for the seen-set, separate from the body fingerprint below.
-3. **Seen check:** a per-shard Bloom filter is a compact membership test. A negative means absent from the filter; insert conditionally into the URL store. A positive may be false: skipping all positives loses about 1% of new URLs at the assumed rate. Confirm positives against the canonical URL for important sources, at the cost of extra lookups.
+3. **Seen check:** a per-shard Bloom filter is a compact membership test. A negative means absent from the filter; insert conditionally into the URL store. A positive may be false: skipping all positives loses about 1% of new URLs at the assumed rate. Finding such a URL again does not help: it stays skipped until the filter is rebuilt. Confirm positives against the canonical URL for important sources, at the cost of extra lookups.
 
 ### Content duplicates
 
@@ -221,8 +221,8 @@ Keep the architecture focused on the agreed scope. JavaScript rendering, multi-d
 |---|---|---|---|
 | Partition key | Host / registered domain | URL hash | Local, exact politeness; skew is in backlog, not fetch rate |
 | Frontier | Two layers: priority front, per-host back | Single priority queue | Priority and politeness are different constraints |
-| Seen-set | Bloom filter + store | Store lookup for every link | 5 M links/s; accept small false-positive loss |
-| Discovery writes | Batched, loss bounded to re-discovery | Synchronous durable per link | Cost vs a loss that heals on next crawl |
+| Seen-set | Bloom filter + store | Store lookup for every link | 5 M links/s; accept small false-positive loss, which lasts until the filter is rebuilt |
+| Discovery writes | Batched; durable before the parser acknowledges its work | One synchronous write per link; acknowledging before the write | Batches keep 5 M links/s affordable. A link lost in a crash may never return, because the page can change before the next crawl |
 | `robots.txt` unreachable | Do not crawl | Crawl anyway | Politeness invariant |
 | Recrawl | Adaptive by change rate and importance | Fixed interval | Fixed budget must go where change happens |
 

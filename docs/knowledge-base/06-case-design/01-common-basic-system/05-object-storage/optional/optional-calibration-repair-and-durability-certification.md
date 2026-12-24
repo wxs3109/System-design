@@ -99,7 +99,7 @@ Simple independent fault multiplication is often overly optimistic because power
 |---|---|
 | Single Fragment Bit Flip | Read / Scrub found, does not return silent error bytes |
 | Single Disk / Node is lost | Degraded Read is successful, Repair enters the target window |
-| Single AZ is lost | The remaining fragments suffice for reconstruction. Repair does not overwhelm foreground traffic. |
+| Single AZ is lost | The remaining fragments suffice for reconstruction (8+4 with 4 per AZ has exactly 8 left, no spare). Repair does not overwhelm foreground traffic. |
 | Repair crashes midway | Manifest still points to full old or full new Generation |
 | Metadata Replica failure | Confirmed that Manifest is not lost; reject PUT when writing cannot be done safely |
 | Capacity approaching Watermark | Repair / GC has reserved space, normal writes are controlled and restricted |

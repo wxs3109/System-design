@@ -14,7 +14,7 @@ Clarify first:
 | Quantity | Calculation | Result | Decision it forces |
 |---|---|---|---|
 | Commits | 100M DAU × 20 changes/day | 2B/day ≈ 23k/s avg, ~70k/s peak | Metadata must shard; a single relational primary tops out well below this with indexes and journal writes |
-| Metadata rows | 500M users × 3,000 files + versions (×~3 over 30 days) | ~1.5T file rows, ~4.5T with versions | Hundreds of TB of metadata (at ~100 B/row ≈ 450 TB); shard by namespace across thousands of DB shards |
+| Metadata rows | 100M DAU × 3,000 files, plus 2B commits/day × 30 days of versions | 300B file rows + 60B version rows ≈ 360B rows; at ~100 B/row ≈ 36 TB, before inactive users, indexes and logs | Shard by namespace across a few hundred DB shards. The commit peak decides this more than bytes: ~70k/s ÷ ~300 commits/s per shard ≈ 230 shards |
 | Content ingress | 100M × 20 MB/day | ~2 PB/day ≈ 23 GB/s | Clients must upload directly to object storage; API servers must not proxy bytes |
 | Stored content | ~1 EB logical; dedup and compression maybe 20–30% savings | ~0.7–0.8 EB physical before replication/erasure coding | Object storage with erasure coding, tiering of cold blocks |
 | Online devices | 100M DAU × 2.5 devices, ~40% online at peak | ~100M concurrent long-poll connections | Notification is its own fleet; at ~100k connections per node ≈ 1,000 nodes |
@@ -101,7 +101,7 @@ Every commit, delete, move or permission change in a namespace appends one entry
 journal(namespace_id, journal_id, path, op, file_id, rev, block_list_hash, timestamp)
 ```
 
-A device stores a cursor = (namespace_id, last journal_id applied). `ListChanges(cursor)` returns the next entries in order. A device that was offline for a week pages through its backlog. If its cursor is older than the journal retention (say 90 days, journal compacted), the server returns `CURSOR_RESET` and the device does a full listing and reconciles against its local state.
+A device stores a cursor = (namespace_id, last journal_id applied). `ListChanges(cursor)` returns the next entries in order. A device that was offline for a week pages through its backlog. If its cursor is older than the journal retention (say 90 days, journal compacted), the server returns `CURSOR_RESET` together with the current `journal_id` J, read **before** the listing starts. The device does a full listing, reconciles it against its local state, and then calls `ListChanges` from J. A listing takes many pages, so files can change while it runs; the entries after J contain every such change. Some of them are already in the listing, and applying them again is harmless. A cursor taken after the listing could miss changes.
 
 Why this is right: the journal is the single ordered source; the file table is a derived "current state" view. See [Stable Ordering and Cursor Pagination](../../../02-core-concepts/10-time-ordering-and-unique-id/04-stable-ordering-and-cursor-pagination.md).
 
@@ -160,7 +160,7 @@ See [Optimistic Lock, Pessimistic Lock and Lease](../../../02-core-concepts/09-c
 ### Mechanism: shard metadata by namespace
 
 - All rows of one namespace (files, versions, journal) live on one shard. Commit + journal append is a single-shard transaction; ordering is per shard, which is all devices need.
-- ~4.5T rows across thousands of shards (for example a sharded MySQL fleet or a distributed SQL store). A lookup service maps namespace → shard.
+- ~360B file and version rows (~36 TB) across a few hundred shards (for example a sharded MySQL fleet or a distributed SQL store). A lookup service maps namespace → shard.
 - A cross-namespace move (from personal folder into a shared folder) is a copy into the target namespace plus a delete in the source, with an idempotency key so a retry does not duplicate; it is not atomic, and a temporary duplicate is acceptable, but never delete the source before the target commit is durable.
 
 ### Hot namespaces
@@ -187,7 +187,7 @@ A shared folder is a namespace with an ACL (members and roles). Every metadata c
 ### Deletion, trash and version history
 
 - Delete is a journal entry and a tombstone; the file stays in trash for 30 days, versions for 30 days.
-- **Block GC** deletes a block only when no live version, trash entry or in-progress upload references it (invariant 4). Because references live on thousands of shards, GC uses mark-and-sweep with a grace period (for example a block must be unreferenced for 7 days) to reduce false positives. An atomic check against active pins and generation changes prevents a racing commit from losing its blocks. Deleting a referenced block is unrecoverable, so GC is deliberately slow and conservative. Details in [Chunking, Dedup and Block GC](optional/optional-chunking-dedup-and-block-gc.md).
+- **Block GC** deletes a block only when no live version, trash entry or in-progress upload references it (invariant 4). Because references live on hundreds of shards, GC uses mark-and-sweep with a grace period (for example a block must be unreferenced for 7 days) to reduce false positives. An atomic check against active pins and generation changes prevents a racing commit from losing its blocks. Deleting a referenced block is unrecoverable, so GC is deliberately slow and conservative. Details in [Chunking, Dedup and Block GC](optional/optional-chunking-dedup-and-block-gc.md).
 
 ### Malicious files
 
@@ -203,7 +203,7 @@ Change events also feed an asynchronous malware scanner. Flagged files have shar
 | Notification server dies | Devices reconnect; changes are not lost because cursors are the truth | Reconnect with jitter |
 | Event bus lag | Sync slows; correctness unaffected | Long-poll timeout falls back to `ListChanges` |
 | ACL store unavailable | Shared namespace access denied | Fail-closed by design |
-| Client bug corrupts local state | Device re-syncs from server via full listing | `CURSOR_RESET` path |
+| Client bug corrupts local state | Device re-syncs from server via full listing, then `ListChanges` from the position noted before the listing | `CURSOR_RESET` path |
 
 ## 12. Trade-offs and where to stop
 

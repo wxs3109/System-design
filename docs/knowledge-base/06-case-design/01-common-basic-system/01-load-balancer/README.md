@@ -104,6 +104,8 @@ flowchart TB
     CP -.versioned snapshot.-> D1
     CP -.versioned snapshot.-> DN
     D1 -.health probes.-> B1
+    D1 -.health probes.-> BM
+    DN -.health probes.-> B1
     DN -.health probes.-> BM
 ```
 

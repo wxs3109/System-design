@@ -56,7 +56,7 @@ Out of scope:
 |---|---|
 | Users | 500M registered, 100M daily active, average 2.5 devices each |
 | Data | ~10 GB stored per daily active user, little for the other 400M registered users → ~1 EB logical total (100M × 10 GB) |
-| Files | ~3,000 files per user on average; median file well under 1 MB, mean ~3 MB because of the long tail to 100 GB (3,000 × 3 MB ≈ 10 GB) |
+| Files | ~3,000 files per daily active user on average; median file well under 1 MB, mean ~3 MB because of the long tail to 100 GB (3,000 × 3 MB ≈ 10 GB) |
 | Write rate | Each DAU changes ~20 files/day → 2B file commits/day ≈ 23,000 commits/s average, ~70,000/s peak |
 | Content upload | ~20 MB new data per DAU/day after dedup → ~2 PB/day ≈ 23 GB/s average |
 | Durability | Committed file versions: RPO ≈ 0, 11 nines object durability |

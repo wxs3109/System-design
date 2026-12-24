@@ -13,7 +13,7 @@ Allow five minutes:
 3. Distinguish between Job, Execution, Attempt and Lease.
 4. Name two exclusions and explain how each would change the design.
 
-Passing criteria: It is clear that this is soft real-time, At-least-once scheduling for one-time jobs; it does not generally promise end-to-end Exactly-once, nor does it expand into a Workflow or resource orchestration platform.
+Passing criteria: It is clear that this is soft real-time, At-least-once scheduling. This practice follows a one-time job; recurring jobs are also in the design, and each occurrence becomes an execution on the same path. The scheduler does not generally promise end-to-end Exactly-once, nor does it expand into a Workflow or resource orchestration platform.
 
 ## 2. Rebuild the minimal system
 
@@ -109,7 +109,7 @@ This case ends only when all are satisfied:
 - Analyze at least three crash windows, distinguishing between late, duplicate, missed and old writes.
 - Estimate magnitudes and point out dominant bottlenecks without creating false accuracy.
 - Explain which correctness conclusions cannot be changed after expansion.
-- Keep Cron, Workflow and complete production management outside the main line.
+- Keep a complete Cron calendar engine, Workflow and complete production management outside the main line. Recurring jobs themselves are in scope.
 
 Use the links to revisit any gaps:
 

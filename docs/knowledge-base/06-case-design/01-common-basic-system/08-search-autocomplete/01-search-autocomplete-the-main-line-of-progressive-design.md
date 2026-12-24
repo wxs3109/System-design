@@ -13,7 +13,7 @@ Clarify:
 
 ### Latency budget
 
-Does the deadline start at the keystroke or when the request leaves the client? For 100 ms from the last keystroke to display, budget 20 ms to coalesce keystrokes, 30 ms for the network round trip, 40 ms for serving and 10 ms to render. Pass the [remaining deadline](../../../02-core-concepts/02-latency-throughput-and-tail-latency/03-latency-budget-deadline-and-critical-path.md) downstream. After 32 ms of server work, an optional lookup gets at most 8 ms, not another 40. On timeout return filtered base suggestions or an empty list.
+Does the deadline start at the keystroke or when the request leaves the client? For 100 ms from the last keystroke to display, budget 20 ms to coalesce keystrokes, 30 ms for the network round trip, 40 ms for serving and 10 ms to render. The 40 ms is the server's share of this budget, while the README's P99 < 50 ms is the outer server limit: at 50 ms the display takes about 110 ms, still close to the ~100 ms goal. Pass the [remaining deadline](../../../02-core-concepts/02-latency-throughput-and-tail-latency/03-latency-budget-deadline-and-critical-path.md) downstream. After 32 ms of server work, an optional lookup gets at most 8 ms, not another 40. On timeout return filtered base suggestions or an empty list.
 
 API:
 
@@ -86,7 +86,7 @@ Latency is bounded by prefix length. Cost: updates are expensive (changing one c
 1. **Build:** retain the filtered log for 30 days. Aggregate by locale and region, select candidates and build an immutable index.
 2. **Publish:** validate the snapshot before advancing its version pointer. Warm each replica before switching it to the new version.
 
-- **Aggregation:** count by (normalized query, locale, region) with exponential time decay (for example half-life of 7 days) so older events carry less weight. Drop candidates below a minimum count of distinct users (privacy threshold) and apply quality filters.
+- **Aggregation:** count by (normalized query, locale, region) with exponential time decay (for example half-life of 7 days) so older events carry less weight. Drop candidates below a minimum count of distinct users (privacy threshold) and apply quality filters. Count users by the daily pseudonym added at intake. A user gets a new pseudonym each day, so require the threshold within one day; adding up daily counts would count the same person many times.
 - **If logs outgrow the batch window**, sample a fixed fraction of events for popularity estimates. This saves aggregation work but makes close rankings noisier and misses rare terms. Do not use extrapolated sample counts to pass a privacy threshold.
 - **Build:** produce an immutable snapshot per locale; write to object storage with a version ID.
 - **Validation:** size within bounds of the previous version, golden prefixes still return expected head queries, no blocklisted entries, sample latency test. Fail → keep the old version and alert.
@@ -126,7 +126,7 @@ A breaking event makes `"earthquake <city>"` popular. The daily build shows it t
 ### Mechanism: streaming overlay
 
 - A stream processor (for example Flink or Kafka Streams) consumes the query log stream and keeps sliding-window counts (for example 5-minute and 1-hour windows) per (query, locale, region), using a heavy-hitters sketch (Count-Min Sketch plus a top-N heap, or Space-Saving) to bound memory.
-- A query is **trending** if its short-window rate is far above its long-term baseline (ratio test with a minimum count and the same privacy threshold).
+- A query is **trending** if its short-window rate is far above its long-term baseline (ratio test with a minimum count and the same privacy threshold, counted by the same pseudonym).
 - Every minute, the trend job emits a small overlay per locale: trending queries with boosted scores, typically thousands of entries. Servers pull it and build a small in-memory trie.
 - **At query time**, merge: top-$K$ from the base index and from the overlay, re-rank by score, dedupe, cut to the limit.
 

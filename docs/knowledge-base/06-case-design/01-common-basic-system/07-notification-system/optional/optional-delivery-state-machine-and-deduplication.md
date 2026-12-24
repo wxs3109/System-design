@@ -23,6 +23,8 @@ stateDiagram-v2
     RETRY_WAIT --> CANCELLED
 ```
 
+For push, each device send record runs this state machine on its own.
+
 Rules:
 
 - Claim only a queued or due retry task with no valid lease and time remaining. Atomically enter `SENDING` and set a fresh lease token, owner and expiry. Fence completions by token. Two dispatchers holding the same redelivered message: one wins.

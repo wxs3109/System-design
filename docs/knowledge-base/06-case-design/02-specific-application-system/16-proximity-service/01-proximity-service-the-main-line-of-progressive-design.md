@@ -63,7 +63,7 @@ Index: a table `geohash_index(geohash7, business_id)` with prefix lookups. For r
 
 ### Boundary problems and the fix
 
-1. Two points a meter apart can sit in cells with no common prefix (e.g. across the equator or prime meridian, or any cell edge).
+1. Two points a meter apart can sit in different cells. Across an ordinary cell edge the two cells often still share a shorter prefix; across a big border, such as the equator or the prime meridian, they share none.
 2. A point near the edge of the center cell has neighbors in the adjacent cell.
 
 Choose a block that covers the entire search circle. Near the equator, a 5 km query can use nine coarse cells or 25 finer ones. Verify coverage against the bounding box at the actual latitude, wrapping longitude at the date line. If neither block covers it, choose coarser cells or enumerate all intersecting cells.
@@ -139,7 +139,7 @@ Shard only if the index outgrows memory (e.g. you add rich attributes) or the re
 - Business detail cache: `business_id → detail`, read-through, invalidated on edit. This is the classic [Cache read path](../../../05-general-design-patterns/01-cache-read-path/README.md).
 - Hot cells (stadium, Times Square at New Year): cached per LBS process in addition to a shared cache, so a hot key does not hit one cache node; see [Hotspot and cross-shard operation](../../../02-core-concepts/08-partition-sharding-and-hotspot/04-hotspot-and-cross-shard-operation.md).
 
-Latency budget at p99 (200 ms): LB + LBS ~10 ms, 9 cell reads from cache/replica in parallel ~20–40 ms, distance filter and sort for a few thousand candidates < 5 ms, detail batch fetch ~20–40 ms. Comfortable margin; the risk is tail latency of fan-out, mitigated by caching and hedged reads on replicas.
+Latency budget at p99 (200 ms): LB + LBS ~10 ms, 9 cell reads from cache/replica in parallel ~20–40 ms, distance filter and sort for a few thousand candidates < 5 ms, detail batch fetch ~20–40 ms. "A few thousand" does not hold everywhere: near the equator, 9 cells of length 4 cover ~6,845 km², but the 5 km circle is only ~78.5 km². In a dense area, use the ring-by-ring search with small cells from [section 5](01-proximity-service-the-main-line-of-progressive-design.md#5-pressure-uneven-density--precision-by-radius-and-result-count), which stops early and keeps the candidate count this low. Comfortable margin; the risk is tail latency of fan-out, mitigated by caching and hedged reads on replicas.
 
 ### Multi-region
 
