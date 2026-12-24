@@ -88,6 +88,56 @@ flowchart TD
 
 Both confirmation paths must share the same idempotent ledger transition. While the outcome is unknown, show a pending status and a query link. Define when reconciliation or manual review takes over and what evidence permits a retry.
 
+## Double-entry postings and verified callbacks
+
+A payment's state says what happened to one payment. It does not say how much you owe each party today. A ledger answers that, and its entries can be checked.
+
+### Record both sides of every event
+
+An **account** is a named running total, such as "money the card processor owes us" or "money we owe River charity". Each event creates one ledger transaction with two or more **postings**. A posting adds a signed amount to one account. The postings of a transaction must sum to zero in each currency.
+
+In this example, a positive amount means something we hold, are owed or have spent. A negative amount means something we owe or have earned. Accountants call the two sides debit and credit.
+
+Store amounts as integers in the currency's smallest unit, with a currency code: USD 40.00 is `4000`. Binary floating point cannot represent many decimal amounts exactly. Not every currency has two decimals; the yen has none. When a fee does not divide evenly, round once and give the remainder to one side. A 2.9% fee on 1,050 cents is 30.45, so charge 30 and pass on 1,050 − 30 = 1,020.
+
+### Worked example: a donation, a fee and a refund
+
+A donor gives USD 40.00 to River charity through our site. The card processor keeps a fee of USD 1.20, which our site has agreed to absorb. Later the donor asks for the money back. The processor pays back the full amount, takes it from what it owes us and keeps its fee.
+
+| Account | Donation | Refund | Balance |
+|---|---|---|---|
+| Processor owes us | +3,880 | −4,000 | −120 |
+| Processing fees paid | +120 | 0 | +120 |
+| Owed to River charity | −4,000 | +4,000 | 0 |
+| **Sum** | **0** | **0** | **0** |
+
+After the refund we owe the charity nothing, we owe the processor 120 cents, and the fee is our cost. A single "donation refunded" status would hide that cost. A fee that your own platform keeps works the same way: post it as a negative amount to a "fees earned" account.
+
+### Never edit, add a reversal
+
+Do not update or delete a posting. If a USD 9.00 donation was posted to the wrong charity, add a transaction with the opposite signs, then post the correct one. Link both to the original and record why. The history shows the mistake, the correction and when each happened.
+
+Write all postings of a transaction in one database transaction, and reject it if the sum is not zero. Put a unique constraint on the event that caused it, such as `(donation_id, 'captured')`, so a retry cannot post it twice.
+
+The zero check catches a missing side or a wrong amount on one side. It does not catch a balanced entry to the wrong account, or an event that was never posted. Those need [reconciliation](#reconciliation-after-missed-events) against the processor's records.
+
+### Verify a callback before trusting it
+
+A callback, or webhook, arrives at a public URL, so anyone could send "donation succeeded". Many providers sign callbacks with a secret shared with you. They compute a keyed hash (HMAC) of a timestamp and the request body, and send it in a header. Someone without the secret cannot produce the right value.
+
+1. **Verify the signature** over the timestamp and the **raw bytes** of the body, before parsing. Parsing and re-encoding JSON can change spaces or field order, and then the hash no longer matches. Use a constant-time comparison.
+2. **Check the timestamp.** Reject a callback outside a short allowed window, so a copied request cannot be replayed much later.
+3. **Match the payment.** The payment, amount and currency must agree with your record.
+4. **Record the provider's event ID** under a unique constraint on `(provider, event_id)`. If it already exists, return a success response (2xx) and do nothing more.
+5. **Apply the change** through the same [conditional transition](#conditional-state-transition) as every other path. Post the ledger entries only if that update changed the row.
+6. **Commit steps 4 and 5 together, then return success.** If you crash before the commit, a provider that retries will deliver the event again.
+
+Steps 4 and 5 protect against different things. The event ID stops the same event from being processed twice. The conditional transition handles two *different* events that report the same success, or a late "pending" event after success.
+
+### When a full ledger is too much
+
+If you never hold or owe money, a payment status and the processor's reports may be enough. Like counts and page views do not need balanced postings. Use a ledger when several parties have a claim on the same money and you must explain every balance.
+
 ## Payment recovery metrics
 
 - Time spent in each state and age of the oldest unfinished operation;

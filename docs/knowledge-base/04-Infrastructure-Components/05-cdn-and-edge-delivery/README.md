@@ -102,6 +102,67 @@ Actively ask the CDN to delete or bypass an old object. This suits content that 
 
 Versioned URLs are the default update mechanism. Purging is a control operation that requires observation and origin protection. They can be combined.
 
+## Redirects: caching versus counting
+
+A redirect is a small response that tells the browser to go to another address, given in the `Location` header. Suppose a museum prints a QR code beside a painting. The code contains `https://go.museum.example/p/17`, and that address redirects to the painting's page.
+
+The printed code can never change, but its target can. The museum wants fast redirects, the ability to change or disable a target, and a count of scans. Caching helps the first goal and works against the other two.
+
+### Permanent and temporary redirects
+
+| Status | Meaning | Reusable from a cache when no header sets a lifetime? | Can a POST become a GET? |
+|---|---|---|---|
+| 301 | Permanent | Yes | Yes |
+| 308 | Permanent | Yes | No |
+| 302 | Temporary | No | Yes |
+| 307 | Temporary | No | No |
+
+Explicit headers change the caching defaults. `Cache-Control: max-age=60` lets a browser reuse a 302 for 60 seconds, and `no-store` stops caches from storing even a 301.
+
+The risky case is a 301 with no stated lifetime. Each browser chooses how long to keep it, and a CDN purge cannot reach a visitor's phone. If painting 17 later moves to another page, some phones may keep opening the old one. The museum therefore uses 302.
+
+### Who sees the scan?
+
+| Header on the 302 | Who may answer a repeat scan | Where every scan is visible |
+|---|---|---|
+| `no-store` | Origin only | Origin |
+| `max-age=0, s-maxage=60` | CDN for 60 s; the browser must ask again | CDN edge logs |
+| `max-age=3600` | The phone itself, or the CDN, for an hour | Nowhere |
+
+Take the second row. One PoP receives 20 scans a minute for an hour, or 1,200 scans. If the edge merges simultaneous misses, it contacts the origin at most once per 60 seconds, so about 60 times. The other 1,140 scans are edge hits. A counter at the origin would report 60, only 5% of the real number.
+
+The edge log has one line for each of the 1,200 requests, hits and misses alike. Count all edge lines, or count edge hits plus origin requests. Do not add all edge lines to the origin count: 1,200 + 60 = 1,260 counts every miss twice. Edge logs often arrive with a delay, so the total is not instant.
+
+### Changing or disabling a target
+
+Stale periods in different layers add up. Suppose the origin keeps targets in its own cache for 10 s and the edge keeps the redirect for 60 s. The museum changes the target at 10:00:00.
+
+1. Until 10:00:10 the origin may still hand out the old target.
+2. An edge that stores this answer at 10:00:10 may reuse it until 10:01:10.
+
+The worst case is 70 s, not 60 s. To promise 60 s, reduce the edge lifetime to 50 s. A purge usually makes the change faster, but set the promise from the lifetimes in case the purge is late or fails. If a target has a known end time, never cache it past that time.
+
+### Counting without delaying the visitor
+
+Do not make the visitor wait for a counter update:
+
+1. Look up the target.
+2. Put a small scan event (event ID, code, time) in a bounded memory buffer.
+3. Send the redirect.
+4. In the background, send the buffered events in batches to a queue. A consumer adds them to per-minute totals.
+
+If the queue is down and the buffer fills, drop events and record how many were dropped. Visitors are still redirected. With 50 scans a second on one server and a flush every 2 s, a crash loses about 100 scans.
+
+A batch that is retried after a timeout may arrive twice, so the consumer needs the event ID to [remove duplicates](../../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md). Batching also avoids updating one popular row on every scan; see [write hotspots](../../02-core-concepts/08-partition-sharding-and-hotspot/04-hotspot-and-cross-shard-operation.md#write-hotspots).
+
+### Exact or approximate?
+
+For a popularity chart, a small gap is acceptable and the steps above are enough. If the museum pays a partner per scan, save the event durably before redirecting. That adds latency, and a storage failure can now block the redirect. Also use `no-store`, or treat complete edge logs as the record.
+
+Decide what one count means, too. Link previews and bots also follow redirects, so 1,200 requests are not 1,200 people.
+
+When an address has moved for good and nobody needs counts, for example after a domain change, a cached 301 or 308 is the better choice.
+
 ## Protecting the origin during traffic spikes
 
 Reducing normal traffic does not mean the origin can be provisioned for nearly zero traffic. All of these events can suddenly raise the origin-fetch rate:
@@ -218,6 +279,7 @@ Introduce multi-CDN only when the failure risk or geographic differences of one 
 - [ ] Explained what the CDN caches and what the origin is.
 - [ ] Included correctness dimensions in the cache key without unbounded growth.
 - [ ] Defined TTL, versioned URLs, purging, and the staleness window.
+- [ ] For redirects, chose a cache lifetime that still allows target changes and complete counts.
 - [ ] Authorized private content at a safe point and prevented arbitrary origin bypass.
 - [ ] Explained segmentation or range behavior for video or large files.
 - [ ] Estimated hit rate, byte-hit ratio, origin-fetch bandwidth, and cost.
