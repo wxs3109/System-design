@@ -1,110 +1,100 @@
 # Queueing, Backpressure and Overload Protection
 
-A bounded queue can absorb a short burst. An unbounded queue can turn immediate rejection into failure after a long wait, consuming memory, connections and the caller's remaining time.
+A short queue absorbs a burst. An unlimited queue turns a quick rejection into a long wait that ends in failure anyway.
 
 ## Why queuing worsens near saturation
 
-Consider an M/M/1 queue with Poisson arrivals, independent exponential service times and a single server. With arrival rate $\lambda$, service rate $\mu$ and utilization $\rho=\lambda/\mu<1$, mean time in the system (waiting plus service) is:
+When it is busy, a server can complete 100 requests/s on average. How long does a request take, including the wait?
+
+| Arriving per second | Utilization | Average response time |
+|---:|---:|---:|
+| 50 | 50% | 20 ms |
+| 90 | 90% | 100 ms |
+| 99 | 99% | 1 s |
+
+From 50% to 90% utilization, the time grows five times. From 90% to 99% it grows another ten times. Requests do not arrive evenly. A busy server has no idle moments left in which to clear a small burst.
+
+The numbers come from the simplest queue model, M/M/1: one server, with arrivals and service times that vary randomly in a specific way (Poisson arrivals, exponential service times). With arrival rate $\lambda$ below service rate $\mu$:
 
 $$
 W=\frac{1}{\mu-\lambda}
 $$
 
-When $\lambda$ approaches $\mu$, the waiting time increases nonlinearly. For example, the average service capacity is 100 requests/s:
-
-- At 50 requests/s, mean response time is 20 ms.
-- At 90 requests/s, it is 100 ms.
-- At 99 requests/s, it is one second.
-
-Real workloads often have multiple workers and variable service times. Near saturation, small bursts can still cause long waits. Derive safe utilization from realistic load tests, not a universal CPU percentage.
+Real systems follow other curves, but waiting also rises steeply near full load. Find the safe utilization of your system with a load test, not with a universal percentage.
 
 ## Bounded Queue and Admission Control
 
-Decide before expensive work begins:
+How long should a queue be? Decide from the time a caller can wait, not from the memory you have. If the server completes 2,000 requests/s and a caller can wait 100 ms, about 200 requests may queue. A queue of 20,000 would fit in memory, but the last request would wait ten seconds.
 
-1. Check whether the request deadline is sufficient;
-2. Check per-tenant, per-priority and global concurrency quotas;
-3. Reject immediately when the queue reaches capacity or the expected wait exceeds the budget;
-4. Return explicit `429` or `503`, and `Retry-After` if necessary;
-5. Ensure observable state and bounded recovery for accepted tasks.
+Decide at the door, before expensive work begins:
 
-Size the queue from the wait budget. At 2,000 completions/s, 100 ms corresponds to roughly 200 queued requests at a steady service rate. A queue of 20,000 might fit in memory but take ten seconds to drain without new arrivals.
+1. Is there enough time left before the deadline?
+2. Is this caller within its limit?
+3. Is there room in the queue?
+
+If not, reject at once with `429` (this caller sends too much) or `503` (the service is overloaded), and say when to retry. A fast rejection lets the caller react. A slow failure holds its resources too.
 
 ## Propagating backpressure
 
-**Backpressure** tells upstream producers to slow down, pause intake or reject new work when a downstream stage cannot keep up.
+**Backpressure** tells the producer to slow down when the consumer cannot keep up.
 
-| Scenario | Backpressure method | Precautions |
+| Situation | How to slow the producer | Watch out for |
 |---|---|---|
-| Synchronous API | Concurrency caps, `429` or `503`, bounded connection pools | Clients need backoff and a retry budget. |
-| Message consumer | Reduce prefetch, pause a partition or lower concurrency | Monitor oldest message age as well as queue depth |
-| Streaming protocol | credit/window, bounded buffer | Prevent a slow consumer from holding up all partitions |
-| Batch tasks | Separate queues, quotas and priorities | Keep background tasks from starving interactive traffic |
+| API | Limit concurrency and return `429` or `503` | Clients must wait before retrying |
+| Message consumer | Fetch fewer messages, or pause | The age of the oldest message |
+| Stream between services | The receiver grants a number of messages | One slow receiver blocking the others |
+| Background jobs | Separate queue and limit | Jobs taking capacity from users |
 
-If callers retry without limit, backpressure only moves the backlog upstream. Align admission limits, queues, thread pools, database connections and downstream quotas.
+If callers retry without a limit, backpressure only moves the queue to another place.
 
 ## What Queue Buffering can and cannot solve
 
-While the queue is nonempty, let $B$ be the backlog, $\lambda$ the arrival rate and $\mu$ the processing rate:
+A queue grows by arrivals minus completions. After a burst, one million tasks are waiting. Workers complete 15,000 tasks/s while 10,000 new ones arrive each second, so the queue shrinks by 5,000 tasks/s:
 
 $$
-\frac{dB}{dt}=\lambda-\mu
+\frac{1{,}000{,}000}{15{,}000-10{,}000}=200\text{ s}
 $$
 
-A queue can absorb a short burst if workers have spare capacity after the peak. For one million queued tasks and a net drain rate of 5,000/s, the ideal catch-up time is:
-
-$$
-\frac{1{,}000{,}000}{5{,}000}=200\text{ s}
-$$
-
-A 60-second **drain-time** objective would be missed. Individual waiting time also depends on scheduling. Sustained arrivals above capacity require more capacity, less work or rate limiting. At equality there is no spare capacity to drain an existing backlog.
+The queue bought time, and spare capacity after the burst cleared it. If 15,000 tasks/s kept arriving, the queue would never shrink. If more arrived, it would grow forever. A queue cannot fix a lasting shortage. For that you need more capacity, less work or a limit on arrivals.
 
 ## Load Shedding and Graceful Degradation
 
-During overload, protect critical invariants and reserve capacity for recovery. One possible order is:
+A service can complete 8,000 requests/s. Suddenly 12,000 arrive each second, and it accepts them all, first come, first served. A request stays in the queue even if its caller has given up.
 
-1. Drop expired work where safe and return stored results for duplicate requests;
-2. Restrict large tenants, hot keys and low-priority traffic;
-3. Skip optional work such as personalization, recommendation explanations and prefetching;
-4. Return a permitted stale value, default or partial result and mark it as degraded;
-5. Reserve capacity for login, payment callbacks, status queries and control-plane recovery;
-6. Stop accepting new writes if necessary to prevent cascading failure.
+The queue grows by 4,000 requests/s. After five seconds, 20,000 requests are waiting, and a new one waits 2.5 seconds. But callers give up after one second. The server now spends its time on answers that nobody is waiting for, and the retries add even more requests. It is fully busy, and almost nothing useful gets done.
 
-Choose the degradation order by business impact. Do not reuse stale grants when authorization fails. A feed can often fall back from personalized rankings to recent posts from followed authors.
+Rejecting 4,000 requests/s from the start would have let the other 8,000 succeed. This is **load shedding**. If a queue has already built up, also drop the requests whose callers are gone. Which new ones should be rejected?
+
+| Traffic | Arrives | Accepted | Why |
+|---|---:|---:|---|
+| Payment results | 500/s | 500/s | Losing one leaves an order unclear |
+| Feed reads | 5,000/s | 5,000/s | The main purpose of the product |
+| Recommendations | 3,000/s | 2,500/s | The page works without them |
+| Exports | 3,500/s | 0/s | Can run later |
+
+A gentler step is **graceful degradation**: keep answering, but do less work per request. Show recent posts instead of a personal ranking, or a slightly old value from the cache. Mark the answer as reduced. Never reuse an old permission to save work.
 
 ## Fairness and Priority
 
-A large task at the front of a FIFO queue can delay small tasks behind it. A busy tenant can fill the whole queue. Options include:
+One customer submits 10,000 jobs, and a moment later another submits one. The service completes 100 jobs/s. In a single first-in, first-out queue, the second customer waits 100 seconds. With one queue per customer, served in turn, the job starts almost at once.
 
-- Independent queues or concurrency caps per tenant/traffic class;
-- Weighted Fair Queuing or Deficit Round Robin;
-- Interactive queries take precedence over background backfilling, but a minimum share is reserved for the background to prevent permanent starvation;
-- Split large tasks into small work units that can be preempted;
-- Cost-weighted tokens instead of counting both 1 KB and 1 GB requests as one.
-
-Priorities can cause starvation or priority inversion. Monitor rejections, wait times and completion latency by traffic class.
+- Give each customer or type of traffic its own queue or limit.
+- Count cost, not requests. A 1 GB export is not the same as a 1 KB read.
+- Split large jobs into small pieces, so that others can run in between.
+- Keep a small share for low-priority work. Otherwise it may never run.
 
 ## Why autoscaling cannot prevent immediate overload
 
-Autoscaling needs time to detect load, schedule instances and warm them up. Scaling the wrong tier can increase pressure on a slow dependency.
+Traffic doubles within ten seconds. A new server needs three minutes to be detected as necessary, started and warmed up. For those three minutes the existing servers must protect themselves by limits and short queues.
 
-A safer combination is:
-
-- Use concurrency limits and admission control for immediate protection.
-- Buffer brief bursts in bounded queues.
-- Scale on arrival rate, in-flight work, oldest task age and resource saturation.
-- Pre-scale for predictable events.
-- Respect global connection limits and third-party quotas as the fleet grows.
+- Before an event that you know about, add servers in advance.
+- Check that the database can take the connections and queries of the larger fleet. Otherwise scaling moves the overload there.
 
 ## Overload test
 
-Increase the **arrival rate** independently of response time. Record the following:
+Raise the arrival rate step by step beyond capacity, without waiting for replies, and ask:
 
-- At what load does successful throughput stop increasing?
-- When do p95, p99, queue wait and timeout rates rise sharply?
-- Which resource saturates first?
-- Are rejections fast, explainable and prioritized?
-- How long does it take to clear the backlog and restore normal latency?
-- Do retries, hedges or reconnects keep internal traffic high after external demand falls?
-
-Under overload, protect critical paths, reject excess work early and verify recovery.
+1. At what load do completed requests stop increasing?
+2. Are the extra requests rejected quickly, and are they the right ones?
+3. When the load falls again, how long does recovery take?
+4. Do retries keep the load high after the users have left?
