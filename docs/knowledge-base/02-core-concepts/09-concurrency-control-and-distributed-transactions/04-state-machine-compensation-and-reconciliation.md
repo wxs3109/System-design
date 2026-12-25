@@ -1,10 +1,10 @@
 # State Machine, Compensation and Reconciliation
 
-A Boolean success flag cannot distinguish a declined payment from an unanswered request. Persist intermediate states so recovery can decide what to do after a timeout or late callback.
-
 ## Why do we need a state machine?
 
-A provider can return a definitive result or leave the payment service unsure whether the charge completed:
+A table of payments has a column `paid`: true or false. Then a charge times out. Which value do you write? "False" is a claim that may be wrong. The app offers "pay again", and Ana pays twice.
+
+You need a third answer. So give the payment a **state**, and write down which steps are allowed:
 
 ```mermaid
 flowchart LR
@@ -15,11 +15,20 @@ flowchart LR
   UNKNOWN --> FAILED
 ```
 
-A timeout leaves the outcome unknown. Marking it `FAILED` and offering a new payment can cause a second charge.
+This is a **state machine**. It answers questions that a true/false column cannot:
 
-For each transition, specify its actor, preconditions and idempotency key. Distinguish terminal and recoverable states. Define how to handle timeouts, late callbacks and illegal transitions.
+| State | What the user sees | What the system does |
+|---|---|---|
+| `PROCESSING` | "Please wait" | Waits for the answer |
+| `UNKNOWN` | "We are checking your payment" | Asks the provider again and again |
+| `SUCCEEDED` | "Paid" | Nothing more. This is final |
+| `FAILED` | "Declined. Try another card" | A new attempt is a *new* payment |
+
+An arrow that is missing is as important as one that is there. There is no arrow from `SUCCEEDED` to `FAILED`.
 
 ## Conditional state transition
+
+Messages come late and in the wrong order. Ana's payment has succeeded, and then an old message says "failed". The update itself must refuse it:
 
 ```sql
 UPDATE payments
@@ -28,81 +37,83 @@ WHERE payment_id = :payment_id
   AND state IN ('PROCESSING', 'UNKNOWN');
 ```
 
-Treat this statement as one step in a local transaction. If exactly one row changes, insert balanced ledger entries and a success outbox row, then commit all three changes together. Roll back on error. For zero rows, compare the recorded result with the provider transaction. Guard failure callbacks too, so a late failure cannot overwrite `SUCCEEDED`.
+If one row changes, write the entries in the books and the outbox row in the *same* transaction. If no row changes, it is usually the same success for the second time, and there is nothing to do.
+
+The update for "failed" has the same condition. So whichever message comes last, it cannot overwrite a final state.
 
 ## Designing compensation for each Saga step
 
-Each Saga step defines at least:
+Write one line for each step *before* you build it. For the ticket shop:
 
-| Content | Questions |
-|---|---|
-| Forward action | Which change does the step commit? |
-| Idempotency key | What prevents a retry from repeating the effect? |
-| Compensation | Which action restores the invariant after a later failure? |
-| Retry policy | Which errors are retried and how often? |
-| Terminal failure | Who will handle it after permanent failure? |
-| Audit data | What evidence establishes the outcome? |
+| Step | Number that stays the same in retries | Way back |
+|---|---|---|
+| Hold the seat | `hold_id` | Free it. Or simply wait, because it expires |
+| Charge | `payment_id` | Refund, with its own number |
+| Issue the ticket | `ticket_id` | Mark it as invalid |
 
-Compensate in reverse dependency order where possible. A refund or cancellation creates a new record and may not recover every cost.
+Usually you go back in the opposite order. If a refund fails again and again, a person must look at it. It is Ana's money.
 
 ## Reconciliation after missed events
 
-Even with an outbox, retries and idempotent consumers, records can diverge:
+Everything is built correctly: states, conditions, outbox, retries. Can the data still be wrong? Yes. Perhaps a message from the provider never came, or somebody corrected a row by hand. No error appears. So once a day, compare *two independent records*:
 
-- The external system succeeds but the callback is permanently lost;
-- A bug marks an event as processed without applying its effect;
-- Manual operations bypass normal processes;
-- Two systems restore to different points in time;
-- Long-term failure exceeds the message retention period.
+| | Our books | Provider's list |
+|---|---|---|
+| Payments of yesterday | 10,000 | 10,003 |
+| Sum | 512,300 | 512,450 |
 
-Compare independent records at a common cutoff. Queue discrepancies for review or repair and retain evidence of every decision.
+The totals differ, so something is wrong. To see what, match the two lists by payment number. Perhaps some customers have paid and got nothing. Now you find them before they call.
 
-| Local record | Comparison source |
-|---|---|
-| Payment ledger | Provider settlement file |
-| Authoritative posts and eligible follow relationships | Timeline and feed entries |
-| Object metadata | Stored object inventory |
+Compare the same period on both sides. A payment at 23:59:59 may be in yesterday's list on one side and in today's on the other. So look at the neighbouring day before you call it missing.
 
 ## Making reconciliation reliable
 
-- Scan incremental windows or shards with stable cursors and checkpoints.
-- Make repairs idempotent and rate-limit them to protect live traffic.
-- Record discovery time, discrepancy type, repair outcome and manual decisions.
-- Support dry runs and verify a sample before enabling automatic repair.
+The comparison is a program, too, so it can be wrong:
 
-Case: [News Feed Observability and Recovery](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/12-observability-and-recovery.md).
+- **First only report.** Let a person check some of the differences. Then allow simple repairs automatically.
+- **A repair uses the normal way,** with the same condition and the same numbers. If the payment has been repaired in the meantime, nothing happens.
+- **Keep the position.** With ten million rows, it must be able to continue after a crash.
+- **Write down each decision.** Who changed what, when and why?
+
+See [News Feed Observability and Recovery](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/12-observability-and-recovery.md) for a comparison without money.
 
 ## Payment confirmation and recovery
 
+Here is the complete path of one payment:
+
 ```mermaid
 flowchart TD
-    A[Persist intent] --> B[Contact provider]
-    B -->|Confirmed| C[Post ledger entry]
-    B -->|Declined| D[Record failure]
-    B -->|Timeout| E[Mark unknown]
-    E --> F[Query or await callback]
-    F -->|Confirmed| C
+    A[Save the payment] --> B[Call the provider]
+    B -->|Paid| C[Write it in the books]
+    B -->|Declined| D[Save the failure]
+    B -->|Timeout| E[UNKNOWN]
+    E --> F[Ask, or wait for the provider's message]
+    F -->|Paid| C
     F -->|Declined| D
-    F -->|Unresolved| G[Reconcile and review]
+    F -->|No answer for a long time| G[Compare lists, then a person]
 ```
 
-Both confirmation paths must share the same idempotent ledger transition. While the outcome is unknown, show a pending status and a query link. Define when reconciliation or manual review takes over and what evidence permits a retry.
+Three ways lead to "Paid": the direct answer, the answer to our question, and the provider's message. Two of them can arrive in the same second. That is why all three must use the *same* conditional update. The first one changes the row and writes the books. The second one changes 0 rows and writes nothing.
+
+If you build a separate piece of code for each way, one of them will forget the condition.
+
+Decide in advance when to stop asking. For example: every few seconds at first, then every few minutes, and after 24 hours a person looks at it. "We do not know" is an honest state, but not a final one.
 
 ## Double-entry postings and verified callbacks
 
-A payment's state says what happened to one payment. It does not say how much you owe each party today. A ledger answers that, and its entries can be checked.
+A payment's state says what happened to one payment. It does not say how much you owe each party today. A **ledger** answers that, and its entries can be checked.
 
 ### Record both sides of every event
 
-An **account** is a named running total, such as "money the card processor owes us" or "money we owe River charity". Each event creates one ledger transaction with two or more **postings**. A posting adds a signed amount to one account. The postings of a transaction must sum to zero in each currency.
+An **account** is a named running total, such as "money the card processor owes us" or "money we owe River charity". Each event creates one ledger transaction with two or more **postings**. A posting adds an amount, positive or negative, to one account. The postings of a transaction must sum to zero in each currency.
 
 In this example, a positive amount means something we hold, are owed or have spent. A negative amount means something we owe or have earned. Accountants call the two sides debit and credit.
 
-Store amounts as integers in the currency's smallest unit, with a currency code: USD 40.00 is `4000`. Binary floating point cannot represent many decimal amounts exactly. Not every currency has two decimals; the yen has none. When a fee does not divide evenly, round once and give the remainder to one side. A 2.9% fee on 1,050 cents is 30.45, so charge 30 and pass on 1,050 − 30 = 1,020.
+Store amounts as whole numbers in the smallest unit: USD 40.00 is `4000`.
 
 ### Worked example: a donation, a fee and a refund
 
-A donor gives USD 40.00 to River charity through our site. The card processor keeps a fee of USD 1.20, which our site has agreed to absorb. Later the donor asks for the money back. The processor pays back the full amount, takes it from what it owes us and keeps its fee.
+A donor gives USD 40.00 to River charity through our site. The card processor keeps a fee of USD 1.20, which our site has agreed to pay. Later the donor asks for the money back. The processor pays back the full amount, takes it from what it owes us and keeps its fee.
 
 | Account | Donation | Refund | Balance |
 |---|---|---|---|
@@ -111,42 +122,36 @@ A donor gives USD 40.00 to River charity through our site. The card processor ke
 | Owed to River charity | −4,000 | +4,000 | 0 |
 | **Sum** | **0** | **0** | **0** |
 
-After the refund we owe the charity nothing, we owe the processor 120 cents, and the fee is our cost. A single "donation refunded" status would hide that cost. A fee that your own platform keeps works the same way: post it as a negative amount to a "fees earned" account.
+After the refund we owe the charity nothing, we owe the processor 120 cents, and the fee is our cost. A single status "donation refunded" would hide that cost.
 
 ### Never edit, add a reversal
 
-Do not update or delete a posting. If a USD 9.00 donation was posted to the wrong charity, add a transaction with the opposite signs, then post the correct one. Link both to the original and record why. The history shows the mistake, the correction and when each happened.
+Do not change or delete a posting. If USD 9.00 was posted to the wrong charity, add a transaction with the opposite signs, and then post the correct one. Later everybody can see the mistake and the correction.
 
-Write all postings of a transaction in one database transaction, and reject it if the sum is not zero. Put a unique constraint on the event that caused it, such as `(donation_id, 'captured')`, so a retry cannot post it twice.
-
-The zero check catches a missing side or a wrong amount on one side. It does not catch a balanced entry to the wrong account, or an event that was never posted. Those need [reconciliation](#reconciliation-after-missed-events) against the processor's records.
+Write all postings of a transaction in one database transaction, and refuse it if the sum is not zero. This check finds a wrong amount on one side. It does not find a wrong account. For that you need a [comparison](#reconciliation-after-missed-events).
 
 ### Verify a callback before trusting it
 
-A callback, or webhook, arrives at a public URL, so anyone could send "donation succeeded". Many providers sign callbacks with a secret shared with you. They compute a keyed hash (HMAC) of a timestamp and the request body, and send it in a header. Someone without the secret cannot produce the right value.
+The provider's message (a **callback** or webhook) arrives at a public address, so anybody could send "donation succeeded". Check three things: the provider's **signature**, the **time** of the message, and your **own record**. Payment, amount and currency must fit.
 
-1. **Verify the signature** over the timestamp and the **raw bytes** of the body, before parsing. Parsing and re-encoding JSON can change spaces or field order, and then the hash no longer matches. Use a constant-time comparison.
-2. **Check the timestamp.** Reject a callback outside a short allowed window, so a copied request cannot be replayed much later.
-3. **Match the payment.** The payment, amount and currency must agree with your record.
-4. **Record the provider's event ID** under a unique constraint on `(provider, event_id)`. If it already exists, return a success response (2xx) and do nothing more.
-5. **Apply the change** through the same [conditional transition](#conditional-state-transition) as every other path. Post the ledger entries only if that update changed the row.
-6. **Commit steps 4 and 5 together, then return success.** If you crash before the commit, a provider that retries will deliver the event again.
-
-Steps 4 and 5 protect against different things. The event ID stops the same event from being processed twice. The conditional transition handles two *different* events that report the same success, or a late "pending" event after success.
+Then, in *one* transaction, save the event number, use the same [conditional transition](#conditional-state-transition) as everywhere else, and write the books only if the state changed. Only after that answer "received". If you crash before, the provider sends the message again.
 
 ### When a full ledger is too much
 
-If you never hold or owe money, a payment status and the processor's reports may be enough. Like counts and page views do not need balanced postings. Use a ledger when several parties have a claim on the same money and you must explain every balance.
+If you never hold money for others, a payment state and the provider's reports may be enough. Likes and page views do not need balanced postings. Use a ledger when several parties have a claim on the same money and you must explain every balance.
 
 ## Payment recovery metrics
 
-- Time spent in each state and age of the oldest unfinished operation;
-- Counts of operations in `UNKNOWN`, `COMPENSATING` and `MANUAL_REVIEW` where applicable;
-- Callback latency, duplicate callbacks and invalid transitions;
-- Compensation success rate and number of retries;
-- Discrepancy rate, age and repair backlog;
-- The difference between the ledger and external settlement amounts.
+Which numbers show that this works? Count what is *stuck* and what does *not fit*:
+
+| Number | Why |
+|---|---|
+| Age of the oldest payment in `UNKNOWN` | Somebody has been waiting for so long. An average would hide it |
+| Refunds that are not confirmed after a day | Somebody else's money |
+| Differences in the daily comparison, and how old they are | Something fails without an error |
+| Refused state changes | A few are normal. A sudden rise is a bug, or an attack |
+| Sum in our books minus sum at the provider | Must be explained down to the last cent |
 
 ## The cost of recoverable workflows
 
-State machines, compensation, and reconciliation add table, event, worker, and operational costs, but they turn inevitable partial failures into observable, recoverable business states. For payment, inventory, and customer data platforms, this is more realistic than pursuing one “magic atomic transaction” that covers all systems.
+All this costs tables, jobs, and people who look at the rest. For a payment of 100, a lost event is expensive, so it is worth it. For the number of likes, it is not. Keep the likes themselves, and count them again at night.

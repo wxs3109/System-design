@@ -34,7 +34,7 @@ Sum the good counts and valid counts separately across instances or regions, the
 A system that returns wrong prices quickly is worse than one that is down. Techniques:
 
 - **Black-box probers** issue requests with known correct answers (synthetic accounts, canary data).
-- **Reconciliation** compares two independent sources (ledger vs payment provider, see [DLQ, replay, reconciliation and verification](../../02-core-concepts/06-idempotency-retry-and-deduplication/04-dlq-replay-reconciliation-and-verification.md#reconciliation-catches-failures-that-retries-miss)).
+- **Reconciliation** compares two independent sources (ledger vs payment provider, see [Reconciliation after missed events](../../02-core-concepts/09-concurrency-control-and-distributed-transactions/04-state-machine-compensation-and-reconciliation.md#reconciliation-after-missed-events)).
 - **Degradation marker**: responses served from fallback (stale cache, default recommendations) are marked and counted as "degraded", a separate quality SLI.
 
 ### Freshness for asynchronous systems

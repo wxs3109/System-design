@@ -29,8 +29,6 @@ An **invariant** is a rule that must never be broken. Placing an order has two:
 
 Who must see a change, and how soon? The next *order* must see the reduced stock at once. Otherwise the jacket is sold twice. The product *page* may show the old number for a minute.
 
-“Eventually consistent” is not a sufficient contract. It only says that the copies will agree some time after the changes stop, if they can reach each other. Say which action may see old data, and for how long.
-
 ### Match each mechanism to a problem
 
 Only now choose tools. Each one must answer a problem that you have already found:
@@ -88,8 +86,6 @@ The author now waits for one save, perhaps 20 ms. The million writes have not di
 |---|---|
 | A task runs twice | At most one entry per follower and post |
 | Tasks pile up | A measurement of how long posts take to appear |
-| A task disappears without an error | A regular comparison of feeds with saved posts |
-| The author deletes the post in the meantime | A check that the post still exists before it is shown |
 
 Defer work only if the user can accept the delay and you can meet these obligations. [Asynchronous processing](05-synchronous-asynchronous-and-event-driven-architecture/README.md) explains how. The complete case is [News Feed Evolution](../06-case-design/02-specific-application-system/03-news-feed/README.md#how-the-nine-versions-build-on-each-other).
 
@@ -117,7 +113,6 @@ Decide it for each operation. What does a wrong or old answer cost?
 | Search for events | Almost nothing | Answer from the local copy |
 | Show the seat map | A click on a seat that is gone | Show it with the time of the last update |
 | Reserve a seat | Two owners | Only the region in charge may confirm |
-| Send the confirmation | Nothing. The booking is already decided | Send it. If the email service cannot be reached, save it and try again |
 
 CAP is about this broken connection only. If the regions can communicate and booking is slow, look at latency instead. [CAP and consistency models](03-cap-and-consistency-model/README.md) gives the exact definitions. For the case, see [Ticket Booking](../06-case-design/02-specific-application-system/08-ticket-booking/README.md).
 
@@ -139,9 +134,5 @@ This table is a map, not something to learn now. Come back when you meet one of 
 | Work can be done later, or arrives in bursts | [Queue](05-synchronous-asynchronous-and-event-driven-architecture/02-how-to-asynchronously-message-model-and-selection.md#work-queues-and-competing-consumers) | Work that is done twice |
 | A machine fails, or there are too many reads | [Replica](03-cap-and-consistency-model/04-replication-quorum-and-conflict-handling.md) | Deleted data. It is not a backup |
 | The data or writes are too much for one machine | [Shard](08-partition-sharding-and-hotspot/README.md) | One very popular item |
-| A request got no reply | [Retry](06-idempotency-retry-and-deduplication/README.md) | Doing the same thing twice |
-| A service you call keeps failing | [Circuit breaker](07-fault-tolerance-graceful-degradation-and-disaster-recovery/02-bulkhead-circuit-breaker-and-graceful-degradation.md) | What to show the user instead |
-| Only one worker at a time may do something | [Distributed lock](09-concurrency-control-and-distributed-transactions/02-optimistic-lock-pessimistic-lock-and-lease.md) | A slow worker that continues after losing the lock |
-| Data is saved, but the message about it gets lost | [Outbox](05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md) | Messages that arrive twice |
 
 After this stage, [Infrastructure Components](../04-Infrastructure-Components/README.md) shows the products that provide these mechanisms, and [Case Design](../06-case-design/README.md) combines them into complete systems.

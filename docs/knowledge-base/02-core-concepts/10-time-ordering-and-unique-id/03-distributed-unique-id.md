@@ -2,78 +2,84 @@
 
 ## Requirements for an identifier
 
-- Must IDs be globally unique or only unique within one tenant?
-- Does the application need approximate time order or offline generation?
-- Are identifiers predictable? Do they reveal creation time, worker identity or traffic volume?
-- How large are the index entries, and will routing by ID spread the load?
+A database that counts 1, 2, 3 is the simplest way to number things. Why look for anything else? Three situations break it:
+
+- **There are eight shards.** Each one counts 1, 2, 3, so order 57 exists eight times.
+- **The phone is offline.** It needs a number for a new note *now*, without asking anybody.
+- **The number is visible.** Your order has number 1,204 today and 1,310 tomorrow. Now a competitor knows how much you sell. And everybody can try number 1,205.
+
+So ask before you choose: who creates the number? Who can see it? Must it sort by time? How long may it be?
 
 ## Comparing ID generation strategies
 
-| Solution | Advantages | Disadvantages | Suitability |
+| Kind | Looks like | Good | Bad |
 |---|---|---|---|
-| Database sequence | Compact, simple allocation | Requires coordinated allocation, can reveal volume and does not imply commit order | Internal primary keys |
-| Range allocation | Fewer calls to a central allocator | Node failure leaves gaps | Multiple writers where gaps are acceptable |
-| Random UUID (v4) | Local generation, difficult to predict with a secure random source | Random inserts can increase index costs | Public resource IDs |
-| Time-prefixed IDs such as UUIDv7 or ULID | Local generation and approximate time order | Expose time and do not guarantee event order within a millisecond | Logs and events |
-| Snowflake-style 64-bit ID | Compact, roughly time-ordered, high throughput | Requires clock and worker ID management | High-volume internal keys |
-| Content addressing | Identical bytes yield the same identifier for deduplication | Editing the content changes the identifier | Immutable blobs and definition versions |
+| **Counter in the database** | `1204` | Short, simple | One place must be asked. Shows how much you sell |
+| **Blocks** | Server 1 gets 1–1,000, server 2 gets 1,001–2,000 | Asks only once per 1,000 | Gaps, if a server stops. Not in order of time |
+| **Random (UUID v4)** | `f47ac10b-58cc-4372-…` | Anybody can create one, offline. Cannot be guessed, if made with a secure generator | Long. New rows land everywhere in the index |
+| **Time + random (UUID v7, ULID)** | Begins with the time | Created offline, and new rows are close together | Shows when it was created |
+| **Time + machine + counter (Snowflake)** | A 64-bit number | Short, about in order of time, very fast | Needs clocks and machine numbers |
+| **Hash of the content** | `sha256:9f86d0…` | The same file gets the same ID | Changes when the content changes |
+
+Why does "everywhere in the index" matter? An index is sorted. If new IDs grow with time, all new entries go to the end, and that is fast. Random ones go to many different places, and that is slower in a very large table.
+
+Two random IDs can be the same. With 122 random bits, this is so unlikely that you can ignore it in planning. Still keep a unique key in the table.
 
 ## Snowflake-style identifiers
 
-Combine a time field, a worker identifier and a per-time-unit sequence. This permits local generation with a compact index and approximate time ordering.
+How can 1,000 machines create numbers without asking each other, and never the same one? Put three parts together:
 
-- Keep worker assignments unique across live generators and safe across restarts.
-- If the clock moves backward, pause or advance a durable logical time instead of reusing a previous range.
-- When the sequence is exhausted, wait for the next time unit rather than wrapping.
-- Hash the ID for routing if range partitioning concentrates all new writes on one shard.
+| Time in ms | Machine | Counter within this ms |
+|---|---|---|
+| 41 bits | 10 bits: 1,024 machines | 12 bits: 0 to 4,095 |
+
+Two machines differ in the second part. On one machine, two numbers differ in the time or in the counter. So one machine can create 4,096 numbers per millisecond.
+
+Because the time comes first, larger numbers are *about* newer. Not exactly: the clocks of two machines differ by some milliseconds.
+
+What can go wrong?
+
+- **The clock goes back.** The machine is in a millisecond that it has already used, and it creates the same numbers again. So remember the last time, and wait until the clock has passed it.
+- **Two machines have the same number.** Then all protection is gone. Give the numbers out from one place, for a limited time.
+- **The counter is full.** Wait for the next millisecond. Do not begin at 0 again.
+
+If you divide data by *ranges* of such IDs, all new rows go to the last shard. Divide by a hash of the ID instead.
 
 ## Public and internal IDs
 
-Sequential public IDs can reveal business volume and make resources easy to enumerate. A random public ID can coexist with a compact internal key. Neither replaces tenant and authorization checks.
+You can have both: a short number inside, and a random one in the link: `/orders/x7Kp2mQ9`. Then nobody sees how much you sell, and nobody can guess the next one.
+
+But **an ID is not a permission.** Links are forwarded, saved and logged. Whoever opens order `x7Kp2mQ9` must still be asked: is this yours?
 
 ## Resource IDs and idempotency keys
 
-| Identifier | Meaning |
-|---|---|
-| `resource_id` | The object being created or updated |
-| `idempotency_key` | One logical request or business intent, scoped to the caller, tenant and operation; not the caller's identity |
-| `event_id` | One recorded change, stable across redelivery |
-| `operation_id` | One logical operation, potentially spanning multiple executions |
-| `attempt_id` | One execution attempt |
+One export produces several different numbers. Mixing them up causes real errors:
 
-Within the API's retention window, retry a creation with the original scoped key and matching payload to recover the same resource ID. Each worker execution gets a new attempt ID. Authenticate the caller separately.
+| Number | Answers | Ana asks for an export. The worker crashes once |
+|---|---|---|
+| `idempotency_key` | Is this the same *wish*? | Created by her app. Stays the same if it sends the request again |
+| `operation_id` | Which export? | One |
+| `attempt_id` | Which try? | Two: the first worker and the second |
+| `event_id` | Which message? | "Export finished": one, even if it is delivered twice |
+| `resource_id` | Which file? | One |
+
+Typical mistakes: a new `idempotency_key` for each try gives two exports. The same `attempt_id` for both workers means that you cannot tell the late result of the first one from the second.
 
 ## Choosing a short code for a URL
 
-For the [URL shortener](../../06-case-design/02-specific-application-system/01-url-shortener/README.md), choose a code that meets these requirements:
+A link shortener needs codes such as `aZ3k9Qx`. With 62 characters (a–z, A–Z, 0–9) and seven places, there are $62^7\approx3.5$ trillion codes. Choose one at random, and insert it only if it is free.
 
-- Fit the allowed URL length;
-- Prevent collisions from overwriting existing mappings;
-- Support concurrent generation at peak load;
-- Resist enumeration if required;
-- Spread requests across shards.
-
-Common choices:
-
-- **Sequence encoded in Base62:** compact and predictable. Use one allocator or disjoint ranges to avoid collisions.
-- **Random Base62:** generate locally, insert conditionally and retry collisions. Collisions become more frequent as the namespace fills.
-- **Truncated URL hash:** handle collisions explicitly and decide whether the same URL can have several short codes.
+How often is a code taken? If 35 billion links exist, 1% of all codes are used. So about 1 in 100 attempts must be repeated. That is no problem. See the [URL shortener](../../06-case-design/02-specific-application-system/01-url-shortener/README.md).
 
 ## Identifying operations and worker attempts
 
-In [From Item to Operation](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/08-from-item-to-operation-define-how-to-become-a-run.md#triggers-and-submission-keys):
-
-- `operation_id` identifies one logical operation across executions;
-- `attempt_id` identifies one worker execution;
-- A scoped `idempotency_key` lets a retried submission return the same operation;
-- A content hash can identify an immutable definition version;
-- Scope lookups by tenant and propagate only the correlation IDs needed for diagnostics.
+The same idea in a larger system: [From Item to Operation](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/08-from-item-to-operation-define-how-to-become-a-run.md#triggers-and-submission-keys). One operation has several attempts, and the attempt with the highest number may save the result.
 
 ## Identifier design checklist
 
-- Within which namespace must IDs be unique, and what happens on collision?
-- Is approximate time order enough, or is an explicit sequence required?
-- How does the generator handle clock rollback, sequence exhaustion and worker ID reuse?
-- Will the ID cause shard hotspots or random B-tree inserts?
-- Will external exposure reveal information or facilitate enumeration?
-- Are different identities used for a business intent, resource, event, and execution attempt?
+- Who creates the ID? Does it work without a network?
+- What happens if two are the same? Who notices?
+- What does it tell a stranger?
+- Does it have to sort by time, or do you need a real sequence number?
+- What happens if the clock goes back?
+- Is there still a check of permission behind it?

@@ -2,22 +2,19 @@
 
 ## What makes a request idempotent?
 
-Repeating one logical operation has the same intended effect as executing it once. The response can differ and each attempt still costs resources.
+An operation is **idempotent** if doing it twice has the same effect as doing it once. Setting the volume to 5 is idempotent. "One step louder" is not.
 
-| Example | Idempotent? | Why |
+| Request | Idempotent? | Why |
 |---|---|---|
-| `GET /users/42` | Yes | Reads the profile without modifying it. |
-| `DELETE /users/42` | Yes | The target remains absent even if a retry returns 404. |
-| `PUT /profiles/42` | Yes, for replacement | Reapplying the same representation sets the same state. |
-| `POST /payments` | Not by default | Each call could create a new payment. |
-| `POST /payments` with enforced idempotency | Within the key's scope and lifetime | Attempts map to one operation. |
-| `balance = balance + 100` | No | Each execution adds another 100. |
+| Set the address of user 42 to X | Yes | The second time, it is X already |
+| Delete user 42 | Yes | Gone is gone, even if the second answer is `404` |
+| Add 100 to the balance | **No** | Each time adds 100 |
 
-Check the implementation, not just the method name. A unique payment row does not by itself prevent a second charge or receipt. Check request handling, database writes and external effects separately.
+"Create a payment" is like the last row, so you must build it yourself. The rest of this lesson does that.
 
 ## Scope the key to one intent
 
-Generate a unique key before the first attempt and persist it across retries and restarts:
+The app creates a random key *before* the first attempt and saves it on the phone, so that it survives a restart:
 
 ```http
 POST /payments HTTP/1.1
@@ -27,48 +24,76 @@ Content-Type: application/json
 {"order_id": "order-123", "payee": "shop-7", "amount": 5000, "currency": "CAD"}
 ```
 
-Use the same key for another attempt at this payment, not for a new purchase. Require non-null values and enforce uniqueness on `(scope, idem_key)`, where `scope` identifies the authenticated tenant, caller and operation. Authorize access before replaying a result. The key is not a credential.
+The amount is in cents, so this is 50 dollars.
+
+One key stands for one *intent*. Ana presses twice because nothing happened: the same intent, the same key. She buys the same thing again next week: a new intent, a new key.
+
+Could you use "customer + amount" as the key instead? No. Two coffees on the same morning would become one.
+
+On the server, a key is valid only for the user who sent it. Otherwise, somebody who guesses Ana's key gets to see her payment. So the unique rule covers `(user, operation, key)`, and the server checks the sign-in first.
 
 ## Bind the key to a request fingerprint
 
-Fingerprint the normalized order, payee, amount and currency. Here amounts are in cents. Specify defaults and field ordering. Exclude per-attempt timestamps and trace IDs. Reject a different fingerprint under the same key, for example with `409 Conflict`. Otherwise a request for CAD 80 might replay a success for CAD 50.
+An app has a bug and uses the same key for a payment of 50 and, later, one of 80. If the server looks only at the key, it answers the second one with "success", although only 50 were paid.
+
+So save a **fingerprint** with the key: a hash of the fields that matter, such as order, payee, amount and currency. Leave out what changes with each attempt, such as the time. Same key and same fingerprint: return the saved result. Same key and another fingerprint: refuse, for example with `409`.
 
 ## Claim the key atomically before writing
 
-A separate lookup followed by an unconditional insert lets two callers race. Make the unique constraint choose the winner. Store the fingerprint, status, resource ID, replayable response and expiry alongside the key.
+Ana presses twice very quickly, and the two requests reach two servers:
 
-This **transaction pseudocode** creates a local pending payment, not a successful charge. `insert_if_absent` returns the affected-row count for the unique key and raises on other errors.
+| Server 1 | Server 2 |
+|---|---|
+| Is the key there? No | |
+| | Is the key there? No |
+| Creates a payment | Creates a payment |
+
+"Look, then write" is not safe. Let the database decide: both servers *insert* the key, and a unique rule lets only one succeed. All in one transaction:
 
 ```pseudocode
 begin transaction
-claimed = insert_if_absent(scope, key, hash, IN_PROGRESS)
+claimed = insert_if_absent(user, key, fingerprint)
 if claimed == 0:
     rollback
-    return resolve_existing(scope, key, hash)
+    return saved_result(user, key, fingerprint)
 
-insert_payment(payment_id, order_id, payee, amount, currency, PENDING)
-insert_outbox(ChargeRequested, payment_id)
-result = accepted(202, payment_id)
-save_result(scope, key, SUCCEEDED, result)
+insert payment (id, order, amount, status = PENDING)
+insert outbox row (charge this payment)
+save the reply "202, payment p_9 is pending" with the key
 commit
-return result
+return the reply
 ```
 
-Here `SUCCEEDED` describes **creation of the payment request**. The payment itself remains `PENDING`. Roll back on errors before commit. If the commit outcome is unknown, resolve it using the same key.
+Look at what this protects:
 
-Read the existing record in a fresh transaction. Check the fingerprint first, then replay `SUCCEEDED` or a stored `FAILED_FINAL` result. For a separately committed `IN_PROGRESS` claim, wait briefly or return a status link. If no committed record is visible, retry the claim within budget; never bypass it.
+- **A crash before the commit** leaves nothing behind. The next attempt starts clean.
+- **A crash after the commit** leaves everything, including the reply. The next attempt gets it.
+
+Keep the keys at least as long as an app may still retry, for example some days.
+
+Notice the word `PENDING`. This code has *created* a payment. It has not charged anybody yet.
 
 ## External side effects
 
-1. Publish the committed charge command through the [transactional outbox](../05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md#transactional-outbox).
-2. For this single-charge example, use the payment ID as the stable provider key. If a payment has several distinct provider operations, persist a separate key per operation and reuse it for every transport retry. After a timeout, query its status or retry only under the provider's idempotency contract.
-3. Deduplicate callbacks by provider event ID and guard payment state transitions.
-4. Reconcile unresolved outcomes with provider records. Without safe retry or a reliable status query, escalate for review rather than issuing another charge.
+The money is moved by a payment provider, another company. Its system cannot be part of our transaction. So there are two links, and each needs its own protection:
+
+| Link | Key | Protected by |
+|---|---|---|
+| App → our service | Chosen by the app | Our unique rule |
+| Our service → provider | Our payment number `p_9` | The *provider's* promise |
+
+A worker reads the outbox row and calls the provider with `p_9`. The call times out. What now?
+
+1. **The provider promises to charge once per key,** and still remembers the key: send it again with `p_9`.
+2. **It does not, but you can ask for the status:** ask, and wait until the answer is final.
+3. **Neither:** mark the payment as `UNKNOWN` and let a person compare it with the provider's list. Do not charge again.
+
+Read in the provider's documentation what is promised, and for how long. Many forget keys after a day or so.
 
 ## Design checklist
 
-- Which attempts share a key, and when does a new intent require a new key?
-- Which fields determine whether two requests match?
-- Does one transaction commit the claim, business write, outbox row and replayable result?
-- Who resolves stalled requests or unknown provider outcomes?
-- What prevents a second charge after the key expires?
+- Who creates the key, and does it survive a restart of the app?
+- What happens if the same key comes with other content?
+- Are key, business data, outbox row and reply saved in one transaction?
+- For each outside company: what does it promise about repeated calls, and for how long?
+- Who looks after payments that stay `PENDING`?

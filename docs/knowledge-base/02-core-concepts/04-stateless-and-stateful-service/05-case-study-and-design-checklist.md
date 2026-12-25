@@ -1,55 +1,64 @@
 # State Management Case Studies and Design Checklist
 
+Two cases show the whole method: find the state, ask what its loss costs, and choose a place.
+
 ## Shopping cart: where should state live?
 
-| Location | Benefit | Limitation |
-|---|---|---|
-| Instance memory | Simple, fast reads | Affinity cannot survive process loss or guarantee cross-device access. |
-| Client cookie | No server lookup for display | Size and privacy limits. A signature detects modification but does not guarantee current prices. |
-| Shared cart store | Cross-device access and recoverability | Remote latency and concurrent merge rules |
+Ana puts a lamp into her cart on the phone and wants to pay on her laptop in the evening. Test three places against this:
 
-A shared cart can use an anonymous cart ID before sign-in and an explicit merge on login. Always revalidate price and availability against their authorities at checkout.
+| Place | Server restarts at noon | Laptop in the evening |
+|---|---|---|
+| Memory of one server | Cart is gone | Not there |
+| Cookie on the phone | Still there | Not there |
+| Shared cart store | Still there | There |
+
+Only the shared store passes both tests, if Ana is signed in on both devices. Then the store finds the cart by her account. It is also the most work: each change is a remote write, and phone and laptop can change the cart at the same time.
+
+At checkout, ask the price and stock again. The cart is a list of wishes, not a promise.
+
+Another shop may have other tests. If its carts are needed only on one device, and may disappear when the cookie is deleted, then the cookie is good enough. The better place is the cheapest one that passes *your* tests.
 
 ## Video upload: durable multipart progress
 
-An upload can outlast an API instance. Persist the upload ID, completed parts and final object version in storage or a metadata service. Keep API instances replaceable by using them for authorization and scoped upload credentials.
+Ana uploads a video of 2 GB. After 1.4 GB her train enters a tunnel. Must she start again?
 
-Retry `CompleteUpload` with the original upload ID and part list. Record the result so a retry can return the same object version. Reject a different part list under the same completed ID. See [Video Streaming](../../06-case-design/02-specific-application-system/05-video-streaming/README.md#end-to-end-request-flow).
+Cut the file into parts of 10 MB. That makes 200 parts, and 140 have arrived. Suppose the API server restarts while Ana is in the tunnel. If the only list of finished parts was in its memory, and the storage cannot list them either, all 200 must be sent again. If it is stored durably, any server can tell her app: "These 60 are missing."
+
+| State | Place |
+|---|---|
+| Upload number, owner, finished parts | Database or the object storage itself |
+| The parts | Object storage |
+| Nothing | API server |
+
+The parts do not pass through the API server. It checks that Ana may upload, and gives her app a permission to write directly to the storage. So a restart of the API server does not stop a part that is on its way.
+
+One moment is left. The app says "all parts are there, finish the video", and the answer gets lost. So it asks again with the same upload number. The server has saved the result and returns the *same* video, not a second one. If the list of parts is different this time, it refuses. See [Video Streaming](../../06-case-design/02-specific-application-system/05-video-streaming/README.md#end-to-end-request-flow).
 
 ## Common state management mistakes
 
-| Claim | Missing safeguard |
+| Claim | Ask back |
 |---|---|
-| Stateless APIs are highly available. | Shared dependencies still need fault isolation and recovery. |
-| Sticky sessions preserve state. | Externalize or rebuild state, or explicitly accept a new sign-in. |
-| The cache owns the data. | Identify the authoritative store and its backup policy. |
-| A lease prevents duplicate execution. | Fence former owners and make commits idempotent. |
-| Replicas prevent data loss. | Test backup restoration after accidental deletion. |
-| Autoscaling solves growth. | Check downstream quotas, connection limits and hot partitions. |
+| "Our servers are stateless, so we are highly available." | And if the session store fails? |
+| "Sticky sessions keep the state." | And if that server restarts? |
+| "It is in the cache." | Who has the original? |
+| "The lease prevents double work." | And if the first worker wakes up late? |
+| "We have three replicas, so nothing can get lost." | And if somebody deletes the wrong table? |
+| "We scale automatically." | And how many connections does the database allow? |
 
 ## State management worksheet
 
-Copy once for each component:
+One row for each kind of state. This is the chat gateway from [the third lesson](03-long-connection-sticky-routing-and-connection-draining.md#case-chat-system) and the live scores from [the fourth](04-scaling-and-recovery-of-stateful-service.md#recovery-protocol):
 
-```markdown
-- Component and authoritative state:
-- Temporary or derived state:
-- Scope: request, user, connection, partition or global
-- Impact of instance loss:
-- Recovery source and time objective:
-- Routing and ownership rules:
-- Fencing and concurrent writers:
-- Migration and connection draining:
-- Metrics and recovery tests:
-```
+| State | Authority | If the server dies | Recovery source | Time to recover | Who stops the old owner? |
+|---|---|---|---|---|---|
+| Open connections | Gateway | Users are cut off | Phones reconnect | Seconds for one phone, at least a minute for all 60,000 | Not needed |
+| Live scores | One worker per match | Scores stand still | Snapshot and log | One to two minutes | Higher ownership number |
+| Your state | | | | | |
 
 ## State management checklist
 
-- When success is reported, where is the result durable and across which failure domains?
-- Does losing local state affect latency, interrupt a session or violate correctness?
-- What happens if the session store is unavailable or affinity breaks?
-- How do clients resume after draining without reconnecting all at once?
-- Which partitions are hot, and what fences the old owner after reassignment?
-- Can snapshot restoration and replay finish within the recovery time objective?
-- Can backfill or autoscaling exhaust capacity reserved for live requests?
-- Has a restore drill verified the recovered data, not just the backup job?
+- When we say "done", where is it saved?
+- Does losing a server cost time, annoy users or break a fact?
+- What still works if the shared store is down?
+- Do clients come back spread out, or all at once?
+- Has somebody restored the data from the backup and *checked* it?

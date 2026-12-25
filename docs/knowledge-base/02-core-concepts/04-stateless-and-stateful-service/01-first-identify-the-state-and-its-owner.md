@@ -1,50 +1,59 @@
 # Identifying State and Its Owner
 
-Before calling a service stateless, list what a process holds. Can a replacement reconstruct what it needs from a request, durable records and logs? Distinguish losing performance from losing a business fact.
+A food delivery app runs on several servers. At noon, server 3 loses power and never comes back. What is gone?
+
+That question finds the **state**: everything that a server remembers from one request to the next. If nothing important is gone, any other server can continue, and the service is called **stateless**. The system still has state. It is only kept somewhere else.
 
 ## What can disappear with an instance?
 
-| State | Example | Consequence of loss | Typical home |
-|---|---|---|---|
-| Authoritative fact | Balance, post, seat ownership | Incorrect result or permanent loss | Durable database with constraints |
-| Coordination | Lease, leader epoch, task owner | Concurrent writers or stalled work | Coordination store with fencing |
-| Session | Login context | Sign-in required again | Shared session store or signed claims |
-| Connection | Socket, subscriptions, send buffer | Interrupted delivery | Connection host plus a durable resume cursor |
-| Derived view | Search index, feed inbox | Stale or incomplete reads | Rebuildable store with source offsets |
-| Cache | Configuration snapshot | Slower reads | Local or shared cache |
-| Progress | Consumer offset, job checkpoint | Repeated or missed work | Durable checkpoint coordinated with output |
+| Only in the memory of server 3 | If it is lost | So keep it |
+|---|---|---|
+| Copy of a menu | The next read is slower | In memory. Read it again |
+| Open connection to a courier's phone | The phone must connect again | In memory. Nothing else is possible |
+| "Ana is signed in" | Ana must sign in again | In a shared store, if that annoys users |
+| "Orders 1 to 500 are included in today's sales total" | Orders are counted twice or not at all | In the database, in one transaction with the new total |
+| "Server 3 assigns the couriers" | Nobody does it, or two servers do | In a coordination service |
+| Ana's paid order | **Money and food are lost** | In the database, *before* the app says "paid" |
+
+Read the table from the top: the loss gets worse. The first two rows cost some time. The last three break the business. So "is it stateless?" is not the real question. Ask what is lost, and who has the only copy.
 
 ## Assign an authority to each fact
 
-In News Feed, the post store owns post content and deletion state. The follow store owns relationships. Feed inboxes and search indexes are derived views, and hot caches are disposable. A missing inbox can be rebuilt from posts, relationships and logs. An inbox cannot reconstruct every post: it contains only entries selected for distribution. That asymmetry determines backup priorities and restore order.
+Each fact needs exactly one owner, the **authority**. The other copies are derived from it.
+
+| Data | Authority | Can it be rebuilt? |
+|---|---|---|
+| Order and its status | Order database | No. Back it up |
+| Restaurant's list of open orders | Derived from the orders | Yes |
+| Search index of restaurants | Derived from restaurant data | Yes |
+
+This order also tells you what to restore first after a disaster: the authorities, then the rest. It does not work the other way. The list of open orders cannot give you back the orders that are already finished.
 
 ## When to externalize state
 
-Externalize shared state that must survive restarts, enforce uniqueness, support transactions or provide an audit trail. Keep a socket, request-local calculation or disposable cache local. A partition worker can keep an in-memory index if a durable log or checkpoint makes recovery possible.
+"Move everything to a shared store" is too simple. Each read then costs a network round trip, and the store becomes one more thing that can fail.
 
-Remote access costs a network round trip and adds a dependency. A shared session store may be worth that cost; moving every fine-grained stream update off the worker can destroy locality. Measure access frequency and recovery time.
+- **Move it out** if it must survive a restart, must be unique, or is needed by several servers.
+- **Keep it local** if it belongs to one connection or one request, or can be read again.
+- **Keep it local, with a log,** if it changes thousands of times per second. A server that counts events in memory can write the events to a durable log. A new server reads the log and gets the same counts.
 
 ## Define the state lifecycle
 
-- **Creation:** which operation creates the state, and what commits atomically?
-- **Update:** who can write, and what prevents conflicting changes?
-- **Expiry:** does time or a business transition invalidate the state?
-- **Recovery:** which facts, logs or backups restore it?
-- **Deletion:** what prevents old events or caches from restoring deleted data?
-- **Monitoring:** how are stale data, lost progress or competing owners detected?
+Ana's sign-in lasts 30 minutes. "Use an expiry of 30 minutes" leaves questions open:
 
-For a 30-minute login session, specify whether activity renews the expiry, how revocation reaches other regions and what happens if the store is unavailable. A TTL alone answers none of those questions.
+| Moment | Question |
+|---|---|
+| Creation | When is it saved, before or after the answer? |
+| Change | Does each click extend the 30 minutes? |
+| End | Ana signs out on her phone. When does her laptop notice? |
+| Failure | The session store is down. Do we let her in? |
+
+Ask the same four questions for every piece of state that you move out.
 
 ## Operations and attempts
 
-An operation represents one business intent. Each attempt represents one worker execution. Persist both IDs and the committed outcome. A lost heartbeat alone cannot tell the scheduler whether the operation finished.
+Work in progress is state too, and the most dangerous kind. A server is creating the monthly invoice for a restaurant, and then it stops answering. Has it crashed? Has it finished? Nobody knows, so a second server starts the same work.
 
-```mermaid
-flowchart TD
-    O[One operation] --> A[Attempt 1]
-    O --> B[Attempt 2]
-    A --> X[Expired token rejected]
-    B --> Y[Current token commits]
-```
+Keep two things apart. The **operation** is what the business wants: one invoice for May. An **attempt** is one try. An operation can have many attempts, but only one result.
 
-Install the newer fencing token at the commit store before allowing the replacement to publish. Check that token and commit the result atomically. A late result from the first attempt cannot overwrite the winner. Compare [Operation and Job scheduling domain](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/02-business-domain-design/05-operation-and-job-scheduling-domain.md#authoritative-records).
+So each attempt gets a higher number, the [fencing token](../03-cap-and-consistency-model/04-replication-quorum-and-conflict-handling.md#fencing-after-leader-election). The database saves only one result per invoice, and only from the latest attempt. If the first server wakes up and delivers late, nothing happens.

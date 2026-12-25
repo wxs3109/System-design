@@ -2,74 +2,98 @@
 
 ## Consistency is not a global switch
 
-Replace “the data must be consistent” with a testable promise: after operation $Y$ succeeds on object $X$, what must observer $Z$ see within time $T$? What happens if the service cannot honor that promise?
+Nobody can test "the data must be consistent". Take one button instead: Ana likes a post. Three questions turn the wish into a promise:
 
-| Dimension | Question | Example |
-|---|---|---|
-| Object | Which record or relationship matters? | A seat for one performance |
-| Invariant | What must never happen? | Two confirmed owners of that seat |
-| Observer and order | Who must see which changes in what order? | Authors must see their own posts immediately. |
-| Time and failure | How stale can a read be? What if the authority is unreachable? | A feed may lag by seconds; an uncertain payment stays pending. |
+| Question | Answer for the like |
+|---|---|
+| What must never happen? | Ana has two likes on the same post |
+| Who must see the change, and how soon? | Ana at once. Everyone else sees the new total within five seconds |
+| What if that is impossible? | The button shows "not confirmed yet". The total keeps its old value |
+
+One button already needs two different guarantees: a strict one for Ana's like and a loose one for the total. So write each promise in this form:
+
+> After **this operation** succeeds, **this observer** sees **this result** within **this time**. If it cannot, **this** happens instead.
 
 ## Authoritative facts and derived data
 
 ### Source of truth
 
-A ledger entry, seat reservation, permission grant or post deletion records a business fact. Protect it with constraints, conditional writes or transactions. Specify exactly when it becomes durable: an entry committed by a quorum is different from a request buffered in memory.
+The row "Ana likes post 7" is an **authoritative fact**. If it is lost, nothing else can tell you that it existed. Protect it with a rule in the database: a unique key on `(user_id, post_id)` makes a second like impossible, even if the request is sent twice.
+
+Say exactly when the fact counts as saved. A row stored on a majority of replicas is not the same as a request held in one server's memory.
 
 ### Derived data
 
-Search indexes, feed inboxes, like counts and analytical views can often update asynchronously. To call a view rebuildable, retain the source events or a way to scan the authoritative table. Track consumer progress and test backfill and validation.
+The total "1,205 likes" is **derived**: count the rows and you have it again. Search indexes, feed inboxes and reports are derived too. They may be late, and they may even be wrong for a while, because they can be repaired.
+
+A view can be rebuilt only if you kept its source, either the rows or the events, and only if you have tried it.
 
 ### One feature can need several guarantees
 
-- `Like(user_id, post_id)` is an authoritative relationship. A unique key prevents duplicate likes.
-- The button must reflect the current user's successful action immediately: read-your-writes.
-- `Post.like_count` is a derived total. Other readers can tolerate a few seconds of lag under an eventual consistency model with a freshness target.
+| Time | Saved likes | Ana sees | Others see |
+|---|---:|---|---:|
+| 10:00:00 | 1,204 | an empty heart | 1,204 |
+| 10:00:01, Ana's like is saved | 1,205 | a full heart | 1,204 |
+| 10:00:04, the total is updated | 1,205 | a full heart | 1,205 |
+
+For three seconds the two views disagree, and no promise is broken. If the update of the total gets lost, a regular recount repairs it. If Ana's *row* got lost, no recount could help.
 
 ## Choose guarantees by the cost of a violation
 
-| Consequence | Example | Mechanism | If unavailable |
-|---|---|---|---|
-| Lost funds, overselling or unauthorized access | Ledger, inventory, ACL | Serialize decisions at the authority | Reject or defer without confirming |
-| Visible regression | Edited profile | Minimum session version | Wait for a replica or read the primary |
-| Temporary discrepancy | Like count | Eventual consistency | Recompute and repair |
-| Stale but safe content | Cached description | Bounded cache lifetime | Invalidate or fetch from origin |
+Ask of each piece of data: what happens if somebody acts on a value that is a few seconds old?
 
-Coordination adds latency and can block operations. Eventual consistency shifts work to conflict resolution, user experience, monitoring and repair.
+| What happens | Example | Guarantee | If the authority is unreachable |
+|---|---|---|---|
+| Money, stock or privacy is lost | Ledger, last seat, access rights | The authority decides, one change after the other | Refuse, or wait without confirming |
+| A user's own change seems to vanish | Edited profile | The user sees this version or a newer one | Wait for a replica, or say that it is not available |
+| A number is briefly wrong | Like count | Copies catch up through regular repair | Show the old number |
+| Old text is shown | Product description | A copy with a limited age | Show the copy until it expires |
+
+The strict rows cost waiting time, and sometimes they refuse. The loose rows move the work elsewhere: into repair, monitoring and explaining oddities to users. Neither is free, so do not pay for the first row where the third is enough.
 
 ## State a testable invariant
 
-- Booking: For `(show_id, seat_id)`, there is at most one valid `CONFIRMED` owner at any time.
-- Payment: Debits equal credits in each currency. Reject requests that reuse a scoped idempotency key with a different payload.
-- Quota: A tenant's unused reservations plus actual usage must not exceed its hard quota.
-- Username: The normalized username is unique within the namespace.
+An invariant is useful when a test can break it:
 
-Does the rule span one row, one shard, a tenant or every region? Colocate related writes where practical before proposing a distributed transaction.
+| Vague | Testable |
+|---|---|
+| No double booking | For each `(show_id, seat_id)`, there is at most one valid `CONFIRMED` owner at any time |
+| Payments are correct | In each currency, debits equal credits. A request key that is reused with another amount is rejected |
+| Names are unique | A username, after removing case and spaces, exists once |
+| Limits work | A tenant's reservations plus its actual use never exceed its quota |
+
+The last one shows why the *scope* matters. A tenant may store 100 GB and uses 95. Two servers each receive an upload of 5 GB. Both read "95 used", both accept, and the tenant has 105 GB. Each server checked the rule, but the rule covers all servers. So one place must check and reserve in the same step.
+
+So ask for each rule: does it cover one row, one shard, one tenant or every region? Try to keep rows that share a rule together, before you think about a transaction across machines.
 
 ## News Feed visibility and deletion
 
-1. Commit the post and its outbox record in one transaction before reporting success.
-2. Let the author read the new post immediately on their profile.
-3. For ordinary authors, aim to deliver 99% of eligible inbox entries within ten seconds and 99.9% within 60 seconds.
-4. If delivery fails, rebuild missing entries from the event log. The post still exists.
-5. Write a versioned deletion marker to the authoritative store. Filter deleted posts on reads while cleaning caches and inboxes asynchronously. Retain the [tombstone](04-replication-quorum-and-conflict-handling.md#read-repair-anti-entropy-and-tombstones) until stale replicas and replay can no longer restore the post.
+Ana publishes a post and deletes it six seconds later. Follow it through the system:
+
+| Time | What happens | What readers see |
+|---|---|---|
+| 10:00:00 | The post and the task of delivering it are saved together | Ana sees it on her profile |
+| 10:00:04 | The post reaches Ben's feed | Ben sees it |
+| 10:00:06 | Ana deletes it. The database keeps a marker: "post 7 deleted, version 2" | Nobody may see it from now on |
+| 10:00:09 | The late delivery task adds the post to Cal's feed | Cal must not see it |
+
+Publishing and deleting need different promises:
+
+- **Publishing may be late.** For ordinary authors, 99% of the entries that a reader may still see appear within ten seconds and 99.9% within 60 seconds. A missing entry can be added later, as long as the post still exists.
+- **Deleting may not.** Feeds and caches are cleaned in the background, so they still contain the post for a while. Each read therefore asks the authority: does this post still exist? That check hides it from Cal.
+
+The marker is called a **tombstone**. [Keep it](04-replication-quorum-and-conflict-handling.md#read-repair-anti-entropy-and-tombstones) until no late task and no old replica can bring the post back.
 
 Compare [Post deletion and unfollowing](../../06-case-design/02-specific-application-system/03-news-feed/03-read-the-extended-version-news-feed/03-caching-replicas-and-consistency.md#post-deletion-and-unfollowing) and [Derived indexes](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/02-outbox-events-and-derived-indexes.md#derived-index).
 
 ## Consistency worksheet
 
+Fill in one row for each operation that needs its own guarantee:
+
 | Operation | Authority or derived view | Invariant | Normal visibility | During a partition | Recovery |
 |---|---|---|---|---|---|
-| Confirm a seat | Inventory shard | One owner per show and seat | Read committed ownership after confirmation | Refuse confirmation without authority | Check the order ID and committed hold before retrying |
+| Like a post | Like rows | One like per user and post | The user at once | Show "not confirmed yet" | Send it again. The unique key prevents a second like |
+| Show the total | Derived from the rows | None | Within five seconds | Show the old total | Count again |
+| Confirm a seat | Inventory shard | One owner per show and seat | Everyone who books, at once | Refuse | Look up the order before trying again |
 
-Copy this template for each operation with a different guarantee:
-
-```markdown
-- Operation: <action and object>
-- Authority or derived view: <store>
-- Invariant: <forbidden state and scope>
-- Normal visibility: <observer and time limit>
-- During a partition: <what succeeds or waits>
-- Recovery: <how to resolve an unknown result>
-```
+"During a partition" means: while parts of the system cannot reach each other. The next lesson is about that column.

@@ -2,101 +2,113 @@
 
 ## A race for the last seat
 
-Assume that there is only one seat left and two requests are executed at the same time:
+One seat is left. Ana and Ben press "Reserve" in the same moment:
 
-| Step | Request A | Request B |
-|---|---|---|
-| Read | Sees `AVAILABLE` | Sees `AVAILABLE` |
-| First write | Sets `held_by = A` | Still relies on the earlier read |
-| Second write | Reports success | Sets `held_by = B` and reports success |
+| Ana's request | Ben's request |
+|---|---|
+| Reads: seat 12 is free | |
+| | Reads: seat 12 is free |
+| Writes: seat 12 belongs to Ana | |
+| Answers "reserved" | |
+| | Writes: seat 12 belongs to Ben |
+| | Answers "reserved" |
 
-Both clients believe they reserved the seat. Atomic reads and writes alone do not prevent this check-then-act race. **Check the condition and change the state in the same atomic operation.**
+Both have a confirmation, and the seat belongs to Ben. No server crashed, and every single step was correct. The mistake is the *gap* between looking and writing. In this gap, the world changed.
+
+Making the gap shorter does not help. It only makes the error rarer and harder to find. **The check and the change must be one step, in the place that owns the data.**
 
 ## Conditional seat reservation
 
+Say in the update itself what must be true:
+
 ```sql
 UPDATE seats
-SET state = 'HELD',
-    hold_id = :hold_id,
-    expires_at = :expires_at
+SET state = 'HELD', hold_id = :hold_id, expires_at = :expires_at
 WHERE show_id = :show_id
   AND seat_id = :seat_id
   AND state = 'AVAILABLE';
 ```
 
-Require a unique `(show_id, seat_id)` and report success only after exactly one row changes and the transaction commits. Zero rows means the predicate did not match; query by hold ID if this is a retry.
+The database changes a row only while the condition is true, and it lets only one request at a time change the same row. Then it tells you how many rows it changed:
 
-Use a conditional update when:
+| Request | Rows changed | Meaning |
+|---|---:|---|
+| Ana | 1 | The seat is hers, as soon as the transaction commits |
+| Ben | 0 | The condition was false. Somebody was faster |
 
-- The invariant concerns one seat or inventory record;
-- The predicate can be evaluated atomically at the store;
-- The database can sustain the write rate on that record.
+Always look at this number. A program that ignores it tells Ben "reserved" as well.
 
-A read for display is not a reservation. Another request can change the seat before the next write.
+One more case for 0: Ana's reply was lost, and her app sends the request again. Now the seat is not free, because *she* has it. So look up the `hold_id`. If it is the same, answer "reserved".
+
+This is enough whenever the rule is about *one row*: one seat, one stock number, one balance. The next page is about rules that need more than one.
 
 ## Common concurrency anomalies
 
-| Anomaly | Meaning | Example |
-|---|---|---|
-| Lost update | A write based on stale data overwrites another edit | Two editors change a document and one edit disappears. |
-| Dirty read | A transaction sees uncommitted data | A balance includes a transfer that later rolls back. |
-| Non-repeatable read | Re-reading a row returns a different value | A reviewer sees the same order change status mid-transaction. |
-| Phantom read | Repeating a predicate query returns a different set of rows | A new reservation appears in a second scan. |
-| Write skew | Independent writes based on the same snapshot jointly break an invariant | Both on-call doctors go off duty. |
+The database runs many transactions at the same time. The **isolation level** says how much one transaction may notice of the others. Here is what can go wrong, always with the same shop:
 
-Stronger isolation can increase waiting, coordination or aborts. Choose the weakest level that, together with constraints and conditional writes, preserves the invariant.
+| Name | Example |
+|---|---|
+| **Dirty read** | You see a reservation that is not committed yet. A second later, it is cancelled |
+| **Non-repeatable read** | You read seat 12 twice in one transaction. First free, then taken |
+| **Phantom** | You count the free seats twice. The second time there is a new row in the result |
+| **Lost update** | Two people edit the description of the show. Both began with the old text. The second save removes the first change |
+| **Write skew** | Two transactions read the same rows, each changes a *different* row, and together they break a rule. See the [two doctors](../03-cap-and-consistency-model/05-the-boundary-between-transaction-isolation-and-distributed-consistency.md) |
+
+You do not have to prevent all of them. A report that is one reservation behind hurts nobody. Ask: *which of these would break a rule of my business?*
 
 ## How to choose isolation strength
 
+Take this rule: one customer may have at most four seats per show. Ana has three. She clicks twice, and two transactions run at the same time. Each counts three, and each adds one. Now she has five.
+
+There is no single row that both change. Each one inserts its own. So a condition on the seat does not help. What about the levels?
+
 ### Read Committed
 
-Read committed prevents dirty reads. A conditional update by primary key can protect one seat, but counting reservations and then inserting another row can race with a competing transaction.
+You see only committed data, but each statement may see a newer state. This is a common default. It prevents dirty reads. Ana still gets five seats: neither transaction sees the other's new row, because it is not committed.
 
 ### Repeatable read and snapshot isolation
 
-Check how the database implements repeatable read. Snapshot isolation provides a stable snapshot but permits write skew across rows. Protect the shared invariant with an appropriate constraint, a common write target or serializable execution.
+The whole transaction sees one fixed moment. This is good for reports. Ana still gets five seats: both snapshots show three.
+
+The name "repeatable read" does not mean the same in every database. Look it up for yours.
 
 ### Serializable
 
-Suitable for critical invariants that must behave like serial execution of transactions, such as complex allocations of scarce inventory. The cost is more lock waits or transaction retries.
+The result is as if the transactions had run one after the other. The database stops one of the two and reports an error. Your program must run it *again from the beginning*, and this time it counts four and refuses.
 
-Explain the anomaly and how the chosen database prevents it. The isolation level name alone is not an implementation argument.
+The price is waiting and repeating. If many transactions touch the same data, this can cost a lot.
+
+There is often a cheaper way: **give both transactions the same row to change.** Keep one row per customer and show with the number of seats, and use a conditional update: `count = count + 1 WHERE count < 4`, in the same transaction as the seat. Then the simple level is enough.
+
+In an interview, do not only say "we use serializable". Say which rule is in danger and what stops the second transaction.
 
 ## Enforce invariants at the authoritative store
 
-Match the safeguard to the invariant:
+A rule that must always hold is called an **invariant**. Let the database guard it, because the database sees every write:
 
-- Unique constraint: prevent duplicate live keys;
-- Check constraint: reject invalid values in a row;
-- Conditional update: change a row only if its prior state matches;
-- Transaction: commit related rows together;
-- Compare-and-set: reject a write based on an obsolete version.
+| Rule | Guard |
+|---|---|
+| A seat has at most one owner | One row per seat (unique `show_id, seat_id`), and a conditional update |
+| The same request does not count twice | Unique key on the request number |
+| Stock is never below zero | A check on the column: `stock >= 0` |
+| An order and its items appear together | One transaction |
 
-For example, enforce `UNIQUE (show_id, seat_id)` on the current inventory table and `UNIQUE (merchant_id, operation, idempotency_key)` on merchant requests.
+Other places are weaker. A lock inside your program does not know the other nine servers. A lock in a cache can expire while you are still working. A button that turns grey helps the user, but it guards nothing.
 
-An in-process mutex cannot protect against writes from another instance. A cache lock can expire. Keep the final invariant at the authoritative store.
+You can still use them, to avoid useless work. But if they fail, the rule must hold anyway.
 
 ## Seat hold lifecycle
 
-In [Ticket Reservation System](../../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#5-pressure-concurrent-buyers-on-the-same-seat):
+Put it together for the [Ticket Reservation System](../../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#5-pressure-concurrent-buyers-on-the-same-seat). Ana has ten minutes to pay:
 
-1. `Seat` is the inventory fact and the database is the authoritative source.
-2. A conditional update moves the seat from `AVAILABLE` to `HELD` atomically.
-3. Reuse the same `hold_id` across retries of one logical hold request.
-4. Use authoritative time to enforce `expires_at` and reclaim expired holds.
-5. Confirm the booking only after payment succeeds and the matching hold is still valid. If the hold expired, resolve the charge separately.
-6. Conditional updates are also used for expired releases to avoid releasing seats that have been renewed or sold.
+| Step | Condition in the update |
+|---|---|
+| Hold the seat | It is `AVAILABLE` |
+| Sell it after the payment | It is `HELD`, with *Ana's* `hold_id`, and not expired |
+| Free it after ten minutes | It is `HELD`, with *Ana's* `hold_id`, and expired |
 
-A popular show can saturate one partition. Give it a dedicated shard, bound admission and buffer short spikes. If you shard by seating area instead, restrict each atomic hold to one area so all seat updates commit in one local transaction.
+Why the `hold_id`? Suppose Ana's payment arrives after eleven minutes, and Ben holds the seat now. The seat is `HELD` and not expired, but the hold is Ben's. Without the condition, Ana would get *Ben's* seat. With it, the update changes 0 rows, so give Ana another seat or her money back.
 
 ## Concurrency control trade-offs
 
-| Solution | Advantages | Cost |
-|---|---|---|
-| Conditional update | Simple atomic predicate | Limited support for cross-row rules |
-| Row lock | Serializes conflicting changes | Queueing, deadlocks and long waits on hot rows |
-| Serializable isolation | Protects invariants across rows when the transaction checks them | Aborts and retries can reduce throughput |
-| Single-partition serialization | Simple conflict handling | One hot partition can cap throughput |
-| Asynchronous queue | Buffers bursts and can order requests by key | Acceptance does not guarantee a seat |
-
-A cache lock alone cannot protect a seat through lease expiry, failover or a paused process. Enforce ownership at the authoritative store.
+Start with a conditional update. If you need several checks before the change, lock the row. For a rule over many rows, use one shared counter row or serializable transactions. The stronger the method, the more transactions wait or are repeated.

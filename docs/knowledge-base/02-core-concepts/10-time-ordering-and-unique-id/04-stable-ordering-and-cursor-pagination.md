@@ -2,13 +2,18 @@
 
 ## Why sorting by time is not enough
 
-This query leaves the order of equal timestamps unspecified:
+A feed shows two posts per page, newest first. Four posts have been published, two of them in the same second:
 
-```sql
-ORDER BY created_at DESC
-```
+| Post | Time |
+|---|---|
+| D | 10:03 |
+| **B** | 10:02 |
+| **C** | 10:02 |
+| A | 10:01 |
 
-Rows with equal timestamps can change order between queries, causing omissions or duplicates at a page boundary. Add a unique tie-breaker:
+`ORDER BY created_at DESC` says nothing about B and C. The database may put B first now and C first a moment later. Page 1 shows D and B. For page 2, the order is D, C, B, A, so it shows B and A. Ana sees B twice and C never.
+
+So add a second field that is unique. Then there is only one possible order:
 
 ```sql
 ORDER BY created_at DESC, post_id DESC
@@ -16,32 +21,21 @@ ORDER BY created_at DESC, post_id DESC
 
 ## Offset pagination under concurrent changes
 
+The simple way to get page 2 is "skip 20, give me 20":
+
 ```http
-GET /posts?offset=100000&limit=20
+GET /posts?offset=20&limit=20
 ```
 
-Large offsets have several drawbacks:
+Ana reads page 1, posts 1 to 20. While she reads, a new post appears at the top. All the others move down by one. Now "skip 20" begins with the post that was number 20 before. She sees it **twice**. If a post at the top is deleted instead, all the others move up, and she **misses** one.
 
-- The database needs to skip a large number of records;
-- Inserting a row before the next offset can repeat a row from the previous page;
-- Deleting a row before that offset can skip an unseen row;
-- An offset alone does not pin a consistent snapshot.
+It also gets slow. For `offset=100000`, the database reads 100,000 rows and throws them away.
 
-Offset pagination can still be useful for small, slowly changing admin lists that need arbitrary page jumps.
+For a small list that seldom changes, such as 200 products in an admin page, offset is fine. And it can do one thing that the next method cannot: jump to page 7.
 
 ## Keyset pagination with a cursor
 
-Assume non-null, immutable sort keys, one row per user and post, and an index on `(user_id, rank_time DESC, post_id DESC)`. The first page uses:
-
-```sql
-SELECT post_id, rank_time
-FROM feed_items
-WHERE user_id = :user_id
-ORDER BY rank_time DESC, post_id DESC
-LIMIT 20;
-```
-
-The next page uses the sort key of the last item on the previous page:
+Do not say *how many* rows to skip. Say *where you stopped*: "Give me 20 posts after the one from 10:02 with number p-123."
 
 ```sql
 SELECT post_id, rank_time
@@ -52,92 +46,91 @@ ORDER BY rank_time DESC, post_id DESC
 LIMIT 20;
 ```
 
-These queries return candidates, not post text. Batch-load the text and deletion status from the Post Store. For the full feed read path, also select `follow_id` from `feed_items` to check the follow interval against the Follow Store. Skip deleted or ineligible posts. Fetch more candidates if needed to fill the page.
+For the first page, leave out the line with `<`. With an index on `(user_id, rank_time DESC, post_id DESC)`, the database goes directly to this place. Page 5,000 is as fast as page 1. New posts at the top no longer matter, because the place is still the same.
 
-A cursor can encode the last sort key and query version:
+The server gives the place to the client as a **cursor**: a short text that the client only sends back.
 
 ```json
-{
-  "rankTime": "2026-08-13T10:00:00Z",
-  "postId": "p-123",
-  "queryVersion": 2
-}
+{ "rankTime": "2026-08-13T10:02:00Z", "postId": "p-123", "queryVersion": 2 }
 ```
 
-Protect the cursor against tampering with a signature or authenticated encryption, or return an opaque reference to server-side state. A cursor does not grant access.
+Both sort fields must be in it. With the time alone, you would skip or repeat posts from the same second.
+
+This table contains only the order. The text of the posts is loaded afterwards, and deleted ones or those that Ana may no longer see are left out. So the cursor goes to the last row that you *looked at*, not the last one that you showed.
 
 ## Binding a cursor to the query
 
-Bind the cursor to the query, not just the last ID. Depending on the contract, include:
+Ana filters by "photos" and gets a cursor. Then she removes the filter but sends the old cursor. The place now belongs to another list.
 
-- The full sort key;
-- Filters or their fingerprint;
-- Tenant and caller;
-- Query version;
-- Snapshot or index version;
-- Expiry.
-
-Reject a cursor if the tenant, caller, filters or query version no longer match. Recheck current authorization on every page, including snapshot reads.
+So the cursor also contains the filter, the sorting and the user. If something does not fit, start again from page 1. And check on *every* page whether Ana may still see the data.
 
 ## Semantics when data changes
 
+What should happen if the list changes while somebody goes through it? There are two honest answers:
+
+| | **Live** | **Snapshot** |
+|---|---|---|
+| Example | A feed | The list of all invoices for the tax office |
+| Each page shows | The state now | The state at the beginning |
+| A new entry at the top | Appears after a refresh | Is not included |
+| An entry is deleted | It is missing from later pages | It is still included |
+| Price | Small | The old state must be kept until the last page |
+
 ### Live Pagination
 
-Read current data on each page. With immutable sort keys, new posts ahead of the cursor generally appear on refresh, not on later pages. Deletions disappear. This suits a live feed but is not a fixed snapshot.
+This is right for people who scroll. With a cursor and sort fields that never change, nobody sees an entry twice, and nobody misses one that was there all the time.
 
 ### Snapshot Pagination
 
-Pin a snapshot on the first request and read it on every later page. This supports complete exports or billing scans but requires retaining the snapshot or historical versions until traversal ends or the cursor expires.
+This is right for exports and sums. If an invoice is added or removed during an export, the sum may fit neither the old nor the new state. So decide at the first page which state you read, and use it until the end. Set a limit, for example one hour, because the old state costs space.
 
-The choice must be made explicitly. You can't promise both real-time updates and a completely fixed collection across many pages.
+You cannot promise both: "always the newest" and "exactly one fixed list".
 
 ## What happens when rankings change?
 
-Recomputing a personalized score can move a post across the cursor boundary. Choose among these policies:
+Now sort by *popularity* instead of time. Ana has read page 1, down to 500 points. Post X had 490 points and would be on page 2. While she reads, it gets 20 likes. Now it has 510. It is above her position, so page 2 does not show it. **She never sees X.** The other way round, a post that falls from 510 to 490 appears twice.
 
-- Pin the actual scores and tie-breakers for the session, not just the ranking algorithm;
-- Precompute entries with a stable `rank_time`;
-- Accept occasional duplicates and deduplicate by `post_id` on the client. This cannot recover omissions;
-- Use a snapshot if complete traversal is required.
+A cursor needs a value that stands still:
 
-Refer to [News Feed homepage read](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/04-home-page-reading-and-feeditem.md#home-feed-read-path).
+- Save the points of this moment for the whole visit, and use them for all pages.
+- Or calculate the order once and save it with a fixed `rank_time`.
+- Or accept it. The app hides posts that it has already shown. Repeats disappear, but the missed ones stay missed. For entertainment, this is often good enough.
+
+See [News Feed home page read](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/04-home-page-reading-and-feeditem.md#home-feed-read-path).
 
 ## Cross-shard pagination
 
-If each user's feed lives on one shard, one local sort boundary is sufficient. When merging pages from several shards:
+The newest 20 posts of a group are on four shards. Each shard sends its own newest 20. You sort these 80 and show 20. Where does the next page begin?
 
-- Track the last emitted position per shard, or reuse a global boundary if all shards support the same unique ordering;
-- Merge sorted results at the aggregation layer without advancing past unreturned rows;
-- Budget for larger cursors or server-side merge state;
-- Set a deadline for the slowest required shard.
+Of the 20 that you showed, shard 1 gave 11, shard 2 gave 6, shard 3 gave 3, and shard 4 gave none. The other 60 have not been shown yet. So do *not* move each shard forward by 20. If all shards sort by time and an ID that is unique over all shards, one common position is enough: "older than 10:02, p-123". Each shard starts from there. Shard 4 will send the same 20 again, and that is correct.
 
-This is also why access patterns should affect shard keys: common pagination is best placed on a single logical partition.
+You wait for the slowest shard on every page. This is why the most frequent list should be on one shard.
 
 ## Delivered and read positions
 
-A cursor can also record progress through a stream that keeps growing. Consider a repair team's task board. Omar adds tasks, and Maya sees them on her phone and her laptop. Omar wants to know whether each task reached her and whether she has read it.
+A cursor can also say how far somebody has come in a list that keeps growing. Consider a repair team's task board. Omar adds tasks, and Maya sees them on her phone and her laptop. Omar wants to know whether each task has arrived and whether she has read it.
 
 ### Number the items in each stream
 
-Give every board its own sequence: 1, 2, 3 and so on. One authority per board assigns the number when it stores the task, as in [ordering in large conversations](../08-partition-sharding-and-hotspot/05-case-study-and-design-checklist.md#chat-ordering-in-large-conversations). Different boards need no shared order.
+Give every board its own numbers: 1, 2, 3 and so on. One place per board gives out the number when it saves the task, as in [large chats](../08-partition-sharding-and-hotspot/05-case-study-and-design-checklist.md#chat-ordering-in-large-conversations).
 
-Progress can then be one number: "everything up to 118". For a board with 100 members and 3,000 tasks, one read position per member means 100 values. A read mark per member and task could mean 300,000.
+Then progress is one number: "everything up to 118". A board with 100 members and 3,000 tasks needs 100 such numbers. One mark per member *and* task could mean 300,000.
 
 ### Three facts, advanced by different parties
 
-| Fact | Meaning | Who advances it | Kept per |
+| Fact | Meaning | Who says so | Kept per |
 |---|---|---|---|
-| **Sent** | The server has stored the task and given it a number | Server, after the commit | Task |
-| **Delivered** | A device has stored the task locally | That device, by acknowledging it | Board and **device** |
-| **Read** | The person has seen the task | Any of that person's devices, when it shows the task | Board and **user** |
+| **Sent** | The server has saved the task and given it a number | Server | Task |
+| **Delivered** | A device has saved the task | That device | Board and **device** |
+| **Read** | The person has seen the task | Any of that person's devices | Board and **user** |
 
-None of these proves the next. A stored task may never reach an offline laptop, and a delivered task may sit unopened for days.
+None of them proves the next one. A saved task may never reach a laptop that is switched off. A delivered task may stay unread for days.
 
-Delivery is per device because each device has its own local copy. Reading is per user because Maya should not have to read a task twice. Decide what Omar sees when Maya has two devices: "delivered" could mean any device or every device. State the rule.
+Delivery is per device, because each device has its own copy. Reading is per person, because Maya should not have to read a task twice.
 
 ### A worked example
 
-The latest task on the board is 120. Maya's laptop has been offline.
+The latest task is 120. Maya's laptop has been offline.
 
 | Position | Value |
 |---|---|
@@ -145,15 +138,13 @@ The latest task on the board is 120. Maya's laptop has been offline.
 | Delivered to Maya's laptop | 112 |
 | Read by Maya | 118 |
 
-- **Status of task 119:** it reached the phone, so under the "any device" rule Omar sees "delivered". Her read position is 118, so it is not "read".
-- **Unread count:** 120 − 118 = 2. If tasks can be deleted, or Maya's own tasks should not count, count the matching tasks after 118 instead of subtracting.
-- **Laptop reconnects:** it asks for tasks after **112**, its own delivered position, and receives 113 to 120. Starting from the read position of 118 would leave 113 to 118 missing on the laptop forever, although Maya read them on her phone.
-
-Catch-up can use the keyset query above, in ascending sequence order and one page at a time. Check on every page that the user may still see the board. If the laptop's position is older than the history you keep, send a full copy instead.
+- **What does Omar see for task 119?** It reached the phone. If the rule is "any device is enough", he sees "delivered". She has read only up to 118, so it is not "read".
+- **How many are unread?** 120 − 118 = 2.
+- **The laptop comes back.** It asks for everything after **112**, its *own* position, and gets 113 to 120. If you started from 118, tasks 113 to 118 would be missing on the laptop for ever, although Maya has read them on her phone.
 
 ### Move positions forward only
 
-Messages between client and server can be repeated or arrive late. Suppose the laptop sends an old "read up to 115" after the phone reported 118. Keep the larger value:
+Messages can be repeated or late. Suppose the laptop sends an old "read up to 115" after the phone has said 118. Keep the larger number:
 
 ```sql
 UPDATE read_positions
@@ -162,26 +153,20 @@ WHERE board_id = :board_id AND user_id = :user_id
   AND read_seq < :seq;
 ```
 
-Here the update changes nothing, and repeating it is harmless. Reject a position beyond the latest task on the board.
+Here nothing changes, and a repetition does no harm.
 
-A delivered position means that nothing before it is missing. If the phone has stored 119 and 121 but not 120, it acknowledges 119, fetches 120, and only then acknowledges 121. If 120 was deleted, the server returns a deletion marker for it. Advance the position after saving the tasks locally, not when bytes arrive. If the device crashes in between, the server sends the tasks again and the device drops duplicates by task ID.
+"Delivered up to 121" means that *nothing before it is missing*. If the phone has 119 and 121 but not 120, it says 119, gets 120, and only then says 121. It says so only after saving.
 
 ### A push notification is only a hint
 
-When no connection is open, the server can ask the phone platform's push service, such as APNs or FCM, to show a notification. An accepted push request means only that the push service took it. The notification may arrive late, be merged with another or never appear.
-
-Do not mark a task delivered because a push was sent. When the app runs, it connects, fetches everything after its own position and acknowledges what it saved. If every push is lost, the next connection still finds all the tasks.
+If the app is closed, the server can ask the phone maker's service to show a notification. If this service answers "ok", it has only accepted the request. So never mark a task as delivered because a push was sent. When the app opens, it asks for everything after its own position.
 
 ### When a position is the wrong tool
 
-One number cannot say "read 120 but not 117". If users mark items in any order, store a flag per item. Read positions also add a write each time someone reads. If nobody needs read status on other devices or for the sender, do not collect it.
+One number cannot say "read 120, but not 117". If people mark tasks in any order, save a mark per task.
 
 ## Pagination checklist
 
-- Is the sort key unique, immutable, and indexed?
-- Is the cursor bound to the tenant, caller, filters and query version?
-- Does the API promise live or snapshot pagination?
-- Are duplicates or omissions acceptable after insertions, deletions or ranking changes?
-- How does the server detect cursor tampering and enforce expiry?
-- How many shards must each page read?
-- Does each device catch up from its own delivered position, not the user's read position?
+- Does the sorting end with a unique field?
+- What happens if the list or the filter changes while somebody reads?
+- Whose position is it: a device's or a person's?

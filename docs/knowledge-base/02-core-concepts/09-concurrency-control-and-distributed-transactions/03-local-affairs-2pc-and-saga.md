@@ -2,34 +2,46 @@
 
 ## Keep the atomic boundary small
 
-When one database owns the invariant, commit the business change and its outbox row together. Update search indexes, caches and analytics asynchronously. A failed subscriber can retry without extending a database lock across a network call.
+"Atomic" means: all of it or none of it. In one database, you get this for free. So before you look for a clever protocol, ask **what really has to happen together**.
 
-Case: [News Feed Outbox](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/02-outbox-events-and-derived-indexes.md).
+A user publishes a post. The post must be saved, the search index changes, the followers' feeds change, and a counter grows. Only *one* of these four is the fact. The other three can be calculated from it. So save the post and an [outbox](../05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md#transactional-outbox) row in one local transaction, and let the rest follow a second later. See [News Feed Outbox](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/02-outbox-events-and-derived-indexes.md).
+
+Most "distributed transactions" disappear with this question. The rest of the lesson is about those that do not.
 
 ## Why a local rollback cannot undo a remote charge
 
-Consider this unsafe **pseudocode**:
+Buying a ticket needs three things: a seat (our database), a payment (another company), and a ticket (another service). This looks good, and it is wrong:
 
 ```pseudocode
 begin local transaction
-    reserve_seat()
-    call_payment_provider()
+    hold_seat()
+    call_payment_provider()      # takes 2 s, then a timeout
     create_ticket()
 commit
 ```
 
-A timeout can hide a successful charge. Rolling back the seat reservation will not refund it. Holding the lock through the call increases contention without adding cross-service atomicity.
+The timeout raises an error, and the database undoes the seat. But the provider may have taken 100 from Ana's card. **A rollback reaches only its own database.** Ana has paid and has no seat.
+
+There is a second problem. During the two seconds, the row of the seat is locked, and everybody else waits.
 
 ## Two-phase commit
 
-1. **Prepare:** each participant votes. A participant that votes yes must durably record its prepared state and retain the resources needed to commit.
-2. **Decide:** the coordinator can commit only if every participant votes yes. It records the decision durably and notifies participants. A no vote requires abort.
+If all systems belong to you and support it, there is a protocol for "all or none". A coordinator asks twice:
 
-A prepared participant that loses contact cannot safely guess the outcome. It can block while it recovers the decision. Consider 2PC for short transactions when all participants support the protocol and atomicity justifies the extra round trips, lock time and recovery costs. Do not assume that a payment provider or email service can participate.
+| Phase | Coordinator | Shard 1 | Shard 2 |
+|---|---|---|---|
+| 1. Prepare | "Can you do it?" | Saves everything needed, keeps the lock: "Yes" | "Yes" |
+| 2. Commit | Saves the decision: "Do it" | Commits | Commits |
+
+If one says no, the coordinator tells everybody to undo it.
+
+The weak point is between the phases. Shard 1 has said yes, and now the coordinator is gone. May shard 1 commit? Perhaps shard 2 said no. May it undo? Perhaps the others have committed. It can do neither. It keeps its locks and waits until the decision can be read again. Until then, everybody who needs these rows waits, too.
+
+So **two-phase commit (2PC)** fits short transactions between databases that you control. A payment provider does not take part in it, and an email cannot be "prepared".
 
 ## A Saga coordinates local transactions
 
-Each step commits independently. For example:
+A **saga** gives up "all at the same moment". Every step commits alone, and for every step you know how to make it good again:
 
 ```mermaid
 flowchart LR
@@ -37,68 +49,53 @@ flowchart LR
     C --> D[Confirm seat] --> E[Issue ticket]
 ```
 
-If ticket issuance definitively fails after a charge, the workflow can refund the payment, cancel its own reservation and close the order. If issuance merely times out, first determine whether a ticket exists.
+| Step | If a later step finally fails |
+|---|---|
+| Hold the seat | Free the seat |
+| Charge 100 | **Refund** 100 |
+| Confirm the seat | Cancel it |
 
-A Saga does not provide isolation across steps. Expose intermediate states such as `PAYMENT_PENDING` and `REFUND_PENDING`, and guard transitions against stale commands.
+Suppose that the ticket service says: "This is not possible." Then go back: cancel the seat, refund the money, close the order.
+
+*Finally* fails is important. If the ticket service only does not answer, the ticket may exist. First find out. Otherwise you refund somebody who then walks into the concert.
+
+The price of a saga is that others can see the states in between. For some seconds, there is an order that is paid and has no ticket. So show it honestly: "Paid. Your ticket is being issued."
 
 ## Orchestration versus choreography
 
+Who knows what comes next?
+
 ### Orchestration
 
-The order service persists progress and decides which participant to call next. On the success path, every result goes back to it:
-
-```mermaid
-sequenceDiagram
-    participant O as Order Service
-    participant S as Seat Service
-    participant P as Payment Service
-    participant T as Ticket Service
-    O->>S: Reserve seat
-    S-->>O: Hold ID and expiry
-    O->>P: Charge payment
-    P-->>O: Payment confirmed
-    O->>S: Confirm matching unexpired hold
-    S-->>O: Reservation confirmed
-    O->>T: Issue ticket for reservation
-    T-->>O: Ticket ID
-```
-
-One service can report where an order is stuck and initiate compensation. It must understand the workflow and recover its own durable state after a crash.
+One service leads. It calls each step, saves the progress and decides what comes next. "Where is order 77?" You ask one service.
 
 ### Choreography
 
-Each service subscribes to events and publishes a new fact after its own commit. The arrows represent events, not synchronous calls:
+Nobody leads. Each service listens to events and announces its own result. A new listener, such as statistics, is easy to add. But where is order 77? You have to look in four places.
 
-```mermaid
-flowchart TD
-    O[Orders] -->|OrderCreated| S[Seats]
-    S -->|SeatHeld| P[Payments]
-    P -->|PaymentSucceeded| S
-    S -->|ReservationConfirmed| T[Tickets]
-    T -->|TicketIssued| O
-```
-
-Independent subscribers are easy to add, but failures, dependency cycles and compensation are harder to trace. Prefer an explicit orchestrator when one owner must manage deadlines and recovery.
+For a process with money, a time limit and a way back, choose a leader. For "tell everybody who is interested", events are better.
 
 ## Compensation is not rollback
 
-A refund is a new, auditable action. It may incur fees, fail or require manual review. Give it its own stable idempotency key and track it until confirmed. The goal is to restore business invariants, not erase history.
+A rollback makes it look as if nothing had happened. A refund cannot do that. Ana sees two lines on her bank statement, 100 out and 100 in. The provider may keep its fee. And the refund is a remote call itself, so it can time out.
+
+So treat a refund like a payment: its own number, saved before the first attempt, the same in every retry, and followed until it is confirmed. Some things cannot be made good at all. You cannot take back an email. Put such steps at the end.
 
 ## Booking and payment recovery
 
-Compare [Ticket Booking](../../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#7-pressure-payment-is-remote-slow-and-sometimes-unknown) and [Payment System](../../06-case-design/02-specific-application-system/09-payment-processing/README.md#trace-a-timeout-without-charging-twice):
+The difficult case: the seat is held until 20:10, and the charge with the number `p_9` gets a **timeout**. Do not charge again. Ask for `p_9` until there is an answer:
 
-1. Reserve a seat in the inventory database with a hold ID and expiry.
-2. Create a payment intent and reuse its operation key across attempts.
-3. On timeout, record `PAYMENT_UNKNOWN`. Resolve the outcome by status query or callback instead of making a new charge.
-4. Confirm the booking only if the hold is still valid and belongs to this order. If payment succeeded after expiry, refund or escalate; never take another customer's seat.
-5. Reconcile orders, holds and provider records to find missed events.
+- "Paid", at 20:08: confirm the seat.
+- "Paid", but only at 20:12: the hold is over. Give another seat or a refund, *not* Ben's seat.
+- "Declined": free the seat.
+
+See [Ticket Booking](../../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#7-pressure-payment-is-remote-slow-and-sometimes-unknown) and [Payment System](../../06-case-design/02-specific-application-system/09-payment-processing/README.md#trace-a-timeout-without-charging-twice).
 
 ## Choosing a transaction mechanism
 
-| Requirement | Mechanism |
+| Situation | Choose |
 |---|---|
-| One database owns the invariant | Local transaction |
-| Atomic business write and event intent | Local transaction with an outbox |
-| Short atomic commit across compatible participants | Evaluate 2PC and its blocking behavior |
-| Long workflow or external side effects | Saga with durable state, compensation and reconciliation |
+| Everything is in one database | Local transaction |
+| One fact, and others only follow | Local transaction and outbox |
+| Several databases of your own, short, and really all or none | 2PC. Know what happens if the coordinator fails |
+| Another company takes part, or it takes minutes | Saga |

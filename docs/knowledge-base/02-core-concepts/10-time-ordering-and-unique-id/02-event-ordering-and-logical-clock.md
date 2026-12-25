@@ -2,62 +2,107 @@
 
 ## Which events must be ordered?
 
-A total order across unrelated operations adds coordination. Choose the smallest scope that preserves the invariant.
+"All events must be in order" sounds safe. The usual way is one place that gives a number to every event in the company. This place becomes slow, and everything stops if it fails.
 
-| Scope | Example | Mechanism |
-|---|---|---|
-| Entity | Payment transitions | Version or sequence number |
-| User | Actions by one user | Ordered processing by user ID |
-| Session | Read-your-writes | Minimum version token |
-| Partition | Appended records | Log offsets |
-| Global | One shared ledger sequence | Serialized writer or consensus log |
+So ask: for which events would a wrong order do *harm*?
+
+| Events | Harm if the order is wrong? |
+|---|---|
+| Order 7: paid, then cancelled | Yes. The customer gets goods for a cancelled order |
+| Order 7 and order 8 | No. They have nothing to do with each other |
+| Two likes for the same photo | No. The sum is the same |
+| Ana's question and Ben's answer in one chat | Yes, for the readers |
+| Two different chats | No |
+
+**Order what belongs together, and only that.** One order, one chat, one document. Each has its own numbers: 1, 2, 3. A million such small rows can work at the same time.
 
 ## Happens-before
 
-Event A happens before B if A precedes B in the same process's execution order, A sends a message that B receives, or a chain of these relations connects A to B. If neither event happens before the other, they are concurrent in this model. Physical timestamps alone cannot prove a causal link.
+Clocks cannot tell the order for sure. What can? There are only three cases in which A certainly came before B:
 
-Suppose a user changes their avatar and then publishes a post. A consumer may see the post first. If the product wants the current avatar, look it up at display time. If it requires a particular version, carry that snapshot or dependency version and wait until it is available.
+1. The same process did A and then B.
+2. A is the sending of a message, and B is its arrival.
+3. A chain of these leads from A to B.
+
+We say: A **happens before** B. If there is no chain in either direction, the two are **concurrent**. That does not mean "at the same moment". It means that *neither could know about the other*.
+
+An example with Ana, Ben and Cal:
+
+| Event | |
+|---|---|
+| A | Ana writes: "Who has the key?" |
+| B | Ben *reads this* and answers: "I do" |
+| C | Cal, who is offline, writes: "Good morning" |
+
+A happens before B, because Ben's answer needed Ana's message. C and B are concurrent. It does not matter in which order you show those two. But an answer before its question is wrong.
 
 ## Sequence numbers
 
-A payment moves from `PROCESSING` at version 7 to `SUCCEEDED` at version 8. A late snapshot of version 7 must not reverse the transition. Use versions for stale-event rejection, gap detection and conditional updates. Recover missing prerequisite deltas rather than blindly skipping them. Offsets from different partitions do not define a shared order.
+The simplest tool: *one* place gives out numbers for *one* thing. Payment 9 has version 7 (`PROCESSING`), then version 8 (`SUCCEEDED`). If version 7 arrives after 8, ignore it.
+
+Look at gaps, too. You have 7, and 9 arrives. If each message contains the whole state, take 9. If it contains a change that builds on 8, wait for 8 or ask for it.
+
+Numbers from different sources cannot be compared. Position 500 in partition 1 is neither before nor after position 400 in partition 2.
 
 ## Logical clocks and version vectors
 
+What if there is no single place that gives out numbers, because phones and servers work alone? Then each one counts for itself.
+
 ### Lamport clocks
 
-Increment a local counter for each event and include it in outgoing messages. On receipt, advance the counter to:
+Everybody has a counter. Add 1 for each event, and send the counter along with every message. The receiver jumps ahead if the other counter is higher:
 
 $$
-L_{new} = \max(L_{local}, L_{received}) + 1
+L_{new}=\max(L_{own},L_{received})+1
 $$
 
-If A happens before B, then $L(A) < L(B)$. The converse does not hold. A node ID can break ties for deterministic ordering, but the resulting order is not proof of causality.
+| | Counter |
+|---|---|
+| Ana writes her question | Ana: 1 |
+| Ben receives it: max(0, 1) + 1 | Ben: 2 |
+| Ben answers | Ben: 3 |
+| Cal writes "Good morning" | Cal: 1 |
+
+The question has 1 and the answer 3. If A happens before B, A always has the smaller number. So sorting by this number never puts an answer before its question.
+
+**It does not work the other way round.** Cal's 1 is smaller than Ben's 3, but Cal's message did not cause anything. A Lamport number gives you *an* order without contradictions. It does not tell you whether two events were concurrent.
 
 ### Vector clocks and version vectors
 
-Track counters by participant. One vector dominates another if every component is at least as large and at least one is larger. Incomparable vectors indicate concurrent histories. Preserve or merge the conflicting values rather than assuming one supersedes the other. Metadata grows with the number of participants.
+If you need to know that, keep one counter *per participant*. A document is edited on a phone and on a laptop. The version is `(phone, laptop)`:
+
+| Version | Compare with (2, 1) |
+|---|---|
+| (3, 1) | Nowhere smaller, once larger. It is **newer**, so take it |
+| (1, 1) | It is **older**, so ignore it |
+| (1, 2) | Phone smaller, laptop larger. Neither knew the other. This is a **conflict** |
+
+In the third case, keep both, and join them or ask the user. The price: the list grows with the number of participants. For three copies in a database it is short. For a million phones it is not.
 
 ## Last-write-wins and lost updates
 
-With a deterministic tie-breaker, replicas can converge by keeping the largest timestamp. Clock skew can make an older edit win, and even perfectly synchronized clocks cannot preserve both concurrent edits. Use last-write-wins only when losing one value is acceptable, such as a replaceable display preference. Use ledger entries for balances, explicit merge rules for sets and conflict handling for document edits.
+The simple rule for conflicts is **last write wins**: keep the change with the later timestamp. It is easy to build, but look at what it costs. With different clocks, the *older* change can win. And even with perfect clocks, one of two concurrent changes disappears, and nobody gets a message.
+
+That is fine for "light or dark theme". It is not fine for a balance. There, save each change as an entry, and add them up.
 
 ## Message ordering boundaries
 
-Partition order is append order, not necessarily business order or completion order. Concurrent producers, retries, parallel consumers, ownership changes and dead-letter replay can reorder effects. Guard the state transition at the destination.
+"We use a queue with ordering, so everything arrives in order." But a consumer that handles several messages in parallel can finish the second one first. So let the destination check the version, too. The queue makes a wrong order *rare*. The check makes it *harmless*.
 
 ## A late update after deletion
 
-The authoritative history is creation at version 1, update at version 2, deletion at version 3. The timeline consumer receives them in this order:
+One case needs special care. A post has three versions: created (1), changed (2), deleted (3). The feed gets them in this order:
 
-1. `PostCreated(version=1)` creates an entry.
-2. `PostDeleted(version=3)` hides it and retains a versioned tombstone.
-3. `PostUpdated(version=2)` arrives late. Ignore it because the tombstone is newer.
+| Arrives | If the feed simply removes deleted rows | If the feed keeps a marker |
+|---|---|---|
+| Created, 1 | Post is visible | Post is visible |
+| Deleted, 3 | Row is gone | Row says "deleted, version 3" |
+| Changed, 2 | "Unknown post, so create it." **It is back** | 2 is older than 3, so ignore it |
 
-An unconditional upsert would resurrect the post. Keep the deletion version through the replay window, verify visibility before display and reconcile derived entries with the authoritative post record.
-
-Refer to [Deletion and Consistency](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/07-post-deletion-and-consistency.md).
+The marker is called a **tombstone**. Keep it as long as an old message can still arrive, including replays from the dead-letter queue. See [Deletion and Consistency](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/07-post-deletion-and-consistency.md).
 
 ## Cost of wider ordering
 
-A shared order adds coordination and can create a hot writer. Serialize only the entities that require it. Use state machines, idempotency and reconciliation for work that spans independent sequences.
+Suppose one place can give out 10,000 numbers per second. If the numbers are per order, the orders can be spread over ten such places, and you get 100,000. If *all* orders share one sequence, the limit stays at 10,000, no matter how many servers you buy.
+
+So if somebody asks for one order over everything, ask what it is for. Often "per customer" is enough.
