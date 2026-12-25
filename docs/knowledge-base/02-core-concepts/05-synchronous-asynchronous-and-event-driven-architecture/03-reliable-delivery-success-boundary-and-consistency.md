@@ -1,119 +1,108 @@
 # Reliable Delivery: Acceptance, Outbox and Idempotent Consumption
 
-A broker can acknowledge a message without knowing whether a post exists or a timeline was updated. At every boundary, **the operation can succeed while the acknowledgment is lost**.
+A message passes several stations on its way. Each can fail, and at each one **the operation can succeed while the acknowledgment is lost**. This lesson follows one message from the claim service to the repair service and makes every station safe.
 
 ## Three meanings of success
 
-1. **Accepted:** the post and the intent to publish its event are durable.
-2. **Processed:** a consumer has updated the timeline.
-3. **Visible:** eligible readers can retrieve the post from their feeds.
+"Did it work?" has three answers:
 
-Report acceptance in the API response. Measure processing lag and time to visibility separately. A fast response does not prove that anyone can read the post yet.
+| Word | For Ana's claim | Who should measure it |
+|---|---|---|
+| **Accepted** | Claim and message are saved | The reply to Ana |
+| **Processed** | The repair service has created a job | The repair service |
+| **Visible** | Ana sees "repair company informed" | Somebody who looks at the whole path |
+
+A reply in 200 ms says nothing about the other two. If the repair service has been standing still since yesterday, all replies still look perfect.
 
 ## Why independent writes can lose events
 
-Writing the database first leaves a crash window:
-
-```mermaid
-sequenceDiagram
-    participant API
-    participant DB
-    participant Broker
-    API->>DB: Save post
-    DB-->>API: Committed
-    Note over API: Process crashes
-    API--xBroker: PostCreated never sent
-```
-
-Publishing first reverses the problem: consumers can act on a post whose database transaction later rolls back. Retrying an ambiguous write can also create duplicates.
+Saving the claim and sending the message are two steps in two systems. As the [last topic](../03-cap-and-consistency-model/05-the-boundary-between-transaction-isolation-and-distributed-consistency.md#why-changing-the-order-of-two-writes-is-not-enough) showed, a crash between them leaves a claim that nobody handles, or a repair job without a claim. No order of the two steps is safe.
 
 ## Transactional Outbox
 
-Commit the post and an outbox row with a stable event ID in **one local transaction**. A relay publishes committed events independently of the response.
+Save the claim *and* the message in one local transaction, the message in a table called **outbox**. A separate program, the **relay**, sends it:
 
 ```mermaid
 sequenceDiagram
-    participant Client
-    participant API
-    participant DB
-    participant Relay
-    participant Broker
-    Client->>API: Create post
-    API->>DB: Save post and outbox row
-    DB-->>API: Committed
-    API-->>Client: Post accepted with ID
-    Relay->>DB: Read pending events
-    DB-->>Relay: PostCreated
-    Relay->>Broker: Publish event
-    Broker-->>Relay: Acknowledge
-    Relay->>DB: Mark published
+    participant S as Claim service
+    participant D as Database
+    participant R as Relay
+    participant B as Broker
+    S->>D: Save claim and outbox row
+    Note over S: Reply to Ana
+    R->>D: Read rows not yet sent
+    R->>B: Send message
+    B-->>R: Safely stored
+    R->>D: Mark as sent
 ```
 
-If the relay crashes after publication but before recording progress, it publishes again. The outbox provides atomicity for the post and publication intent, **not** exactly-once delivery. Consumers still need to be idempotent.
-
-- **Polling:** index pending rows, claim bounded batches and clean up published rows.
-- **Change data capture (CDC):** follow the commit log, persist offsets and plan for schema changes and log retention.
-- **Notifications:** use a wake-up signal to reduce polling latency. Keep a durable recovery path for missed signals.
-
-A broker can buffer work and maintain independent subscriptions. A small system with one work queue may instead claim tasks directly from a database table.
+Now stop it anywhere. Before the transaction ends, nothing exists. Afterwards, the row waits until the broker has stored the message safely. If the relay crashes just before "mark as sent", it sends the message *again*. So a saved message is not forgotten, but it can be repeated.
 
 ## Commit the effect before acknowledging delivery
 
-A worker may commit and then crash before acknowledging the message. On redelivery, check the insertion result, not just whether the statement succeeded. This SQL example uses named parameters and requires non-null unique keys on `(consumer, event_id)` and `(author_id, post_id)` and a dialect supporting `ON CONFLICT`, `RETURNING` and data-modifying common table expressions.
+The repair service receives the message and has two things to do: create the job, and tell the broker "done". Which one first?
+
+| Order | A crash in between |
+|---|---|
+| "Done", then create the job | The broker forgets the message. **No job** |
+| Create the job, then "done" | The broker sends it again. **Perhaps two jobs** |
+
+A lost job leaves no error behind, so nobody looks for it. A repeated message can be recognized. So always save first, and make the repetition harmless. The table `processed_events` allows each pair of consumer and event only once. In one transaction:
 
 ```sql
 BEGIN;
-WITH claimed AS (
+
+WITH first_time AS (
     INSERT INTO processed_events (consumer, event_id)
-    VALUES ('timeline-worker', :event_id)
+    VALUES ('repair', 'evt_901')
     ON CONFLICT (consumer, event_id) DO NOTHING
     RETURNING event_id
 )
-INSERT INTO author_timeline (author_id, post_id, rank_time)
-SELECT :author_id, :post_id, :rank_time FROM claimed
-ON CONFLICT (author_id, post_id) DO NOTHING;
+INSERT INTO repair_jobs (claim_id, status)
+SELECT 'claim_17', 'NEW' FROM first_time;
+
 COMMIT;
 ```
 
-A duplicate returns no row from `claimed`, so the timeline insert has no input. A failed transaction rolls back both writes. Acknowledge only after a confirmed commit. If the commit outcome is unknown, retry with the same event ID. For external effects, use a [stable operation key and reconciliation](../06-idempotency-retry-and-deduplication/02-idempotent-api-and-external-side-effect.md#external-side-effects).
+Only after the commit does the service say "done". The first insert returns a row only if the number is new. If the message comes again, `first_time` is empty, so no job is created. If the transaction fails, both rows are gone and the next attempt starts clean.
+
+This works because number and job are in the *same* database. An email is not. For that, see [external side effects](../06-idempotency-retry-and-deduplication/02-idempotent-api-and-external-side-effect.md#external-side-effects).
 
 ## Delivery guarantees and their limits
 
-| Guarantee | Behavior | Consequence |
+| Name | What happens after a failure | Good for |
 |---|---|---|
-| At most once | No redelivery after an attempt | A crash may lose a sample. |
-| At least once | Retry unacknowledged deliveries within the recovery contract | A consumer can receive duplicates. |
-| Exactly once within a transaction boundary | Commit input progress and output together | Effects outside that transaction are not covered. |
+| At most once | The message is not sent again. It may be lost | Measurements that nobody misses |
+| At least once | It is sent until somebody says "done". It may come twice | Almost everything |
+| Exactly once | The output and the position of the last message are saved together, inside *one* system. After a crash, it continues from there | Calculations within a stream platform |
 
-Committing stream offsets with output records cannot also guarantee that a separate email provider sends just one receipt. Aim for **at-least-once delivery and an idempotent business effect**.
+If a product promises "exactly once", ask where the promise ends. It cannot include an email that another company sends. The practical goal is **at least once, with an effect that happens only once**.
 
 ## Choosing an idempotency mechanism
 
-- Enforce a business key such as `UNIQUE (author_id, post_id)` to prevent duplicate relationships.
-- Use `UNIQUE (consumer, event_id)` to protect an incremental update from replay.
-- For complete snapshots, accept only newer versions. For deltas, detect and recover missing versions.
-- Guard state transitions. A repeated payment confirmation must not debit the account again.
-- Reuse a stable operation ID when the external provider supports idempotency.
-
-If replay is possible after 30 days but deduplication records expire after seven, old events can take effect twice. Prefer durable business constraints when the replay horizon is unbounded.
+How do you recognize a repetition? For "create the job for claim 17", a unique key on `claim_id` is enough: there can be only one. For "add 20 points", save the `event_id` together with the points. The [next topic](../06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md) shows how to choose.
 
 ## Schema evolution and compatibility
 
-Old consumers can see new messages during rollout. New consumers can see old messages during replay.
+The claim service wants to send amounts in cents instead of euros. It changes `amount: 50` to `amount: 5000`. The statistics service has not been updated and reports damages a hundred times too high. No error appears anywhere.
 
-- Add optional fields with explicit defaults. Ignore unknown optional fields and reject missing required fields clearly.
-- Do not reinterpret units or field meanings. Version incompatible changes explicitly.
-- Check active consumers and retained history before removing fields. Test both directions of compatibility.
+- **Never change the meaning of a field.** Add a new one, `amount_cents`, and send both for a while.
+- **Add only optional fields,** and check that the receivers ignore what they do not know.
+- **Remove a field only when nobody reads it any more.** Remember the messages that are still stored: next month somebody may replay January.
 
-Reading the producer's internal tables to fill missing fields adds a runtime dependency and may return today's state rather than the state at publication.
+So test both directions: the old receiver with new messages, and the new receiver with old ones.
 
 ## Reconciliation catches silent omissions
 
-A faulty filter or skipped offset can omit work without generating a retry or dead-letter entry. Compare the derived view with the source of truth at a common watermark:
+Retries repair what *failed*. But suppose that a filter in the repair service ignores claims without a postcode. There is no error, no retry and no alarm. There are only customers who wait.
 
-1. Compare counts, high-water marks or checksums by partition.
-2. Sample records and compare their meaning, not just the totals.
-3. Issue rate-limited, idempotent repairs.
-4. For a full rebuild, load a consistent snapshot and apply subsequent changes from its watermark.
+To find that, compare the two ends once a day:
 
-Rehearse a rebuild into a separate index and measure the impact on live traffic before relying on replay for recovery.
+| Yesterday until midnight | Count |
+|---|---:|
+| Claims in the claim service | 1,000 |
+| Repair jobs that belong to them | 997 |
+
+The counts tell you that something is wrong, but not which claims are missing. So compare the claim numbers. Choose the end time so that normal delays are over. Otherwise you count work that is only late.
+
+Then find the reason, correct the filter, create the missing jobs, and compare once more. A unique key on `claim_id` makes sure that a repetition does no harm.

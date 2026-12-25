@@ -55,13 +55,9 @@ The user waits 480 ms while the service owner reports 90 ms. Both are right. If 
 
 **Never average percentiles.** Server A handles 9,000 requests, and each takes 100 ms. Server B handles 1,000 requests, and each takes 2,000 ms. Averaging their p99 values gives 1,050 ms. In fact 10% of all requests took 2,000 ms, so the combined p99 is 2,000 ms. Merge the measurements first, then calculate the percentile.
 
-Do not add up the p99 values of the stages of a request either. The request that is slowest in one stage is usually not the slowest in the next. Measure the whole request.
+Do not add up the p99 values of the stages of a request either. Measure the whole request.
 
-Three more rules:
-
-- **Put histogram buckets near the target.** With buckets ending at 100 ms and 500 ms, you cannot tell whether a 200 ms target was met.
-- **Split by route, region and result.** A request that fails in 5 ms is not a fast success, so report errors and timeouts separately.
-- **Avoid labels with unlimited values**, such as user IDs. They can overwhelm the monitoring system.
+Put one histogram bucket limit exactly at your target. And report errors separately: a request that fails in 5 ms is not a fast success.
 
 ## Common measurement traps
 
@@ -71,17 +67,7 @@ A load test sends one request, waits for the reply, then sends the next. Replies
 
 Real users do not wait for each other. At 100 requests/s, about 1,000 requests would have arrived during the freeze and waited. The test left them out, so its p99 looks far too good.
 
-Send requests on a fixed schedule, whether or not earlier replies have arrived. Measure each wait from the planned sending time, and count requests that never finish. Check first that the test machine can keep up with the schedule. Otherwise you measure the test, not the service.
-
-### Tests that are too kind
-
-| The test uses | What it hides |
-|---|---|
-| Similar keys and sizes | Hot keys, large objects and large customers |
-| Only a warmed-up system | Empty caches and new connections after a deployment |
-| Only healthy dependencies | Slow databases, a lost zone and retries |
-
-Safe capacity is the load that still meets the SLO during the failures you promised to survive.
+Send requests on a fixed schedule, whether or not earlier replies have arrived. Measure each wait from the planned sending time, and count requests that never finish.
 
 ## Example feed SLOs
 

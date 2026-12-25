@@ -1,106 +1,108 @@
 # Transaction Isolation and Distributed Consistency
 
-Transaction guarantees, replication and CAP answer different questions:
+"We use transactions, so our data is consistent" mixes up several questions:
 
-- **Atomicity:** do all writes in one transaction commit together or none at all?
-- **Isolation:** which effects of concurrent transactions can a transaction observe?
-- **Replica consistency:** in what order can clients observe writes across replicas?
-- **CAP:** which operations sacrifice availability or linearizability during a partition?
-- **Business invariants:** do balances remain conserved and reservations stay within capacity?
+| Question | Name |
+|---|---|
+| Are all writes of one transaction saved, or none? | Atomicity |
+| What can transactions see of each other while they run? | Isolation |
+| Which version does a reader get from a *copy*? | Replica consistency |
+| What happens when copies cannot communicate? | CAP |
 
-A primary can commit a valid ACID transaction while a follower still returns old data. Conversely, linearizable single-key writes need not provide atomicity across keys.
+A database can do the first two perfectly and still return old data from a follower. The next two examples show one problem of each kind.
 
 ## Which anomalies can each isolation level prevent?
 
-| Isolation level | Guarantee | Limit or cost |
-|---|---|---|
-| Read committed | Prevents dirty reads | Repeated reads can differ. Check how the database handles competing updates. |
-| Repeatable read | Protects repeated reads of the same rows from concurrent changes | Snapshot timing and protection against phantoms vary by implementation. |
-| Snapshot isolation | Transactions read a consistent snapshot; concurrent writes to the same row cannot both commit. | Write skew can violate an invariant across different rows. |
-| Serializable | Committed transactions are equivalent to some serial order. | May require retries. The order need not respect real time. |
-| Strict serializability | Serial execution that respects real-time order | Coordination can add latency or block progress. |
+A hospital needs at least one doctor on duty. Ana and Ben are both on duty, and both want to go home:
 
-Check the documented behavior of the actual database. Isolation level names alone do not settle snapshot timing or phantom protection.
+| Step | Ana's transaction | Ben's transaction |
+|---|---|---|
+| 1 | Reads: two doctors on duty | Reads: two doctors on duty |
+| 2 | "Ben stays". Sets Ana to off duty | "Ana stays". Sets Ben to off duty |
+| 3 | Commits | Commits |
+
+Now nobody is on duty. Each transaction was correct alone. Which isolation level would have stopped them?
+
+| Isolation level | What it prevents | Doctors |
+|---|---|---|
+| Read committed | Reading changes that are not committed | Fails |
+| Snapshot isolation | Rows that change between two reads. If two transactions change the *same row* at the same time, only one can commit | Fails: they changed different rows |
+| Serializable | Every result that could not happen one after the other | Prevented |
+
+Check the manual of your database, because the names do not mean the same everywhere.
 
 ## Example: Write Skew under Snapshot Isolation
 
-The hospital requires at least one doctor on duty at any time. In the initial state, both A and B are on duty:
+The doctors' problem is called **write skew**: two transactions read the same snapshot, change *different* rows, and together break a rule that each of them alone would have kept. There are two ways to prevent it:
 
-1. Transaction T1 sees B on duty and takes A off duty;
-2. Concurrent transaction T2 reads the same snapshot, sees A on duty and takes B off duty;
-3. The transactions modify different rows, so both can commit without a write-write conflict;
-4. Neither doctor is on duty. The cross-row invariant has failed.
-
-Use serializable isolation and retry aborted transactions, or conditionally decrement a shared `on_duty_count` only if it exceeds one, in the same transaction as the schedule change.
-
-A transaction alone does not protect every predicate read by the application.
+- **Use serializable isolation.** The database stops one of the two. The application must start that transaction again.
+- **Make both change the same row.** Keep an `on_duty_count`, and in the same transaction reduce it only if it is greater than one. The two transactions now conflict, so only one commits. The other has to run again, finds one, and the doctor stays.
 
 ## Why a committed profile edit can look stale
 
-A profile transaction changes a nickname and avatar atomically. A subsequent GET on a lagging replica returns both old values. Atomicity holds, but read-your-writes does not.
+Ana changes her nickname and picture in one transaction. It commits. She reloads the page, a lagging follower answers, and she sees the old nickname *and* the old picture.
 
-To provide read-your-writes:
+The transaction did its job: both values changed together. No isolation level on the leader changes what a follower returns. The solution is a [session guarantee](03-consistency-model-and-session-guarantee.md#read-your-writes).
 
-- Read from the authoritative primary until replication catches up, or use a version token.
-- For the token approach, return the commit log position with the write response.
-- Include that position as a minimum on subsequent reads. Wait for a follower that has applied the write or route to the primary.
-- If neither can meet the minimum by the deadline, report unavailability instead of returning stale data.
+So test the two separately: which rule must hold when transactions run at the same time, and which version may a reader get?
 
 ## Prefer a local transaction when the invariant fits
 
-Colocate related rows on one shard when possible. Cross-service atomic commit requires coordination, recovery of prepared participants and potentially longer waits.
+A course has 30 places. An enrolment takes a place and creates an order. Both must happen, or neither. How hard this is depends on where the data is:
 
-If reservation and order creation must commit together, consider one authoritative database. If separate services own those changes, compare:
+| Where are places and orders? | Solution | Cost |
+|---|---|---|
+| In one database | One local transaction | Almost none |
+| In two databases, and both must change together | A distributed transaction (two-phase commit) | If the coordinator fails at the wrong moment, both sides wait with locked rows |
+| In two services, and an in-between state is acceptable | A **saga**: one step after the other, and a counter-step if a later one fails | Users can see the in-between state |
 
-- **Distributed transaction:** coordinate atomic commit across participants. Prepared transactions can block while the outcome is unknown.
-- **Saga:** commit steps independently and compensate on failure. This exposes intermediate states, so it is not a substitute if strict atomicity is required.
+Start with the first row. If a rule connects two tables, that is a good reason to keep them in one database, and on one shard.
 
 ## Compensation across services
 
-A travel workflow books a flight, then attempts to reserve a hotel room. If the hotel rejects the reservation, the workflow asks the airline to cancel the flight. Cancellation is a new operation that can fail or incur a fee. It cannot erase the original reservation.
+Sometimes you have no choice, because the other service belongs to another company. A travel site books a flight and then a hotel. The hotel is full, so the site asks the airline to cancel.
 
-Compare [local transactions, 2PC and Sagas](../09-concurrency-control-and-distributed-transactions/03-local-affairs-2pc-and-saga.md). Check these boundaries:
+This cancellation is not a rollback:
 
-- Which services, shards and external systems share the invariant?
-- Can users see intermediate states? Can the system compensate for actions taken in those states?
-- During a partition or timeout, should the service wait, reject or accept pending work?
-- Could a stale replica or cache drive an invalid transition?
+- It is a new operation. It can fail, so the site must repeat it safely.
+- It may cost a fee.
+- The flight really was booked for a while. The customer may already have seen the confirmation.
 
-A financial ledger usually records a reversing entry rather than deleting the original debit. That is compensation, not rollback.
+An accountant works in the same way: a wrong entry is not deleted but balanced by a second one. If the business cannot live with the state in between, do not use a saga. Compare [local transactions, 2PC and Sagas](../09-concurrency-control-and-distributed-transactions/03-local-affairs-2pc-and-saga.md).
 
 ## Why changing the order of two writes is not enough
 
-If the database commits first, a crash can prevent publication. If the event is published first, a consumer can act on a database write that later rolls back. Swapping the order does not make the writes atomic.
+An order is saved in the database, and an event tells the warehouse to pack it. These are two systems, and the server can crash between the two steps:
 
-Use a [transactional outbox](../05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md#transactional-outbox):
+| Order of the steps | A crash in between leaves |
+|---|---|
+| Save, then send the event | An order that nobody packs |
+| Send the event, then save | A parcel without an order |
 
-1. Commit the business change and outbox row in one database transaction.
-2. Have a relay publish committed events and persist its progress.
-3. Give each event a stable ID and make consumers idempotent because the relay may publish twice.
-4. Monitor the age of the oldest unpublished event and support replay.
+Swapping the steps only swaps the problem. The [transactional outbox](../05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md#transactional-outbox) removes it:
 
-The outbox makes the change and publication intent atomic. It does not remove the need for idempotent consumption. See [Outbox Events and Derived Indexes](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/02-outbox-events-and-derived-indexes.md#derived-index).
+1. Save the order *and* a row "tell the warehouse" in one local transaction.
+2. A separate process reads such rows, sends the events and marks them as sent.
+3. If it crashes after sending but before marking, it sends the event again. So each event has an ID. The warehouse saves this ID *and* the packing job in one transaction. If the ID is already there, it creates no second job.
+
+Watch the age of the oldest event that has not been sent. If it grows, orders are waiting. See [Outbox Events and Derived Indexes](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/02-outbox-events-and-derived-indexes.md#derived-index).
 
 ## Cache and index consistency
 
-A database commit is only one step. Ask:
+A cache is a copy too, and no transaction covers it. Here the price of a lamp changes from 40 to 30:
 
-- In cache-aside, can an in-flight read refill an invalidated entry with stale data? How long can it survive?
-- How long may the search index lag behind the database commit?
-- After a permission change, how do the CDN and service caches enforce revocation?
-- Will the deletion be overwritten by an older update due to out-of-order events?
-- After a restore, do consumer offsets match the recovered database position?
+| Step | Reader | Writer |
+|---|---|---|
+| 1 | Finds nothing in the cache. Reads 40 from the database | |
+| 2 | | Saves 30 and deletes the cache entry |
+| 3 | Puts 40 into the cache | |
 
-On sensitive paths, enforce revocation or deletion at the authority before cleaning derived views. A delay that is acceptable for displaying a new post may be unacceptable when hiding a deleted one.
+The cache now says 40 until the entry expires, although the writer did everything right. A short lifetime limits the damage. A version number can prevent it, but deleting the entry also deletes its version. So the writer leaves a small marker instead: "at least version 8". The cache then refuses the reader's version 7.
+
+A search index has the same problem when updates arrive in the wrong order. Let it ignore an update with an older version. And for a deleted item or a withdrawn permission, ask the authority before you show the result. See [Deletions and permission revocations](03-consistency-model-and-session-guarantee.md#deletions-and-permission-revocations).
 
 ## Choosing transaction and replication guarantees
 
-1. Write down the business invariant and its scope.
-2. Try to enforce it within one transaction on one partition.
-3. Choose an isolation level and define how to retry aborted transactions.
-4. Specify which replicas can serve reads and which session guarantees they must honor.
-5. For cross-service operations, decide whether atomic commit is necessary or compensation is acceptable.
-6. Publish derived updates through an outbox or change data capture.
-7. Plan how to restore backups, align consumer offsets and rebuild indexes and caches.
-
-This avoids using eventual consistency to excuse a lost event or paying for global coordination to protect a local invariant.
+1. Write down the rule, and which rows it covers.
+2. Can one transaction in one database cover it? If so, you need no distributed transaction.
+3. Say which replicas may answer which reads.

@@ -38,12 +38,7 @@ If not, reject at once with `429` (this caller sends too much) or `503` (the ser
 
 **Backpressure** tells the producer to slow down when the consumer cannot keep up.
 
-| Situation | How to slow the producer | Watch out for |
-|---|---|---|
-| API | Limit concurrency and return `429` or `503` | Clients must wait before retrying |
-| Message consumer | Fetch fewer messages, or pause | The age of the oldest message |
-| Stream between services | The receiver grants a number of messages | One slow receiver blocking the others |
-| Background jobs | Separate queue and limit | Jobs taking capacity from users |
+An API can limit concurrency and return `429` or `503`. A message consumer can fetch fewer messages, or pause.
 
 If callers retry without a limit, backpressure only moves the queue to another place.
 
@@ -77,11 +72,6 @@ A gentler step is **graceful degradation**: keep answering, but do less work per
 ## Fairness and Priority
 
 One customer submits 10,000 jobs, and a moment later another submits one. The service completes 100 jobs/s. In a single first-in, first-out queue, the second customer waits 100 seconds. With one queue per customer, served in turn, the job starts almost at once.
-
-- Give each customer or type of traffic its own queue or limit.
-- Count cost, not requests. A 1 GB export is not the same as a 1 KB read.
-- Split large jobs into small pieces, so that others can run in between.
-- Keep a small share for low-priority work. Otherwise it may never run.
 
 ## Why autoscaling cannot prevent immediate overload
 

@@ -1,64 +1,60 @@
 # Hotspots and Cross-Shard Operations
 
+Sharding divides the data. Two problems remain: too much work for *one* shard, and work that needs *several* shards.
+
 ## Identifying the source of a hotspot
 
-| Types | Examples | Common Signals |
-|---|---|---|
-| Hot key | Popular post or product | High QPS or lock contention for one key |
-| Hot partition | Large tenant or popular event | High CPU, queue depth and p99 on one partition |
-| Hot range | Monotonically increasing timestamps | Write IOPS concentrated in the newest range |
-| Hot node | Several busy partitions on the same node | High node load with no single dominant key |
-| Hot dependency | All shards call one registry | Healthy shards but a saturated shared service |
+The social network has 16 shards. On average, each one is at 30% CPU. Everything looks fine, but some users wait for seconds. The average hides that shard 5 is at 98%.
 
-Average QPS masks hotspots. Compare per-partition load, top keys, tenant skew and oldest queue age using bounded metrics.
+So look at each shard, and then ask what is hot:
+
+| What you see | What is hot | What helps |
+|---|---|---|
+| Shard 5 is busy, and one post gets most of the requests | One **key** | A cache, or splitting this key. More shards do not help |
+| Several partitions on shard 5 are busy | Too many busy **partitions** on one machine | Move some of them |
+| The newest range is always busy | The **key design**: it grows with time | Another key |
+| All shards are quiet, and users still wait | Something that all shards **share**, such as a login service | Look there |
 
 ## Read hotspots
 
-Combine a CDN, layered caches, request coalescing, replicas or precomputed views depending on the access pattern.
+A famous singer posts a photo, and 50,000 people per second open it. One shard can answer 10,000.
 
-Replicating a hot key spreads reads but complicates invalidation. A cached seat map can help browsing; use the authority for reservations, balance checks and permission decisions.
+Put copies in front. If each of 100 servers keeps the post in its own memory, and asks for a new copy only once per second, the shard gets about 100 reads per second instead of 50,000.
+
+The price is that people may see something up to one second old. This is fine for a photo. It is fine for *looking at* a seat map. It is not fine for the decision "is this seat still free?" or "may this person see it?". Those ask the shard that owns the data.
 
 ## Write hotspots
 
-A single invariant can force serialization. Match the mechanism to the operation:
+Now the same photo gets 5,000 likes per second. Every like adds 1 to the same row, and one row can take only about 500 changes per second here. A cache does not help, because the changes have to go somewhere.
 
-- **Batching:** combine commutative increments such as view counts.
-- **Striped counters:** distribute increments across buckets and sum them on reads.
-- **Single writer:** buffer bursts without pretending the queue raises sustained throughput.
-- **Preallocation:** assign disjoint inventory or quota to independent partitions.
-- **Change the read path:** merge posts from high-follower accounts at read time.
+Split the counter: 20 rows instead of one, and each like chooses one at random. That is 250 per second and row. To show the total, add up 20 rows, or let a job do it every few seconds.
 
-Striped counters trade cheaper writes for costlier reads. A consistent exact total may require a coordinated snapshot; asynchronous totals introduce a freshness window.
+Before you split, ask what must be decided together. A sum can be split. "Is seat 12 free?" cannot: there is only one seat 12.
 
 ## Cross-shard reads
 
-Let $p$ be the probability that one shard meets a latency target. For $N$ independent shards with the same $p$, if the request waits for all of them:
+A search has to ask all 20 shards and waits for the slowest. Each shard is fast enough in 99% of the cases. If the shards are slow independently of each other, all 20 are fast in $0.99^{20}\approx82\%$ of the cases. So about 18% of the searches are slow, although each shard looks good. In general:
 
 $$
-P(\text{at least one shard misses the target}) = 1-p^N
+P(\text{at least one is slow}) = 1-p^N
 $$
 
-This is a latency-target miss, not necessarily a timeout. Shared dependencies can correlate delays, so measure real branch behavior rather than treating the [independent fan-out model](../02-latency-throughput-and-tail-latency/04-tail-latency-and-fan-out.md#why-fan-out-amplifies-tail-latency) as a guarantee. To reduce read amplification:
+This is the [fan-out](../02-latency-throughput-and-tail-latency/04-tail-latency-and-fan-out.md#why-fan-out-amplifies-tail-latency) that you know from the second topic.
 
-- Create derived indexes organized by query dimensions;
-- Limit fan-out width and propagate the remaining deadline;
-- Aggregate in stages and flag partial results if the contract allows them;
-- For a shared stable sort order, merge each shard's local top K into a global top K;
-- Co-locate high-frequency paging data by owner.
+What helps, best first:
 
-Derived indexes reduce read costs but add write amplification, lag and rebuild work.
+1. **Ask one shard.** Keep a second table that is sharded for this question. It costs a second write and is a little late.
+2. **Ask fewer.** Search the last month first.
+3. **Do not wait for all.** After 200 ms, show what you have and *say* that it is not complete, if the product allows that.
 
 ## Cross-shard writes and transactions
 
-First try to colocate data that shares an invariant. If the operation must span shards, match the mechanism to its guarantee:
+Ana sends 20 points to Ben. She is on shard 2, and he is on shard 5. Shard 2 takes 20 away, and then the program crashes. The points are gone.
 
-- **Two-phase commit:** commit across participating shards atomically, at the cost of coordination and potentially blocking recovery;
-- **Saga:** commit steps locally and compensate when a later step fails definitively;
-- **Escrow:** allocate disjoint shares of a global quota and spend only the local share. Coordinate transfers between shards;
-- **Asynchronous derivation:** commit an authoritative change and its outbox row together, then update derived views later.
-
-Transfers and locks require explicit invariants. Notifications, search indexes and statistics can often be updated asynchronously.
+First ask whether they can be on the same shard. If not, the [next topic](../09-concurrency-control-and-distributed-transactions/README.md) shows two ways: two-phase commit and sagas. Most cross-shard writes need neither. The search index and the statistics can follow a second later.
 
 ## Multi-tenant hotspots and fairness
 
-Evenly distributed data can hide a noisy neighbor whose queries consume most of the CPU. Set per-tenant concurrency limits, scheduling weights, replay rates and storage quotas. Move large tenants to dedicated shards when shared limits are insufficient.
+In a system for companies, the hot spot is often one *customer*. A thousand companies share a shard. One of them starts 100 reports at 9:00, and 999 others wait.
+
+Go in this order: first a limit per customer, for example 10 queries at the same time. Then different queues for reports and for people who are waiting. If the customer is really that large, a shard of their own.

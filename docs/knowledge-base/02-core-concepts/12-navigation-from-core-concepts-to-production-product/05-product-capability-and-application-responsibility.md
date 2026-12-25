@@ -1,37 +1,53 @@
 # Product Capabilities and Application Responsibilities
 
-Managed services can reduce operational work. Verify each capability for the selected configuration and topology. The application still owns business semantics and recovery.
+The last lesson asked what a product promises. This one looks at the other side: what is left for you, even if the product keeps every promise?
 
-| Capability | What a product may provide | What the application must decide |
-|---|---|---|
-| Database transactions | Atomic commit, isolation and constraints | Invariants, transaction boundaries and safe retry after timeout |
-| Replication | Copies, leader election and failover | Read guarantees, tolerable lag and unknown outcomes |
-| Auto-sharding | Routing, migration, node expansion | Sharding keys, hotspots, cross-shard queries and transactions |
-| Message queue | Durable storage, redelivery and dead-letter queues | Atomic publication intent, idempotency, poison messages, backlog and reconciliation |
-| Event stream | Partition log, offsets and replay | Partition key, schema, business ordering and idempotent effects |
-| Workflow engine | Timers, durable progress and activity retries | State transitions, compensation, idempotent activities and manual review |
-| Distributed cache | Expiry and eviction | Key design, invalidation, stampede prevention, origin protection and tolerated staleness |
-| Search engine | Inverted index, relevance and aggregation | Versioning, permissions, deletion and rebuilding |
-| Object storage | Durable objects and lifecycle policies | Metadata consistency, orphan cleanup, access and recovery |
-| CDN | Edge caching and origin fetches | Cache keys, expiry, private content and invalidation |
-| Hosted monitoring | Metrics and log export | SLIs, SLOs, alerts, tracing and incident response |
+Each row is a product that works perfectly, and a shop that still has a problem:
+
+| Product | What it does | What still goes wrong | Your part |
+|---|---|---|---|
+| **Database** | Saves all of a transaction or nothing | Both buyers get seat 12, because the program looks first and writes later | Conditional update, unique key |
+| **Message queue** | Delivers again after a crash | The parcel is sent twice | Make repetition harmless |
+| **Event stream** | Keeps the order in a partition | "Paid" and "cancelled" are in different partitions | The order number as the key |
+| **Cache** | Deletes entries after their time | An old price is shown for ten minutes | Decide how old is acceptable |
+| **Object storage** | Keeps files safe | Files that belong to nobody pile up | Compare files with the database |
+
+Read the third column again. In no row is the product broken. It does not know your business. It cannot know that a seat may be sold only once.
 
 ## Multi-region writes and disaster recovery
 
-Synchronous replication reduces the risk of confirmed write loss, but increases latency and may reject writes when there are insufficient replicas; asynchronous replication has lower latency, but risks replication lag and loss of recent writes during failover.
+"Runs in several regions" is a promise that is easily misunderstood. Ask what happens if both regions change the *same* thing:
 
-In active/active deployments, can two regions modify the same object? If so, define a conflict rule. For balances, inventory or access decisions that cannot safely merge, establish one authoritative order or divide ownership into disjoint allocations.
+| Data | Both regions change it | What you must decide |
+|---|---|---|
+| Name in a profile | One of the two wins | Is it all right to lose one? |
+| Shopping cart | Join both | How do you handle a removed item? |
+| Seat 12 | **Two owners** | Only one region may sell it |
 
-Replicas can copy accidental deletions and logical corruption. Set recovery targets, retain independent backups and test restoration and reconciliation.
+The product can copy the change. It cannot decide which of the two buyers goes home.
+
+And as always: a copy in another region also copies a wrong deletion. You still need [backups](../07-fault-tolerance-graceful-degradation-and-disaster-recovery/03-replication-failover-and-disaster-recovery.md#replication-backup-and-reconciliation).
 
 ## Responsibilities the application retains
 
-- **Business semantics:** express invariants such as one sale per seat and total refunds no greater than the original payment through data models, conditional updates and state transitions.
-- **Cross-system effects:** a database transaction rarely covers a separate broker, search index, cache and object store. Commit event intent locally, then plan for idempotent consumption, replay and reconciliation.
-- **Recovery verification:** healthy replicas do not prove correct results. Compare orders with ledgers, stored objects with metadata and derived indexes with authoritative records.
+Three things stay with you, whatever you buy:
+
+- **The rules of the business.** One seat, one owner. Refunds are never higher than the payment. Write them as unique keys, conditions and allowed state changes.
+- **What happens between two products.** A database is safe, and a queue is safe. But a saved order does not send a message by itself. An outbox records what must still be sent.
+- **The proof that the result is right.** "All servers are healthy" says nothing about the 300 missing tickets. Compare orders with payments, and files with the database.
 
 ## Product Contract Template
 
-For each product, record its name, the problem it solves, the guarantees you rely on, what it does not guarantee, what the application must implement and how you will recover from failure.
+Fill in one table per product. Here is the ticket shop's event stream:
 
-For example, choose a managed event stream for durable publication and replay. Rely on ordering only within the configured partition boundary. Do not assume global ordering or exactly-once external effects. Use an outbox, idempotent consumers, compatibility checks, backlog alerts and a tested replay and reconciliation procedure.
+| | |
+|---|---|
+| **What for?** | Tell parcel, email and statistics about new orders |
+| **We rely on** | A confirmed event is on three servers in different zones. The order is kept in one partition. Events are kept for seven days |
+| **Settings for this** | Confirmation only after enough copies have saved it. Partition key: order number |
+| **It does not promise** | One order over all partitions. "Exactly once" for emails |
+| **We do ourselves** | Outbox. Consumers remember event numbers. New fields must not break old consumers |
+| **If it fails** | Events wait in the outbox. We can wait for about two days before the disk is full |
+| **How we know** | Alarm if the oldest waiting event is older than one minute. Comparison every night. A replay is practised every three months |
+
+The row "It does not promise" is the most valuable one.

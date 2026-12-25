@@ -1,10 +1,21 @@
 # Concept-to-Case Index
 
-Before a case, [find its prerequisite lessons](11-concept-to-case-index.md#review-by-case). When a design stalls, [match the symptom](11-concept-to-case-index.md#diagnose-by-symptom) to a mechanism and follow the worked example.
+This page is a map, not a lesson. Do not read it from top to bottom. Use it when something is wrong and you do not know which topic it belongs to. Before you begin a case, use the [list by case](11-concept-to-case-index.md#review-by-case).
 
 ## Diagnose by symptom
 
-Start with the failing operation. Choose the closest symptom, then follow the link to the mechanism or worked example.
+A user says: "I wrote a comment, and it is gone." Which topic is this? Many people answer at once: "Replication lag." Perhaps. But at least four different mistakes look exactly like this:
+
+| Ask | If yes | Topic |
+|---|---|---|
+| Does the primary have it, but not the copy that was read? | The copy is behind | 2.4, read-your-writes |
+| Do all copies have it, but not the finished list? | The event for the list was lost or is waiting | 2.6, outbox and backlog |
+| Is it on no page, although it is in the list? | The pages moved while the user was reading | 2.11, cursors |
+| Is it not in the database at all? | The app said "saved" too early, or another write replaced it | 2.6 and 2.10 |
+
+So go in this order: **write down what the user sees, ask which facts would tell the causes apart, look at them, and only then choose a mechanism.** The same symptom with another cause needs another repair. A new cache helps with none of the four.
+
+Now find the closest symptom:
 
 - [Latency and backpressure](11-concept-to-case-index.md#latency-and-backpressure)
 - [Delivery, duplicates and stale events](11-concept-to-case-index.md#delivery-duplicates-and-stale-events)
@@ -60,6 +71,8 @@ Start with the failing operation. Choose the closest symptom, then follow the li
 | Suggesting popular completions reads and sorts every match for a short prefix | [Index types](../03-data-and-storage/04-index-and-query-path/README.md#index-types-and-costs) before a [prefix index with stored top results](../03-data-and-storage/10-specialized-indexes/01-prefix-index-and-stored-top-results.md) | [Search Autocomplete](../06-case-design/01-common-basic-system/08-search-autocomplete/README.md) |
 
 ## Review by case
+
+You want to work on a case. Go through its list and explain each point aloud in one or two sentences, *without* opening the link. Open only those that you could not explain.
 
 - [News Feed](11-concept-to-case-index.md#news-feed) and [API Gateway](11-concept-to-case-index.md#api-gateway)
 - [Payment and booking](11-concept-to-case-index.md#payment-and-booking) and [video streaming](11-concept-to-case-index.md#video-streaming)
@@ -123,10 +136,10 @@ Apply in: [Video Streaming](../06-case-design/02-specific-application-system/05-
 
 Review before the case:
 
-- [Stateless control plane and stateful data plane](04-stateless-and-stateful-service/04-scaling-and-recovery-of-stateful-service.md#control-plane-and-data-plane)
+- [Control plane and data plane](04-stateless-and-stateful-service/04-scaling-and-recovery-of-stateful-service.md#control-plane-and-data-plane)
 - [Tenant and workspace boundaries](../03-data-and-storage/08-multi-tenant-data-layout/README.md#ownership-and-isolation-boundaries) and [capacity isolation](08-partition-sharding-and-hotspot/04-hotspot-and-cross-shard-operation.md#multi-tenant-hotspots-and-fairness)
 - [Operations and attempts](04-stateless-and-stateful-service/01-first-identify-the-state-and-its-owner.md#operations-and-attempts), [leases and fencing tokens](09-concurrency-control-and-distributed-transactions/02-optimistic-lock-pessimistic-lock-and-lease.md#fencing-stale-workers)
-- [Fair scheduling](02-latency-throughput-and-tail-latency/05-queueing-backpressure-and-overload-protection.md#fairness-and-priority) for interactive requests and background jobs
+- [Fair scheduling](02-latency-throughput-and-tail-latency/05-queueing-backpressure-and-overload-protection.md#fairness-and-priority) across customers
 - [Optimistic locking with versions or ETags](09-concurrency-control-and-distributed-transactions/02-optimistic-lock-pessimistic-lock-and-lease.md#optimistic-locking-with-versions-and-etags) for item definitions
 - [Atomic result commits](../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/08-from-item-to-operation-define-how-to-become-a-run.md#publishing-output-without-exposing-partial-writes) for snapshots
 - [Cell isolation](../05-general-design-patterns/09-cell-and-multi-region-topology/README.md#choosing-an-isolation-boundary) and [regional failover](07-fault-tolerance-graceful-degradation-and-disaster-recovery/04-recovery-drill-observability-and-case-studies.md#regional-failover-for-a-single-primary-database)
@@ -138,7 +151,7 @@ Apply in: [Multi-tenant data platform](../06-case-design/03-platform-system/01-m
 Review before the case:
 
 - [Shard routing](08-partition-sharding-and-hotspot/02-shard-key-and-routing-strategy.md#hash-sharding) and [rebalancing](08-partition-sharding-and-hotspot/03-rebalancing-migration-and-failure.md#online-migration-protocol) for consistent hashing with virtual nodes
-- [Leaderless replication and quorum intersection](03-cap-and-consistency-model/04-replication-quorum-and-conflict-handling.md#leaderless-replication-and-quorum-intersection), including [sloppy quorums and the limits of intersection](03-cap-and-consistency-model/04-replication-quorum-and-conflict-handling.md#why-quorum-intersection-does-not-imply-linearizability)
+- [Leaderless replication and quorum intersection](03-cap-and-consistency-model/04-replication-quorum-and-conflict-handling.md#leaderless-replication-and-quorum-intersection), including [the limits of intersection](03-cap-and-consistency-model/04-replication-quorum-and-conflict-handling.md#why-quorum-intersection-does-not-imply-linearizability)
 - [Version vectors](03-cap-and-consistency-model/04-replication-quorum-and-conflict-handling.md#version-vector) for detecting concurrent writes and [conflict resolution](03-cap-and-consistency-model/04-replication-quorum-and-conflict-handling.md#choosing-a-conflict-resolution-strategy)
 - [Read repair, hinted handoff and anti-entropy](03-cap-and-consistency-model/04-replication-quorum-and-conflict-handling.md#read-repair-anti-entropy-and-tombstones)
 - [Spatial cell indexes](../03-data-and-storage/10-specialized-indexes/03-spatial-index-cells-and-neighbours.md) as [derived views](../03-data-and-storage/05-source-of-truth-and-derived-view/README.md#derived-view-contract) with [versioned updates](06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md#guard-state-transitions-with-versions)
@@ -148,6 +161,8 @@ Review before the case:
 Apply in: [Key-Value Store](../06-case-design/01-common-basic-system/12-key-value-store/README.md), [Proximity Service](../06-case-design/02-specific-application-system/16-proximity-service/README.md), [Leaderboard](../06-case-design/02-specific-application-system/17-leaderboard/README.md).
 
 ## Review questions
+
+Take a design that you know, for example the last case, and answer these ten questions about it. A question without an answer is the next thing to improve.
 
 - Which records are authoritative, and which are derived or cached?
 - How does each API distinguish success, failure and an unknown outcome?

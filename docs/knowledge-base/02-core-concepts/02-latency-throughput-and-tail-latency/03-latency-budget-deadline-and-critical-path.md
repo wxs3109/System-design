@@ -73,16 +73,7 @@ A checkout does five things, one after another, before it answers:
 
 The user waits 900 ms. If the last three steps run in the background, the user waits about 470 ms, plus a little time to store the background task safely.
 
-Keep a step if the answer would be wrong without it. Move it out if it can be finished later. Later work still needs two decisions: how [the user sees its status](../05-synchronous-asynchronous-and-event-driven-architecture/01-when-to-asynchronously-determination-methods-and-counterexamples.md#reporting-job-status), and how it [catches up after a backlog](../05-synchronous-asynchronous-and-event-driven-architecture/04-runtime-correctness-ordering-backpressure-retry-and-observability.md#backpressure-and-backlog-drain-time).
-
-For the steps that remain, there are other tools:
-
-| Tool | Helps with | Cost |
-|---|---|---|
-| Run in parallel | Reads that do not depend on each other | More load at the same moment |
-| Cache | Repeated reads that may be slightly old | Stale data and slow misses |
-| Batch | Many small reads or writes | Waiting for the batch to fill |
-| Direct transfer to object storage | Large files | Temporary, limited access to the storage |
+Keep a step if the answer would be wrong without it. Move it out if it can be finished later.
 
 ## Does caching shorten the critical path?
 
@@ -102,9 +93,4 @@ Parallel calls shorten the wait, but they do not reduce the work. At 1,000 reque
 
 ## Optimization steps
 
-1. Find the critical path in a trace.
-2. Remove steps, or move them to the background.
-3. Merge remote calls and fetch less data.
-4. Run independent reads in parallel, within limits.
-5. Cache results that may be slightly old.
-6. Measure the whole request again, at peak load and with cache misses.
+Trace the request, shorten the critical path, then measure again at peak load.

@@ -68,23 +68,14 @@ Record partial results separately in the metrics. Otherwise `200 OK` hides the m
 
 ## Hedged reads for slow replicas
 
-Three replicas hold the same data. A read normally takes 10 ms, but 5% take longer than 30 ms because one replica happens to be busy. A **hedged read** waits 30 ms, then sends the same read to a second replica, uses the first acceptable answer and cancels the other read. If the second replica answers in its normal 10 ms, a slow read now takes about 40 ms at most, and only about 5% extra requests are sent.
+Three replicas hold the same data. A read normally takes 10 ms, but 5% take longer than 30 ms because one replica happens to be busy. A **hedged read** waits 30 ms, then asks a second replica and uses the first answer. A slow read now takes about 40 ms, and only about 5% extra requests are sent.
 
-Use it only if:
-
-- repeating the operation is harmless, and the second replica's data is recent enough;
-- the replicas are not slow for the same reason;
-- there is spare capacity and a limit on the extra requests.
-
-During overload, hedging makes things worse: more reads pass 30 ms, so more duplicates are sent. Switch it off then.
+Do this only with spare capacity. During overload it makes things worse, so switch it off then.
 
 ## Speculative execution for batch stragglers
 
-A batch job can do the same: start the last slow task again on another machine and publish only one of the two results. This helps when the *machine* is slow. If the task itself has ten times more data, the second attempt is just as slow.
+A batch job can do the same: start the last slow task again on another machine. This helps when the *machine* is slow, not when the task has ten times more data.
 
 ## Tail-Tolerant Design Checklist
 
-1. How many branches must finish before the user gets an answer?
-2. Which of them can be left out, and how does the user know?
-3. When the deadline passes, is the remaining work cancelled?
-4. Do retries and hedged reads share one limit, and do they stop under overload?
+Which branches must finish before the user gets an answer? Which of them can be left out, and how does the user know?

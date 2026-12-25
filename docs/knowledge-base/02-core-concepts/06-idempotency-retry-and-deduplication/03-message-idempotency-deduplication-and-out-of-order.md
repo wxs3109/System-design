@@ -1,73 +1,81 @@
 # Idempotent Consumption, Deduplication and Out-of-Order Events
 
-With at-least-once delivery, a consumer can commit its work and crash before acknowledging the message. Redelivery is normal. Choose a guard that protects the actual business effect.
+The payment is done, and the event `OrderPaid` goes to other services. A message can arrive twice. The [last topic](../05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md#commit-the-effect-before-acknowledging-delivery) showed why: whoever saves first and confirms afterwards gets the message again after a crash. Here you choose the protection. It depends on what the message *does*.
 
 ## Use a natural business key
 
-For a feed worker, `UNIQUE(user_id, post_id)` prevents a second entry even if the same post arrives under two event IDs. A deduplication table keyed only by event ID would not detect that case.
+The warehouse creates one parcel per order. So a unique key on `order_id` is enough. If the message comes twice, the second insert fails, and there is still one parcel.
+
+This is the strongest protection. It works even if the *sender* made a mistake and produced two events with different numbers for the same order. A list of event numbers would not notice that.
 
 ## Use an inbox for incremental updates
 
-An account summary must apply each credit once. Require a non-null unique key on `(consumer_name, event_id)` in the inbox and a primary key on `account_id` in the summary. This **transaction pseudocode** checks affected rows explicitly:
+The points service adds 20 points per order, but it keeps only the balance. A balance of 140 does not tell you which orders are in it. So save the number of the event (here simply the order number) in a table, the **inbox**, in the same transaction as the points:
 
 ```pseudocode
 begin transaction
-claimed = insert_inbox_if_absent(consumer_name, event_id)
+claimed = insert_inbox_if_absent("points", event_id)
 if claimed == 0:
     rollback
     acknowledge(message)
-    return duplicate
-changed = increment_balance(account_id, amount)
+    return
+changed = add_points(customer_id, 20)
 if changed != 1:
     rollback
-    return unresolved
+    return error
 commit
 acknowledge(message)
 ```
 
-The claim returns one on insertion and zero only for a previously committed duplicate. A duplicate needs no new write: its original effect already committed. Roll back on any database error and do not acknowledge an uncertain commit. If the account is missing, investigate or retry within budget. Committing the inbox alone would suppress needed work; committing the increment alone would allow a second credit. The event ID must remain stable across retries.
+Why must both be in one transaction? If you save only the number and then crash, the points are never added, because the event looks finished. If you save only the points and then crash, they are added twice.
+
+The `changed != 1` check matters as well. If the customer does not exist, nothing was added. Without the rollback, the event would still count as finished.
 
 ## Guard state transitions with versions
+
+An order goes through `NEW`, `PAID` and `SHIPPED`. Say in the update which state you expect:
 
 ```sql
 UPDATE orders
 SET status = 'PAID', payment_id = :payment_id, version = version + 1
 WHERE order_id = :order_id
-  AND status = 'PAYMENT_PENDING'
+  AND status = 'NEW'
   AND version = :expected_version;
 ```
 
-One changed row means the transition succeeded after commit. For zero rows, read the current order. The same payment may already be recorded, a prerequisite may be missing, or a different payment may conflict. Do not treat every mismatch as a harmless duplicate.
+One changed row: done. No changed row: look why. Usually the order is already `PAID` with the same payment, and this is a harmless repetition. If it is `PAID` with *another* payment, the customer has paid twice.
 
 ## Size the deduplication window
 
-Keep the guard at least as long as the latest possible duplicate. If broker retention, retries and manual replay can run consecutively, a conservative bound including clock error is:
+The inbox grows. When may you delete old numbers? Only when no repetition can come any more. Add up how long a message can live:
 
-$$
-T_{\text{dedupe}} \ge T_{\text{retention}} + T_{\text{retry}} + T_{\text{replay}} + T_{\text{skew}}
-$$
+| Where it can wait | Longest time |
+|---|---:|
+| In the queue | 7 days |
+| Then in the dead-letter queue, until somebody replays it | 30 days |
+| Together | 37 days |
 
-Seven days of broker retention and a further 30 days for dead-letter replay make a 24-hour guard inadequate. For unbounded financial replay, keep durable ledger identities. A short-lived cache entry can reduce duplicate work but cannot replace a constraint committed with the effect.
+If you delete numbers after 24 hours, a replay on day 20 adds the points again. So keep them as long as a message can still come back.
 
 ## Where exactly-once processing ends
 
-A stream transaction might cover both the input offset and output record. An external payment or email is outside that boundary. Combine at-least-once delivery with an idempotent effect and reconciliation for unknown outcomes.
+Inside one database, the inbox gives you "once". If the points service also sends an email, a crash between sending and saving can send a second one. Then only the receiver can recognize the repetition, as in the [last lesson](02-idempotent-api-and-external-side-effect.md#external-side-effects).
 
 ## Handle out-of-order delivery separately
 
-If `OrderPaid(version=3)` arrives before `OrderPending(version=2)`, applying both in arrival order regresses the order. Deduplication does not help: these are distinct events.
+A repetition is the *same* message twice. Now two *different* messages change places: `OrderShipped` (version 3) arrives before `OrderPaid` (version 2). No list of numbers helps, because both are new.
 
-- Route an aggregate to one ordered partition and preserve processing order where required.
-- Use monotonic versions for complete snapshots. Reject stale versions, including updates older than a deletion marker.
-- For dependent deltas, pause on a gap and fetch missing events or rebuild from the source. Skipping the gap can lose a legitimate credit.
-- If operations commute, apply them in either order but still deduplicate non-idempotent increments.
+What you do depends on the content:
+
+- **The whole state:** save version 3, and ignore version 2. It is older.
+- **A change such as "+20 points":** apply both, in any order.
+- **A change that builds on the one before:** wait for version 2. Then apply 2 and 3.
 
 ## Selection guide
 
-| Scenario | Preferred mechanism |
+| The effect | Protection |
 |---|---|
-| Unique business relationship | Database uniqueness constraint |
-| Increment without a natural key | Inbox and business update in one transaction |
-| Entity transition | State and version checks |
-| External effect | Provider idempotency key, local ledger and reconciliation |
-| Frequent short-term duplicates | Cache in front of durable guards |
+| "There is one X per Y" | Unique key on the business data |
+| "Add something" | Inbox, in the same transaction |
+| "Go to the next state" | Expected state and version |
+| "Another company does something" | Its promise per key, your own record, and a comparison afterwards |

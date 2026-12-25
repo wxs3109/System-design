@@ -1,65 +1,61 @@
 # Sharding Case Studies and Design Checklist
 
+Four systems, the same three questions: what is the key, what does it make easy, and what does it make hard?
+
+| System | Key | Easy: one shard | Hard |
+|---|---|---|---|
+| News Feed | `viewer_id` | Read my feed | One post is written to many shards |
+| Chat | `conversation_id` | Order the messages of one chat | Very large groups |
+| Tickets | `show_id` | Sell each seat once | A famous band |
+| Platform for companies | Customer, by a list | Move one customer | Reports over all customers |
+
 ## News Feed: partition the inbox by viewer
 
-A home feed query reads one viewer's recent entries in rank order. Sharding by `viewer_id` keeps sorting and cursor pagination within one logical partition.
+People open their feed far more often than they post. So the read must be cheap: all entries of one viewer are on one shard, already sorted, and the next page comes from there as well.
 
-Fan-out on write touches many viewer partitions. Distribute ordinary posts asynchronously and merge high-follower accounts' timelines at read time. See [News Feed sharding](../../06-case-design/02-specific-application-system/03-news-feed/07-sharding-extension-news-feed/README.md#what-this-version-adds).
+The write pays for it. A post from somebody with 300 followers becomes 300 entries on many shards. A queue does that in the background. For a singer with 30 million followers, it would be 30 million writes for one photo. So do not write them. Add the singer's newest posts when somebody *opens* the feed. See [News Feed sharding](../../06-case-design/02-specific-application-system/03-news-feed/07-sharding-extension-news-feed/README.md#what-this-version-adds).
 
 ## Chat: ordering in large conversations
 
-Route writes by `conversation_id` so one authority can assign sequence numbers per conversation. For a large group, separate ordering from delivery:
+In a chat, everybody must see the messages in the same order. If all messages of one conversation go to one shard, this shard gives them numbers 1, 2, 3, and the question is settled.
 
-- Order message records within the conversation partition;
-- Deliver messages in parallel by recipient or gateway;
-- Partition history by `(conversation_id, time_bucket)`;
-- Use a stable cursor across time buckets;
-- Check current membership before delivery and replay so removed members cannot read new messages.
-
-Keep ordering at the authority, but parallelize delivery and history reads.
+A group with 100,000 members does not break this. 50 messages per second are easy to *number*. The expensive part is *delivering* them: $50\times100{,}000=5$ million deliveries per second. So separate the two. One shard gives the numbers, and many servers deliver at the same time.
 
 ## Ticket booking: protect seat ownership under contention
 
-When a sale opens, one event can saturate its inventory shard. Protect the critical path:
+The key is the show, because two people who want seat 12 must meet in one place. When a famous band starts its sale, all buyers hit one shard. Here you cannot simply split:
 
-- Admit requests through a bounded queue with expiring admission tokens;
-- Give a hot event a dedicated shard so multi-seat holds stay local. If you shard by seating area instead, restrict each atomic hold to one area and limit the areas scanned for adjacent seats;
-- Grant holds with conditional writes and authoritative expiry times;
-- Allow only the current inventory owner to confirm a valid hold;
-- Cache the map for browsing but confirm at the authoritative shard.
+| Idea | Problem |
+|---|---|
+| Two shards sell all seats, and compare later | Seat 12 is sold twice |
+| Each shard sells one part of the hall | Works, but four seats across the border need two shards |
+| **A waiting room in front** | People wait, and the shard gets only as many as it can handle |
 
-Never confirm the same seat in two regions and merge later. Refuse confirmation when authority is uncertain.
+So let people wait *before* they reach the shard, and give a very large show its own shard. The seat map may come from a cache. The sale itself may not. If the shard cannot be reached, sell nothing until it is clear who owns the seats.
 
 ## Multi-tenant platform: routing tenants to cells
 
-The control plane maps each tenant to a cell and placement epoch. Small tenants can share a cell; large tenants may need dedicated capacity. Fence the old cell before enabling writes in the new one. Both check the request epoch against their current authority.
+Companies differ by a factor of a thousand. A hash would put three giants on the same shard by chance. So use a list: customer → cell. Many small customers share a cell, and a giant gets its own.
 
-Migration uses snapshots, incremental catch-up, verification, and short cutovers. Analysis tasks, backfill, and online queries use independent concurrency budgets to prevent migration traffic from creating noisy neighbors. For the case, see [Multi-tenant Platform](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/README.md).
+When a customer grows, move it with the [steps from lesson 3](03-rebalancing-migration-and-failure.md#online-migration-protocol): copy, catch up, stop the writes, finish, switch. The old cell must refuse late requests. See [Multi-tenant Platform](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/README.md).
 
 ## Common mistakes
 
-| Claim | Missing constraint | Design response |
+| You hear | What is wrong | Better |
 |---|---|---|
-| Hashing user IDs balances load | Activity can be skewed even with equal key counts. | Measure top keys and plan for large tenants. |
-| Adding nodes balances load immediately | Existing records must move. | Plan snapshots, catch-up, fencing and verification. |
-| A unique index on each shard is enough | Two shards may accept the same key. | Route each key to one authority or use a registry. |
-| Parallel queries make full fan-out cheap | More calls add work and can worsen tail latency. | Build a derived index, cap fan-out or allow partial results. |
-| Dual writes guarantee seamless migration | Writes can arrive out of order or reach only one store. | Keep one writer, replay its log idempotently and reconcile. |
-| Bucketing eliminates hotspots | Read and transaction costs move elsewhere. | Define aggregation and freshness guarantees. |
+| "We hash the user, so the load is even" | The *users* are even. One of them may cause half of the load | Measure the busiest keys |
+| "We add a machine, and it gets faster at once" | First the data has to be copied, and this costs *extra* work | Add machines before you are full |
+| "Each shard has a unique index on the email" | Two shards can both accept the same address | One place per address |
+| "We ask all shards at the same time, so it is as fast as one" | You wait for the slowest | A second table for this question |
+| "During the move we write to both" | One write fails, and nobody notices | One writer, and a log |
+| "We split the hot counter, so the problem is gone" | Reading the total now costs more | Say how old the total may be |
 
 ## Sharding design checklist
 
-- What is the measurable hard upper limit that sharding needs to break?
-- Why are replicas, caches, indexes, or vertical scaling not enough?
-- How many shards do the most common reads and writes access?
-- What invariants and ordering requirements must be colocated?
-- How skewed are bytes, QPS, CPU and growth across keys?
-- Can a hot key be split safely? If not, which queue and rate limits protect it?
-- Who maintains routing metadata, and how do clients detect stale versions?
-- How does the target catch up with writes committed after the snapshot?
-- How does cutover fence the old owner and enforce a single writer?
-- Does migration include tombstones, indexes, consumer offsets and deduplication records?
-- What are the deadline, partial failure and paging semantics for cross-shard queries?
-- Where are global unique constraints enforced?
-- Can migration and backfill be rate-limited, paused or reversed safely?
-- Which metrics reveal hotspots by tenant, key and partition?
+- Which limit of one machine do we hit? Which number shows it?
+- How many shards does each of the three most frequent requests ask?
+- What must be decided in one transaction? Is it on one shard?
+- Which single key could become too large or too busy?
+- Where do we check that something exists only once?
+- How does a server learn that a partition has moved, and what does the old machine do with a late write?
+- Can a move be stopped and continued?

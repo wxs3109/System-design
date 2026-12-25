@@ -153,7 +153,7 @@ Do not make the visitor wait for a counter update:
 
 If the queue is down and the buffer fills, drop events and record how many were dropped. Visitors are still redirected. With 50 scans a second on one server and a flush every 2 s, a crash loses about 100 scans.
 
-A batch that is retried after a timeout may arrive twice, so the consumer needs the event ID to [remove duplicates](../../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md). Batching also avoids updating one popular row on every scan; see [write hotspots](../../02-core-concepts/08-partition-sharding-and-hotspot/04-hotspot-and-cross-shard-operation.md#write-hotspots).
+A batch that is retried after a timeout may arrive twice, so the consumer needs the event ID to [remove duplicates](../../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md). Batching also avoids updating one popular row on every scan. Another way is to split the counter; see [write hotspots](../../02-core-concepts/08-partition-sharding-and-hotspot/04-hotspot-and-cross-shard-operation.md#write-hotspots).
 
 ### Exact or approximate?
 

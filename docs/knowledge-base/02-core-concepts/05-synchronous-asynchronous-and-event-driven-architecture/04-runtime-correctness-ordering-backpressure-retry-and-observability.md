@@ -1,124 +1,111 @@
 # Runtime Correctness: Ordering, Backpressure, Retry and Observability
 
-Test the design when consumers slow down, events arrive twice or out of order, dependencies fail and replay competes with new traffic.
+The design works on a quiet day. Now the storm comes: messages arrive in the wrong order, some fail, and the queue grows. This lesson takes these problems one by one.
 
 ## Ordering within an entity
 
-Global order requires coordination across otherwise independent work. Most services need order only within an entity: create an order before paying it, or apply a post edit before its later deletion.
+Ana submits claim 17 (version 1), corrects the address (version 2) and withdraws the claim (version 3). Each message contains the whole state. Version 3 ("withdrawn") is saved first. Then version 2 arrives late and overwrites it: "active, new address". Now the repair company drives to a house where nobody needs it.
 
-For a fixed partition count $N$, route all events for an entity by the same key:
+You do not need an order for *all* claims. Ana's and Ben's claims have nothing to do with each other. You need it inside one claim. So send all messages with the same key to the same partition:
 
 $$
-partition = hash(aggregate\_id) \bmod N
+partition = hash(claim\_id) \bmod N
 $$
 
-An offset orders appends within a partition, not the business actions or their effects. For example:
+That is a good start, but the order can still break:
 
-- A producer can retry an earlier write after a later one succeeds.
-- Concurrent handlers can finish in the opposite order.
-- Republishers can change the partition key across topics.
-- Changing $N$ can send future records for the same key to another partition without moving its history.
-- Delayed retries can arrive after newer events.
+| How | Example |
+|---|---|
+| A retry comes late | Version 2 fails and is tried again after version 3 |
+| Parallel work | One worker handles two messages at once, and the second finishes first |
+| $N$ changes | With 16 instead of 12 partitions, version 3 goes to another partition and overtakes version 2 |
 
-Carry a monotonic `aggregate_version`. Apply a complete snapshot only if it is newer. For dependent changes, pause on a gap, retrieve the missing events or rebuild from authoritative state.
+So the *receiver* checks as well, with the version number:
 
-Timestamps are not suitable for strict versions: clocks will drift, and it is entirely possible for two updates to fall on the same timestamp.
+- The message contains the **whole** new state: accept it if its version is higher, otherwise ignore it.
+- The message contains only a **change** that builds on the one before ("raise the estimate by 10%"): apply it only if it is exactly the next version. If version 2 is missing, wait for it or read the full claim from its owner.
+- The changes do **not** depend on each other ("add 20 points"): any order is fine, but each must count exactly once.
+
+Do not use the time for this. Two servers' clocks differ, and two changes can have the same time.
 
 ## Classify failures before retrying
 
-| Failure type | Example | Handling method |
+"Try again" helps in one case, does nothing in the second and does harm in the third. First ask what kind of failure it is:
+
+| Failure | Example | What to do |
 |---|---|---|
-| Transient failure | Network jitter or temporary 503 | Bounded exponential backoff with jitter |
-| Rate limiting or overload | Downstream 429 or a full connection pool | Respect `Retry-After`, reduce concurrency and limit retries |
-| Permanent business failure | Invalid transition or nonexistent account | Record the final result or compensate; do not retry unchanged input. |
-| Poison message | Malformed payload or missing required fields | Quarantine it in a dead-letter queue and replay only after repair |
-| Unknown outcome | A provider call times out after a possible success | Query the original operation. Retry only if the provider enforces the same idempotency key. |
+| Temporary, and nothing was done | The connection was refused | Try again, later and later |
+| Overload | `429`: too many requests | Slow down. Respect the `Retry-After` time |
+| Final | The customer does not exist | Do not retry. Save the reason |
+| Broken message | A required field is missing | Do not retry. Put it aside for a person |
+| Unknown | The payment call timed out | Ask for the result first. Retry only if the other side promises to act once per key and still remembers this key |
 
-With full jitter, choose the delay for retry $n$ uniformly within a capped exponential window:
+An error such as `503` often means "nothing was done", but it does not promise that. If a repetition would do harm, treat it as unknown.
 
-$$
-D_n \sim U(0, \min(C, B \times 2^n))
-$$
-
-Here $B$ is the initial window, $C$ is the cap and $n$ starts at zero. Jitter spreads retries over time. Limit attempts per message, total elapsed time and aggregate retry traffic to avoid another overload spike.
+When you do retry, raise the upper limit of the wait after each attempt, and add chance. If 10,000 messages fail together and all wait exactly two seconds, they all come back together. So let the limit be 1, 2 and then 4 seconds, and let each message pick a random time below it. After a fixed number of attempts, give up and put the message aside.
 
 ## When to acknowledge a message
 
-- **Before processing:** a crash can lose work. Reserve this for explicitly disposable data.
-- **After commit:** a lost acknowledgment can trigger redelivery. Make consumption idempotent.
-- **In batches:** acknowledge only durable progress. Do not advance a cumulative offset past an unresolved record.
+After the result is saved, as the [last lesson](03-reliable-delivery-success-boundary-and-consistency.md#commit-the-effect-before-acknowledging-delivery) showed.
 
-Renew a claim if work may outlast the visibility timeout. Renewal cannot rule out concurrent attempts: a paused worker may resume after losing its lease. Use idempotent effects and fence stale writes at the destination.
+Be careful with long work. The photo check takes 90 seconds, but the queue waits only 30 for the "done". Then it gives the task to a second worker. So extend the time while you work.
 
 ## Dead-letter queues and safe replay
 
-A dead-letter queue (DLQ) isolates malformed messages and work that exhausted its retry budget. Retain enough information to investigate and replay each message:
+The check of claim 21 always fails, because the service that knows its region has been down since noon. Without a limit, a worker tries for ever and other claims wait behind it. After five attempts the message moves to a **dead-letter queue** (DLQ), and the others go on. A message that nobody can read goes there at once.
 
-- Original topic, partition and offset;
-- Event ID, entity ID, schema version and trace ID;
-- Error classification, last error, number of attempts and time;
-- The original payload or an access-controlled reference to it.
-
-Assign an owner, alerts and a retention policy. Fix the root cause before replaying. Start with small rate-limited batches and verify effects and downstream capacity.
-
-With strict ordering, skipping a poison message can invalidate later work. Pause the affected entity or partition until the gap is resolved, even if that reduces throughput.
+Somebody must own this queue and get an alarm. Before you send messages back, repair the cause. Then start with ten, look at the results, and continue slowly.
 
 ## Backpressure and backlog drain time
 
-Queue depth hides differences in task cost. Monitor oldest message age, estimated drain time and end-to-end visibility delay.
-
-Assuming that the current backlog is $B$, the production rate is $\lambda$, the consumption capacity is $\mu$, and $\mu > \lambda$, the rough clearing time is:
+Normally 20 claims arrive per second, and all workers together can finish 80 per second. During the storm, 200 arrive per second for two hours:
 
 $$
-T_{drain} \approx \frac{B}{\mu-\lambda}
+(200-80)\times7{,}200=864{,}000\text{ waiting claims}
 $$
 
-With 600,000 queued items, 2,000 arrivals/s and 5,000 completions/s, net capacity is 3,000 items/s. Draining takes 200 seconds, not 120, because new work keeps arriving.
+Then the storm ends. How long until the queue is empty? Not $864{,}000/80$, because 20 new claims still arrive every second:
 
-Combine the following controls:
+$$
+T_{drain}=\frac{B}{\mu-\lambda}=\frac{864{,}000}{80-20}=14{,}400\text{ s}=4\text{ hours}
+$$
 
-1. Bound concurrency, batch size and unacknowledged messages per consumer;
-2. Scale workers using lag, CPU and downstream capacity, not just queue length;
-3. Schedule fairly across tenants and task types to prevent starvation;
-4. Coalesce redundant refreshes only when a newer snapshot supersedes older ones;
-5. Sample or defer low-value events only if allowed. Never silently discard required facts;
-6. Rate-limit or reject new work before storage fills.
+$B$ is the number of waiting items, $\mu$ the speed of the workers and $\lambda$ the arrival rate. And if the claims are handled in the order of arrival, the last one of the storm waits $864{,}000/80=10{,}800$ seconds, or three hours. Is that acceptable? This is a business question, and you can now ask it with a number.
 
-Adding workers stops helping when partition parallelism or database write capacity becomes the bottleneck.
+If the answer is no:
+
+1. **Add workers,** until something else is full. The database, for example, has a limit too.
+2. **Do the important things first.** An open roof before a scratched window. Give each group its own queue, so that one cannot block the other.
+3. **Do less.** If a claim was corrected three times, check only the newest photos.
+4. **Say it early.** When the queue has reached its limit, tell new customers "please try again later" or "the check takes until tomorrow", *before* the disk is full. Never drop a claim silently.
 
 ## Resource allocation during backlog recovery
 
-New arrivals, retries, replay and backfill compete for the same capacity. An illustrative allocation is:
+After the storm there are two kinds of work: new claims and old ones. If the workers take the oldest first, a new claim right after the storm waits three hours, too. If they take the newest first, the old ones get only the time that is left over.
 
-- 70% capacity to handle new online traffic;
-- 20% clearing normal backlog;
-- 10% for replay or backfill.
-
-Reserve enough capacity for live traffic during recovery. Give large backfills independent rate limits and resumable checkpoints.
+So divide the workers, for example 70% for new claims and 30% for old ones, and let each group borrow what the other does not use. Otherwise most of the 70% stands idle: the 20 new claims per second need only 25% of the workers.
 
 ## End-to-end observability
 
-A synchronous trace ends before background processing finishes. Measure each stage separately:
+Ana's request was finished after 200 ms, and its trace looks perfect. But her photos have been waiting for an hour. The normal request monitoring cannot see that. Measure at every station:
 
-| Level | Indicator | Description |
+| Station | Number to watch | If it grows, ask first |
 |---|---|---|
-| Producer | Publication failures and oldest outbox row age | Are committed events reaching the broker? |
-| Broker | Ingress, egress, storage usage and hot partitions | Can the broker sustain the load? |
-| Consumer | Lag, oldest message age and p95/p99 processing time | Are workers catching up? |
-| Failure recovery | Retry rate, dead-letter backlog and age, replay rate | Are outstanding failures being resolved? |
-| Business outcome | p95 and p99 commit-to-visibility latency and discrepancies against the source | Are readers getting the promised result? |
+| Outbox | Age of the oldest row that was not sent | Is the relay running? |
+| Queue | Age of the oldest message | Are the workers running, and are they fast enough? |
+| Workers | Failures by kind, retries | Which service behind them fails? |
+| Dead-letter queue | Number and age | Is somebody working on it? |
+| Whole path | Time from "claim saved" to "check finished" | Ana is waiting. At which station? |
 
-Carry trace and correlation IDs with the event. For a long workflow, use a separate trace per stage and link it to its predecessor and the business operation.
+Set the alarm on what users feel. "The oldest urgent claim has been waiting for more than ten minutes" is better than "more than 10,000 messages". During a storm 10,000 can be normal, and on a quiet night 50 can mean that all workers are dead.
 
-Alert on the user-visible budget. “Oldest high-priority notification exceeds two minutes” is more actionable than “queue depth exceeds 10,000.” A depth of 10,000 can be normal during a burst or serious when workers have stalled.
+Put the `trace_id` into the message. Then you can still find out where claim 17 got stuck.
 
 ## Operational readiness checklist
 
-- [ ] Redelivery cannot cause a second charge, coupon or other unintended effect.
-- [ ] A poison message is isolated or blocks dependent work under an explicit recovery policy.
-- [ ] Retries have an error classification, backoff, jitter and a shared budget.
-- [ ] Operators can locate the current processing stage by `event_id`.
-- [ ] The dead-letter queue has an owner, reason filters and rate-limited replay.
-- [ ] Monitoring covers oldest message age and end-to-end visibility delay.
-- [ ] A recovery drill shows that workers can catch up without exhausting downstream capacity.
-- [ ] A replay or rebuild drill verifies the resulting data.
+- [ ] The same message twice: no second payment, email or repair job.
+- [ ] A broken message: the others continue.
+- [ ] Every error kind has a rule. Retries have a limit and a random wait.
+- [ ] Workers off for one hour: we know how long catching up takes, and we have tried it.
+- [ ] The dead-letter queue has an owner.
+- [ ] An alarm watches the *age* of work, not only the number.

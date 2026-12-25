@@ -2,80 +2,119 @@
 
 ## Failover and split brain
 
-Failover transfers authority to another replica. Detect the failure, fence the old primary, check the candidate's replication position, promote it and verify routing and business correctness. Overly sensitive detection triggers unnecessary failovers; slow detection prolongs downtime.
+The ticket shop has one database that takes the orders, the **primary** A, and a copy B. If A fails, B takes over. This is called **failover**. The dangerous part is not starting B. It is A:
+
+| Time | A | B |
+|---|---|---|
+| 20:00:00 | Stops for 40 s (a long pause, not a crash) | |
+| 20:00:30 | | Nobody has heard from A for 30 s. B becomes the primary |
+| 20:00:35 | | Sells seat 12 to Ana |
+| 20:00:40 | Wakes up. It does not know what happened | |
+| 20:00:41 | Sells seat 12 to Ben | |
+
+Two primaries at the same time are called a **split brain**. No clock and no timeout prevents it, because A was not dead. It only looked dead.
+
+How long should you wait before B takes over? If pauses of 10 seconds happen every week, a limit of 5 seconds causes a needless failover every week. A limit of 10 minutes means 10 minutes without sales. Choose a value above the normal pauses, and make sure that a mistake does no harm.
 
 ### Fencing the old primary
 
-Lease expiry alone cannot stop a paused writer. Install a higher epoch at the protected store before enabling a new writer. Validate the epoch atomically with each write and reject older tokens.
+**Fencing** means that A *cannot* write any more, whatever it believes. There are two common ways:
+
+- **The storage refuses.** If A and B write to the same storage, each primary gets a number. A had 7, B gets 8. The storage knows the newest number, so when A comes with 7, it is refused.
+- **A is really stopped.** If A writes to its own disk, nobody there checks a number. Then switch A off, *and check that it stays off*.
+
+If you cannot be sure that A can no longer write, do not start B. A pause in sales is annoying. Two owners of seat 12 are worse.
 
 ### The trade-off between synchronous and asynchronous replication
 
-| Replication method | Advantages | Costs |
-|---|---|---|
-| Synchronous replication | Durable acknowledgments across independent domains can protect committed writes if failover preserves them. | Commit waits for required acknowledgments and can stall without them. |
-| Asynchronous replication | The primary can acknowledge a local commit. | Promoting a lagging replica can lose acknowledged writes. |
+What does B know when it takes over?
 
-For payment ledgers and ticket inventory, name the failure domains that must durably record a write before success. A feed cache may need no replication if rebuilding it from the authority meets the recovery target.
+| A confirms an order | If A is lost | Cost |
+|---|---|---|
+| After B has saved it, too | B has every confirmed order | Each order waits for B. If B is gone, orders stop |
+| At once, and B follows later | The newest orders may be missing on B | Nobody waits for B |
+
+Suppose B is 3 seconds behind *at the moment of the failure*, and 200 orders arrive per second. Then up to 600 customers have a confirmation for a ticket that B has never heard of. For a list of recommendations this would not matter. You could calculate it again.
 
 ## RPO and RTO
 
-- **Recovery point objective (RPO):** maximum tolerable data loss expressed as time. A five-minute RPO requires recovery to a point no more than five minutes **before** the disruption.
-- **Recovery time objective (RTO):** target time from disruption to restoring a specified level of service. A one-hour target for core writes need not include every derived feature.
+"We need good disaster recovery" is not a requirement. Two numbers are. Look at one bad afternoon:
 
-Specify three more constraints:
+| Time | What happened |
+|---|---|
+| 13:55 | The last data that was copied to the other region |
+| 14:00 | The region fails |
+| 14:40 | The shop sells again in the other region |
 
-- **Maximum tolerable downtime:** leave a margin between the recovery target and the business limit.
-- **Recovery tiers:** set separate targets for read-only access, critical writes and full service.
-- **Data classes:** distinguish irreplaceable records from derived indexes and disposable caches.
+Five minutes of data are lost, and the shop was closed for 40 minutes.
 
-### Example News Feed recovery targets
+- **RPO** (recovery point objective) says how much data you may lose, as a time. It looks *back* from the failure.
+- **RTO** (recovery time objective) says how long you may be down. It looks *forward* from the failure.
 
-| Data | Example targets | Recovery methods |
-|---|---|---|
-| Posts and follow relationships | RPO at most five minutes, RTO under one hour | Cross-zone replicas plus backups and logs outside the affected region for regional recovery |
-| Outbox and jobs | Same recovery point as the corresponding facts, RTO under one hour | Restore atomically with the facts or regenerate missing work from durable records |
-| Timeline/FeedItem derived index | RPO can be relaxed, recovery within hours | Snapshot + event replay + reconciliation |
-| Cache | No durability commitment; warm hot keys first | Rebuild from persistent storage |
+With an RPO of 10 minutes and an RTO of 60 minutes, this afternoon was within the limits.
 
-**Restore authoritative data first, then rebuild derived views and warm the cache.** See [News Feed: regional failover](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/13-migration-disaster-recovery-and-acceptance-from-07-to-08.md#regional-failover-sequence).
+**Check the RPO against your copies.** One backup every night at 2:00 means that you can lose almost 24 hours. No fast restore can change that. For an RPO of 10 minutes, the changes must leave the region at least every few minutes.
+
+**Check the RTO by adding up all steps:**
+
+| Step | Minutes |
+|---|---:|
+| Notice the failure | 5 |
+| Decide to switch | 10 |
+| Restore 600 GB at 200 MB/s | 50 |
+| Check the data, switch the traffic | 15 |
+| Together | **80** |
+
+This plan misses an RTO of 60 minutes. The restore is the largest part. A copy that is already running in the other region would remove it.
+
+Not all data needs the same numbers. In a news feed, posts cannot be calculated again, so they come first. The finished feeds can be rebuilt from posts and followers. See [News Feed: regional failover](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/13-migration-disaster-recovery-and-acceptance-from-07-to-08.md#regional-failover-sequence).
 
 ## Replication, backup and reconciliation
 
-| Mechanism | What it protects | Limitation |
-|---|---|---|
-| Online replica | Fast failover after node loss | Accidental deletion can propagate to every replica. |
-| Snapshot | Restore a consistent point in time | Changes after the snapshot require retained logs. |
-| Backup plus retained transaction logs | Point-in-time recovery | Missing logs, keys or restore procedures can prevent recovery. |
-| Immutable/offline backups | Ransomware, malicious deletions, permission incidents | Slow recovery times |
-| Reconciliation and verification | Silent omissions, derived data errors | Unable to recover without a reliable source of truth |
+At 10:00:00, an administrator wants to empty a test table and is connected to the wrong system. The table `orders` is gone. At 10:00:01, it is gone on both copies as well. They did their job perfectly.
 
-A backup plan must contain at least:
+**A live copy protects you from a broken machine. It does not protect you from a wrong command.** For that you need the past:
 
-- Backup objects, frequency, retention period and region;
-- Encryption keys and key recovery methods;
-- Integrity checks and regular restore drills;
-- Schemas, configuration, queue positions and objects outside the database;
-- Restore order, owners, access requirements and runbooks;
-- How deletion/privacy requirements are implemented in backup retention.
+| Time | |
+|---|---|
+| 02:00 | Full backup |
+| 02:00 – 10:00 | Every change is kept in a log |
+| 10:00:00 | `orders` deleted |
+| Restore | The backup, plus all changes until 09:59:59, on a *separate* system |
 
-A successful backup job does not prove recoverability. Restore in isolation, verify the data and measure both the latest recoverable point and the time to restore service.
+With the backup alone, you would lose eight hours of orders. The log brings them back. This is called **point-in-time recovery**.
+
+| Problem | Live copy | Backup and log | Comparison with another source |
+|---|---|---|---|
+| A server breaks | Helps, within seconds | Helps, but slowly | |
+| Somebody deletes a table | Repeats the mistake | Helps | |
+| An attacker has administrator rights | | Helps only if these rights cannot delete it | |
+| A bug has lost 40 orders in three weeks | Has the same gap | Hard: which day was right? | Finds them, for example in the payment provider's list |
+
+A backup job that shows "successful" proves only that a file exists. You know that it works only if you **restore it regularly**, check the data and measure the time.
 
 ## Common disaster recovery topologies and trade-offs
 
-| Model | Features | Costs and Risks |
-|---|---|---|
-| Backup and restore | Provision an environment and restore from backups | Low standby cost, typically the slowest recovery |
-| Pilot light | Keep core data in the recovery region and start compute on demand | Verify configuration and startup time. |
-| Warm standby | Run a smaller copy of the stack in the target region | Test how quickly it can scale to production load. |
-| Full-capacity active/passive | Keep a ready standby with little or no live traffic | High idle cost, less scaling during failover |
-| Active/active | Multiple regions serve traffic concurrently | Potentially fast recovery but difficult routing, ownership and conflict resolution |
+What waits in the second region? The more is running there, the faster you are back, and the more you pay every day:
 
-Don’t choose Active/Active just for “zero downtime.” If the business has an indivisible global inventory or ledger, multi-master conflict handling may be more risky than briefly rejecting writes.
+| Model | In the second region | After a failure |
+|---|---|---|
+| **Backup and restore** | Only backups | Build everything, then restore. Hours |
+| **Pilot light** | A copy of the data, perhaps some seconds behind. No servers | Start the servers. Often tens of minutes |
+| **Warm standby** | Everything, but small | Make it bigger. Minutes |
+| **Full standby** | Everything, in full size | Switch over. Minutes or less |
+| **Active/active** | Everything, and it serves users now | Move the users of the lost region |
+
+The times are only a rough idea. Measure your own.
+
+Choose the cheapest model that meets both numbers. The ticket shop has an RPO of 10 minutes and an RTO of 60. *Backup and restore* took 80 minutes. *Pilot light* removes the 50 minutes of restoring and adds perhaps 10 for starting servers: 40 minutes, and the copy is only seconds behind. This is enough. A full standby would cost far more, and nobody asked for it.
+
+Two prices are easy to forget. A standby with a fifth of the size must grow five times in a few minutes. And with active/active, both regions could sell seat 12, so give each seat one responsible region.
 
 ## Disaster recovery checklist
 
-- How does failover fence the old primary and prevent two writers?
-- Which independent failure domains must acknowledge a commit?
-- What data loss and downtime are acceptable for authoritative facts, indexes and caches?
-- Was the backup actually restored, and can the keys and schema be restored as well?
-- What are the true costs and consistency penalties of current disaster recovery topologies?
+- How do we know that the old primary cannot write any more?
+- How much data may we lose, and how long may we be down? Who decided this?
+- Did we add up all the steps, including noticing and deciding?
+- What helps if somebody deletes a table?
+- When did we last restore a backup, and how long did it take?

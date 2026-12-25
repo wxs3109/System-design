@@ -6,13 +6,13 @@ Availability asks whether users can obtain service. Reliability asks whether the
 
 You open your feed. The server answers `200 OK` at once, but the list is last week's. The server was up, and a monitor that only counts `200` responses reports no problem. But the answer was wrong, so the service was not reliable. Each word below names a separate promise.
 
-| Concepts | Questions to answer | Common indicators | Counterexamples |
-|---|---|---|---|
-| Availability | Can users obtain service? | Successful request fraction or fraction of time serving | The page shows an error for ten minutes. |
-| Reliability | Does the system keep producing correct results? | Correct completion rate, lost orders, duplicate effects | A reachable payment API charges twice. |
-| Durability | Will acknowledged writes survive failures? | Object loss rate, restore verification | The only backup fails with the primary disk. |
-| Scalability | Can added resources sustain the targets as load grows? | Sustainable throughput and concurrency, throughput per instance | One fast server cannot grow past its hardware limits. |
-| Elasticity | Can capacity track demand quickly enough? | Scale-out time, scale-in time and excess capacity | Adding a machine manually takes two days. |
+| Concept | Question to answer | Counterexample |
+|---|---|---|
+| Availability | Can users obtain service? | The page shows an error for ten minutes. |
+| Reliability | Does the system keep producing correct results? | A reachable payment API charges twice. |
+| Durability | Will acknowledged writes survive failures? | The only backup fails with the primary disk. |
+| Scalability | Can added resources sustain the targets as load grows? | One fast server cannot grow past its hardware limits. |
+| Elasticity | Can capacity track demand quickly enough? | Adding a machine manually takes two days. |
 
 Two pairs are easy to confuse:
 
@@ -53,24 +53,11 @@ A feed can be successful and fast but still out of date, so it needs all three. 
 
 ### When is another nine worth the cost?
 
-Availability can also be measured by time. Each extra nine leaves a tenth of the downtime:
-
-| Goal | Allowed downtime in 30 days (approximately) |
-|---:|---:|
-| 99% | 7 hours 12 minutes |
-| 99.9% | 43 minutes 12 seconds |
-| 99.99% | 4 minutes 19 seconds |
+In 30 days, 99% allows 7 hours and 12 minutes of downtime, 99.9% allows 43 minutes, and 99.99% allows only 4 minutes.
 
 At 99.99%, a single five-minute outage uses more than the whole month's budget. If a person needs that long to react, consider automatic failover. That can pay off for payments, rarely for an internal report.
 
-A testable objective specifies:
-
-1. **Scope:** requests that load the home feed.
-2. **Success:** the correct feed within two seconds.
-3. **Window:** a rolling 30 days.
-4. **Exclusions:** malformed requests and requests the user cancelled.
-5. **Measurement point:** the gateway, which also sees requests that never reached a server.
-6. **Grouping:** one figure per region if there are several, so a healthy one cannot hide a broken one.
+So a testable objective says which requests count, what success means, over how long, and where you measure.
 
 ## Reliability through controlled failure and recovery
 
@@ -85,9 +72,7 @@ The service crashes just before sending the message. Alice sees her post; her fo
 | What goes wrong | What repairs it |
 |---|---|
 | The post is saved, but the message is never sent | Save post and message in one transaction; a separate process sends it (**outbox**) |
-| The worker crashes halfway | The queue delivers the message again (**at-least-once delivery**) |
-| The same message arrives twice | The worker makes sure repeating the work changes nothing: one feed entry per follower and post (**idempotency**) |
-| The message fails every time | Set it aside for investigation (**dead-letter queue**) |
+| A task runs twice | Keep one entry per follower and post (**idempotency**) |
 | A bug skips some followers and reports success | Regularly compare the feeds with the authoritative posts (**reconciliation**) |
 
 Retry handles known failures. Reconciliation detects silent omissions. See [News Feed: Write Reliability](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/09-write-reliability.md).
@@ -125,13 +110,6 @@ So place copies in different failure domains:
 | Several servers | A server crash | Load balancing and health checks |
 | Several availability zones | Loss of a zone, if the rest can carry the load | Cross-zone traffic and slower writes |
 | Several regions | Loss of a region, if another one has the data and can take over | Replication lag, spare capacity and recovery drills |
-
-### Health checks and traffic routing
-
-- **Liveness** asks: should this process restart?
-- **Readiness** asks: should this instance receive traffic now?
-
-Suppose the liveness check also queries the shared database, and two failed checks, five seconds apart, trigger a restart. The database stops answering for 15 seconds. Every server fails both checks and restarts, so the service may still be down after the database is back. A shared dependency should raise an alert, not restart every instance.
 
 ## Choosing how to scale
 
@@ -179,10 +157,6 @@ When part of the system is unreachable, should it answer anyway or refuse? Compa
 A region loses its database, but cached links keep working. That is right for nearly every visitor, within a limit: a link revoked for abuse must stop everywhere within, say, 60 seconds. So every cached copy expires at most 60 seconds after the database last confirmed the link, however many caches it passes through. A longer outage does break links.
 
 Creating a link is different. If two pages get the same code, visitors reach the wrong site. When the service cannot check that a code is unused, it refuses.
-
-### Ticket booking: reserving the last seat
-
-Two regions lose contact while one seat is left. If each sells it, one confirmation is false. So a single authority assigns each seat, and a region that cannot reach it stops selling. The seat map may be a few seconds old; the confirmation may not.
 
 Make this decision for each operation, not once for the whole system.
 

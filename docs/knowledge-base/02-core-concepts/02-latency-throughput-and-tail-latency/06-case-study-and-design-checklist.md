@@ -132,11 +132,4 @@ Fill in these rows for your own design. The feed service from this topic serves 
 
 ## Performance design checklist
 
-Explain your design aloud and check that you can answer:
-
-1. Where does the measurement start and end, and are timeouts counted?
-2. Which steps are on the critical path, and must all branches finish?
-3. Which resource runs out first, and what happens then?
-4. How long may a request wait, and what is rejected first?
-5. How much load do retries and cache misses add on a bad day?
-6. Does the SLO still hold when a zone is lost or the cache is empty?
+Explain the worksheet aloud: what runs out first, what can wait, and what happens when a zone fails?

@@ -2,78 +2,84 @@
 
 ## Choosing a clock for the task
 
+A program measures how long a request takes. It reads the time before and after:
+
+| | Clock on the server |
+|---|---|
+| Request starts | 12:00:00 |
+| Request ends, 5 seconds later | 11:59:35 |
+| "Duration" | **−25 seconds** |
+
+What happened? The clock was 30 seconds fast, and in the middle of the request it was corrected. The program used the wrong kind of clock. Every computer has two.
+
 ### Wall Clock
 
-A wall clock reports calendar time, such as `2026-08-13T10:00:00Z`. Use it for:
-
-- Displaying dates and times;
-- Audit records;
-- Exchanging event timestamps across systems;
-- Scheduled tasks.
-
-Clock synchronization can adjust wall time gradually or cause a sudden jump forward or backward.
+The **wall clock** says what time it is: `2026-08-13T10:00:00Z`. It is compared with other clocks over the network and corrected, so it can jump, also backward. Use it for everything that people read, and for times that several machines exchange: "created at", "the sale starts at 10:00".
 
 ### Monotonic Clock
 
-A monotonic clock does not go backward within its supported clock domain. Use differences between readings on the same clock for:
+The **monotonic clock** is like a stopwatch. It says only how much time has passed since some starting point, and it never goes backward. Use it for "how long": durations, timeouts, waiting times.
 
-- Request duration;
-- Time remaining before a local deadline;
-- Scheduling lease renewals within one process;
-- Performance measurements.
+Its number means nothing on another machine, because every machine started at a different moment.
 
-Do not compare raw monotonic readings across machines. Their time origins may differ, and a restart can reset the clock domain.
+**"When?" → wall clock. "How long?" → monotonic clock.**
 
 ## Why wall clocks are unreliable for timeouts
 
-Suppose a request starts at 12:00:00. After five seconds, the wall clock is corrected backward by 30 seconds, to 11:59:35. Subtracting the two readings gives negative 25 seconds. Use a monotonic clock for elapsed time instead.
+A timeout is a "how long" question. If you write "stop when the wall clock shows 12:00:03", and the clock goes back by 30 seconds, the request may wait 33 seconds instead of 3.
 
-For a cross-service deadline, propagate a remaining budget or an absolute UTC deadline with an allowance for clock skew. At every hop:
+It is harder when a request goes through several servers, because you cannot send a monotonic time. Send what is *left*:
 
-1. Reserve network and return budget;
-2. Cap the remaining budget at the local limit;
-3. Measure elapsed time with the local monotonic clock;
-4. Stop when the budget runs out, even if a peer is still waiting.
+| Server | Receives | Uses, by its own stopwatch | Sends on |
+|---|---|---|---|
+| Gateway | 3,000 ms | 200 ms | 2,800 ms |
+| Order service | 2,800 ms | 500 ms | 2,300 ms |
+| Payment service | 2,300 ms | | |
+
+Nobody has to compare clocks. The travel time in the network is not counted, so subtract a little for it.
 
 ## How clock skew changes system behavior
 
-- Leases: two workers can disagree on expiry;
-- Last-write-wins: an older update can overwrite a newer one;
-- Scheduled tasks: triggers may repeat or be skipped;
-- Expiry: caches and credentials can expire early or late;
-- Tracing: timestamps can make a response appear to precede the request;
-- Snowflake-style IDs: clock rollback can cause duplicates or break time ordering.
+Two servers never show exactly the same time. The difference is called **clock skew**. It is often a few milliseconds, but if the correction fails, it can grow to seconds or minutes without anybody noticing.
 
-Use an authoritative lease service and [fencing tokens](../09-concurrency-control-and-distributed-transactions/02-optimistic-lock-pessimistic-lock-and-lease.md#fencing-stale-workers) rather than trusting the worker’s wall clock.
+Suppose server B is 10 seconds ahead of server A:
+
+| Situation | What goes wrong |
+|---|---|
+| A job is lent until 10:01:00 | B thinks that it has ended 10 seconds too early and starts the same job |
+| "The later change wins" | B's changes win against changes that A made up to 10 seconds *later* |
+| A token is valid until 10:15 | B refuses it at 10:14:50 |
+| You read the logs of both | The answer seems to come before the question |
+
+So do not build a rule on "the clocks are equal". For a borrowed job, let *one* service decide when it ends, and protect the result with a [fencing token](../09-concurrency-control-and-distributed-transactions/02-optimistic-lock-pessimistic-lock-and-lease.md#fencing-stale-workers).
 
 ## Event time, ingestion time and processing time
 
-- **Event time:** when the business event occurred.
-- **Ingestion time:** when the platform received the event.
-- **Processing time:** when a worker processed it.
+A runner's phone has no network in the forest. She runs from 9:00 to 10:00, and the phone sends everything at 12:00. A slow worker handles it at 12:05. How many people were running between 9 and 10?
 
-A phone uploads a click after two hours offline. Event-time aggregation assigns the click to the original window. Processing-time aggregation is simpler but counts it two hours later. A watermark estimates event-time progress. Define separately how much lateness to accept and whether to correct or backfill closed windows.
+| Time | Here | Good for |
+|---|---|---|
+| **Event time:** when it happened | 9:30 | Statistics about the real world |
+| **Ingestion time:** when we received it | 12:00 | "Is a source late?" |
+| **Processing time:** when we handled it | 12:05 | "Are our workers slow?" |
+
+If you count by processing time, she appears at noon, and the chart is wrong. If you count by event time, you must decide how long to wait for late data. For example: show the number for 9 to 10 at 10:05 as "provisional", and correct it until midnight.
+
+Remember that event time comes from *her phone*, and its clock may be wrong or changed on purpose.
 
 ## Correct use of timestamps
 
-Use timestamps for display, retention, scheduling, log analysis and part of a sort key. A timestamp alone cannot prove causality, uniquely identify an event, detect every duplicate or fence an expired lease holder. Last-write-wins can discard valid updates when clocks disagree.
+A timestamp is good for showing, sorting roughly, and deleting old data. It is *not* good for two other questions. "Are these two messages the same?" Use a unique number. "Which change is newer?" Use a version. And earlier does not mean "the reason": see the [next lesson](02-event-ordering-and-logical-clock.md).
 
 ## Enforcing an operation deadline across workers
 
-In the [multi-tenant platform](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/08-from-item-to-operation-define-how-to-become-a-run.md#one-operation-multiple-attempts), one operation can span several attempts. To enforce a single deadline across retries:
+A user asks for an export and gets the promise "ready or cancelled within 30 minutes". The first worker fails after 20 minutes. How much time has the second one? **Ten minutes, not 30.**
 
-- Store an absolute `deadline` alongside `submitted_at` when the operation is accepted;
-- Count queue time against the original budget. Do not reset the deadline on retry;
-- Give each attempt a lease and a fencing token;
-- Have each worker convert the remaining budget to a local monotonic deadline;
-- Reject superseded tokens at commit even if an old worker believes it still has time.
+So save the *absolute* end when the request is accepted: `deadline = 10:30:00`. Waiting in the queue counts, too, and no retry changes it. A worker that takes the job at 10:20 calculates "10 minutes left" once and then measures with its own stopwatch.
+
+This is one place where a wall clock is used by several machines. If they differ by a second, it does not matter for 30 minutes. See [one operation, multiple attempts](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/08-from-item-to-operation-define-how-to-become-a-run.md#one-operation-multiple-attempts).
 
 ## Observability considerations
 
-Clock skew is the difference between clock readings at the same instant. Drift is a difference in clock rates that can make skew grow. Monitor both:
-
-- Monitor clock offset and synchronization status;
-- Record both wall-clock timestamps and elapsed durations in traces;
-- Reconstruct causality using span relationships, not timestamp order alone;
-- Alert on clock rollback and jumps;
-- Give each scheduled occurrence a stable ID so a clock adjustment cannot trigger its effect twice.
+- **Measure the skew** of every server, and raise an alarm if it is larger than your design allows.
+- **In logs and traces, save both:** the time of the start and the duration from the monotonic clock.

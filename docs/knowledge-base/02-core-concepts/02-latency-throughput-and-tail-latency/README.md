@@ -4,12 +4,7 @@ A useful performance target specifies a user action, a measurement boundary and 
 
 ## Performance decisions
 
-- Measure p50, p95, p99, errors and timeouts. A fast average can hide a slow user journey.
-- Estimate bytes, CPU, storage operations, connections, traffic skew and peak load, not QPS alone.
-- In a stable system, mean concurrency equals arrival rate times mean residence time. Slow dependencies occupy connections and memory for longer.
-- Serial durations add. Parallel work waits for the slowest required branch. Measure the end-to-end distribution directly.
-- Propagate the remaining deadline and cancel work that is no longer needed.
-- Bound queues and concurrency. Sustained overload requires rate limiting, reduced work or additional capacity.
+Measure user latency and errors at peak load. Find where requests wait, then retest after each change.
 
 ## From an SLO to a bottleneck
 
