@@ -1,86 +1,105 @@
 # Measuring Latency, Throughput and Utilization
 
-“The API took 100 ms” needs a measurement boundary and a distribution. Define both before comparing systems.
+"The API took 100 ms" is not enough. Measured where, and for which requests? Define both before comparing systems.
 
 ## Basic terminology
 
-| Indicators | Meaning | Common misuses |
-|---|---|---|
-| Latency | Elapsed time between two specified points | Leaving network time, queueing and retries unspecified |
-| Service time | Time a resource actively spends processing a request | Confusing it with end-to-end latency |
-| Response time | Waiting plus service time at the chosen boundary | Ignoring connection and download time in a client measurement |
-| Throughput | Work completed per unit time | Counting accepted requests as completions |
-| Arrival rate | Work entering the system per unit time | Assuming it always equals throughput |
-| Concurrency | Requests, connections or tasks in progress at once | Confusing a count with a rate such as QPS |
-| Utilization | Fraction of resource capacity in use | Looking only at average CPU and missing a saturated shard, core or quota |
+One worker handles requests one at a time. Each request needs 20 ms of work. Three requests arrive at the same moment:
 
-Match the unit to the resource: requests/s for an API, records/s and bytes/s for a stream, IOPS and MB/s for storage, and egress Gbit/s for video. Track concurrent viewers separately. Break down traffic by route when requests have very different costs.
+| Request | Waiting | Work | Response time |
+|---|---:|---:|---:|
+| First | 0 ms | 20 ms | 20 ms |
+| Second | 20 ms | 20 ms | 40 ms |
+| Third | 40 ms | 20 ms | 60 ms |
+
+The third request takes three times as long as the first, although the work is the same. It waited. These words keep the two apart:
+
+| Term | Meaning | In the example |
+|---|---|---|
+| Service time | Time spent working on a request | 20 ms |
+| Response time | Waiting plus service time | 20 to 60 ms |
+| Latency | Time between two points that you name | At the worker, the response time; at the client, the network as well |
+| Arrival rate | Work entering per second | A burst of three, then nothing |
+| Throughput | Work **completed** per second | At most 50 requests/s |
+| Concurrency | Requests in progress at one moment, waiting or being worked on | 3, then 2, then 1 |
+| Utilization | Share of capacity in use | 100% for 60 ms |
+
+Two mistakes are common:
+
+- **Counting accepted requests as throughput.** If 80 requests/s arrive and the worker completes 50, throughput is 50. Another 30 join the queue every second.
+- **Trusting average utilization.** An average of 40% can hide one shard at 100%, and its users wait.
+
+Choose a unit that matches the resource: requests/s for an API, bytes/s for file or video transfer, and I/O operations per second (IOPS) for a disk.
 
 ## Why latency percentiles matter
 
-If 99 requests take 10 ms each and one takes 5 s, the average is about 60 ms. It overstates the wait for most requests and hides the 5-second delay for the slowest 1%.
+If 99 requests take 10 ms and one takes 5 s, the average is about 60 ms. No request took 60 ms. Most were much faster, and one user waited five seconds.
 
-The percentile $P_k$ is the value at or below which approximately $k\%$ of samples fall. Common uses:
+Percentiles describe the distribution instead. A p99 of 500 ms means that about 99% of requests finished within 500 ms. The slowest 1% took at least that long. Use p50 for the typical request, and p95 or p99 for the slow ones.
 
-- P50: Typical requests;
-- P95: Common slow requests;
-- P99/P99.9: tail and large-scale user experience;
-- Max: Useful for anomalies, but extremely sensitive to individual noise and cannot replace quantiles.
-
-Stage percentiles do not add up to an end-to-end percentile. The slowest requests at different stages may not be the same requests. Measure end-to-end latency directly and use stage distributions to locate delays.
+One in a hundred is not rare. If each request has a 1% chance of being slow, a user who sends 50 a day has a 39% chance of meeting at least one slow request that day.
 
 ## Clear measurement boundaries
 
-The same API can have several latency measurements:
+The same request can have three correct latencies:
 
-1. Client: DNS, connection establishment, TLS, upload, server processing, download and client retry;
-2. Gateway: from receiving the complete request to writing the response;
-3. Business services: internal queuing, computing, database and downstream RPC.
+| Measured at | Latency | What it includes |
+|---|---:|---|
+| Client | 480 ms | Connection setup, network, retries and everything below |
+| Gateway | 210 ms | From receiving the request to sending the response |
+| Service | 90 ms | Its own queue, computation and database calls |
 
-Name the boundary and use bounded dimensions, as in `http.server.duration{route,status,region}`. Use route templates rather than raw URLs. User IDs and other high-cardinality labels can overwhelm the monitoring system.
+The user waits 480 ms while the service owner reports 90 ms. Both are right. If this request called the service once, even an instant service would save only 90 ms. Always name the two points.
 
 ## Correct bucketing and aggregation
 
-- The buckets of the histogram should cover the vicinity of the SLO. For example, if the target is 200 ms, there must be sufficient accuracy nearby.
-- Do not average per-instance p99 values. Merge compatible histograms or sketches and recalculate the percentile for the combined distribution.
-- Break down results by route, region, status and tenant tier. A healthy global percentile can hide a failed partition.
-- Count errors and timeouts explicitly. Report successful-request latency separately from the distribution of all observed durations.
+**Never average percentiles.** Server A handles 9,000 requests, and each takes 100 ms. Server B handles 1,000 requests, and each takes 2,000 ms. Averaging their p99 values gives 1,050 ms. In fact 10% of all requests took 2,000 ms, so the combined p99 is 2,000 ms. Merge the measurements first, then calculate the percentile.
+
+Do not add up the p99 values of the stages of a request either. The request that is slowest in one stage is usually not the slowest in the next. Measure the whole request.
+
+Three more rules:
+
+- **Put histogram buckets near the target.** With buckets ending at 100 ms and 500 ms, you cannot tell whether a 200 ms target was met.
+- **Split by route, region and result.** A request that fails in 5 ms is not a fast success, so report errors and timeouts separately.
+- **Avoid labels with unlimited values**, such as user IDs. They can overwhelm the monitoring system.
 
 ## Common measurement traps
 
 ### Coordinated Omission
 
-A closed-loop generator that waits for one response before sending the next reduces its arrival rate when the service slows down. If real arrivals would continue, the test omits requests that would have queued and understates tail latency.
+A load test sends one request, waits for the reply, then sends the next. Replies normally take 10 ms. The server freezes for ten seconds, and the test records **one** slow request.
 
-For independent arrivals, use an open workload model. Schedule requests at the intended rate and count client waits and unfinished requests. Ensure the generator has sufficient CPU, connections and bandwidth.
+Real users do not wait for each other. At 100 requests/s, about 1,000 requests would have arrived during the freeze and waited. The test left them out, so its p99 looks far too good.
 
-### Mixing cold starts and warm traffic
+Send requests on a fixed schedule, whether or not earlier replies have arrived. Measure each wait from the planned sending time, and count requests that never finish. Check first that the test machine can keep up with the schedule. Otherwise you measure the test, not the service.
 
-Just-in-time compilation, connection setup and empty caches affect early requests. Report cold starts, steady state and cache invalidation separately instead of silently dropping the first few minutes.
+### Tests that are too kind
 
-### Test data is too uniform
+| The test uses | What it hides |
+|---|---|
+| Similar keys and sizes | Hot keys, large objects and large customers |
+| Only a warmed-up system | Empty caches and new connections after a deployment |
+| Only healthy dependencies | Slow databases, a lost zone and retries |
 
-Uniform keys and fixed response sizes hide hotspots, large objects, deep pagination and tenant skew. Use anonymized workload distributions and test explicit worst cases.
-
-### Testing only a healthy steady state
-
-Test slow dependencies, hot shards, cache invalidation, zone loss, retries and reconnects. Safe capacity is the load that still meets the SLO under the failures the service promises to tolerate.
+Safe capacity is the load that still meets the SLO during the failures you promised to survive.
 
 ## Example feed SLOs
 
 - **Scenario:** a signed-in user reads the first page of the feed.
-- **Boundary:** from arrival at the North American edge to the last response byte sent by that edge.
+- **Boundary:** from the request's arrival at the regional edge to the last response byte sent by that edge.
 - **Window:** rolling 28 days.
 - **Targets:** 99.95% of valid requests succeed. For successful requests, p95 is below 200 ms and p99 below 500 ms.
-- **Workload:** at most 20 items and 128 KiB per page. Validate at the declared safe regional peak and report overload separately.
-- **Breakdown:** region, client type, cache hit or miss and degradation mode.
+- **Workload:** at most 20 items and 128 KiB per page, up to the declared regional peak.
+- **Breakdown:** region, client type, cache hit or miss, and complete or partial result.
+
+The boundary matters: this target says nothing about the user's own mobile connection. If that is the complaint, measure at the client too.
 
 ## Minimum monitoring set
 
-Combine request and resource measurements:
+| Question | Measure |
+|---|---|
+| Are users affected? | Request rate, errors and duration |
+| Which resource is running out? | Utilization, waiting work (saturation) and errors for each resource |
+| Why now? | Cache hit rate, dependency latency, age of the oldest queued task, and traces |
 
-- Request: Rate, Errors, Duration;
-- Resources: Utilization, Saturation, Errors;
-- Supporting signals: queue depth, oldest task age, cache hit rate, dependency latency and traces of the critical path.
-
-Percentiles show how long users wait. Saturation helps explain which resource is running out of capacity.
+For example, p99 rises from 300 ms to 900 ms while the request rate and errors stay the same. CPU is at 45%. But the average wait for a database connection has grown from 2 ms to 600 ms. The percentile shows that users wait. The connection pool's waiting time shows where.
