@@ -1,6 +1,6 @@
 # Optional: sharded rank computation
 
-Review [sharded rankings](../01-leaderboard-the-main-line-of-progressive-design.md#9-pressure-10-players-or-many-boards--shard-the-ranking) before this exercise.
+Review [sharded rankings](../01-leaderboard-the-main-line-of-progressive-design.md#a-billion-players) before this exercise.
 
 ## 1. Score-range sharding in detail
 
@@ -38,4 +38,4 @@ Updates: when a player's score changes from $a$ to $b$, decrement bucket $a$, in
 | One huge board, exact top, approximate tail | Score-range shards for top N + histogram for all |
 | One huge board, exact everywhere | Score-range shards; accept rebalancing work |
 
-Back to the [main line](../01-leaderboard-the-main-line-of-progressive-design.md#9-pressure-10-players-or-many-boards--shard-the-ranking).
+Back to the [main line](../01-leaderboard-the-main-line-of-progressive-design.md#a-billion-players).

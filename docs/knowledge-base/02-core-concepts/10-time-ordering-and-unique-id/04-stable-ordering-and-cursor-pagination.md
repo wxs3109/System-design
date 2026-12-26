@@ -96,7 +96,7 @@ A cursor needs a value that stands still:
 - Or calculate the order once and save it with a fixed `rank_time`.
 - Or accept it. The app hides posts that it has already shown. Repeats disappear, but the missed ones stay missed. For entertainment, this is often good enough.
 
-See [News Feed home page read](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/04-home-page-reading-and-feeditem.md#home-feed-read-path).
+See [News Feed home page read](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#the-next-page).
 
 ## Cross-shard pagination
 

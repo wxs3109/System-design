@@ -1,31 +1,15 @@
-# URL Shortener: Case review
+# URL Shortener: design review
 
-## Design question
+The short answer to the [practice](02-url-shortener-review-and-practice.md).
 
-Can a cached redirect stop within 60 seconds of a disable even if a purge fails?
-
-[Scope](README.md) · [Worked design](01-url-shortener-the-main-line-of-progressive-design.md) · [Practice](02-url-shortener-review-and-practice.md)
-
-## What the main line keeps
-
-| Pressure | Mechanism |
+| Question | Answer |
 |---|---|
-| Two creators can choose the same code | Allocate disjoint ID ranges and enforce uniqueness on insert |
-| One million redirects per second, concentrated on popular links | Use cache-aside, negative caching and a CDN |
-| About 150 billion records | Shard by short code |
-| A disable must take effect within 60 seconds | Bound freshness across layers, purge cached redirects and use temporary redirects |
-| Click logging can delay redirects | Aggregate events asynchronously |
-| Anonymous creation invites abuse | Apply rate limits and check target URLs |
+| How many? | 1,200 new links and 120,000 clicks per second on average. 90 TB in five years |
+| How long is a code? | 7 characters. 6 are too few for 180 billion links |
+| How do you make one? | Random. It is the primary key, so a second one with the same code fails. Then try again |
+| Who answers the clicks? | CDN, then cache, then the database, which is split by code |
+| 301 or 302? | 302 with `max-age=0`. Then we see the clicks and can stop a link |
+| Stop a link in one minute? | Change the database and delete the copies. And short times: 25 seconds in the cache and 30 in the CDN |
+| Count clicks? | Answer first. Write notes, and add them up every minute |
 
-## What is isolated
-
-- [Short-code generation](optional/optional-short-code-generation.md): collision math, block allocation, keyed permutation.
-- [Disable and the stale-cache window](optional/optional-disable-and-stale-cache-window.md): the race windows of disable and the deny list.
-
-## What is left out on purpose
-
-Full analytics, mutable links, branded domains, multi-Region writes, cold tiering: see [Parking Lot](PARKING-LOT.md). Product feature comparisons of commercial shorteners are not included.
-
-## Completion judgment
-
-A learner who can derive the map from the single table, pick and defend a code-generation strategy, and bound every stale layer for a disable has finished this case.
+If you missed one, read its page in [the design](01-url-shortener-the-main-line-of-progressive-design.md) again. Three days later, draw everything from memory.

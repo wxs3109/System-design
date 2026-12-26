@@ -1,30 +1,19 @@
 # Optional: Connection layer and reconnect storms
 
-Review [connection routing](../01-chat-system-the-main-line-of-progressive-design.md#5-pressure-1--real-time-delivery-long-lived-connections-and-routing), [connection failures](../01-chat-system-the-main-line-of-progressive-design.md#11-pressure-7--failures) before this exercise.
+Gateway 250 breaks. 200,000 apps notice it within a few seconds, and all of them connect again. What does this mean for the others?
 
-## 1. What limits connections per gateway
+There are about 300 other gateways, so each gets about 670 more. We kept some room for this. But *connecting* is expensive: a secure connection, checking who you are, and reading the list of chats. Suppose the system can take 10,000 new connections per second. If 200,000 come in the first second, most of them wait too long, give up, **and try again**. So it gets worse, not better.
 
-Per idle WebSocket: kernel socket buffers, TLS session state and per-connection application state — tens of KB in practice. 50 k connections × ~50 KB ≈ 2.5 GB, plus file descriptors and the CPU of heartbeats and TLS handshakes. The number is chosen for safe failure: losing one gateway drops 0.5 % of users, not 5 %. Higher densities are achievable with careful tuning, but every connection on a gateway reconnects at once when it fails.
+The help is in the app: wait a **random time** between 0 and 30 seconds before connecting. Then it is about 6,700 per second, and everything stays calm. If it fails, wait longer the next time.
 
-## 2. Heartbeats
+## Updating the gateways
 
-- Client → gateway ping every ~30 s keeps NAT mappings alive and detects dead connections.
-- Gateway → registry and presence refresh in batches (one write per gateway per few seconds listing its devices), not one write per heartbeat.
-- A connection with no heartbeat for ~2 intervals (60 s) is closed. If the gateway itself has failed, the device route and the presence entry expire by TTL, 90 s after the last good heartbeat. So presence is at most 90 s stale.
+We want to install a new version on all 300 gateways. Each restart throws out 200,000 people. So take them one at a time: tell a gateway to take no new connections, and to send its people away slowly, for example over ten minutes. Then restart it.
 
-## 3. Reconnect storms
+This is also a good reason to keep gateways simple. The less they do, the less often they need a new version.
 
-A gateway crash, a load-balancer failover or a mobile network outage makes many clients reconnect together.
+## Is the connection still there?
 
-| Mechanism | Effect |
-|---|---|
-| Exponential backoff with full jitter on the client | Spreads 50 k reconnects over ~10 s instead of one second |
-| Connection admission rate limit per gateway | Protects TLS CPU; excess clients get a retry-after |
-| Cheap SYNC (send one per-user `inbox_version`, get only the changed conversations) | Reconnect cost is proportional to what changed, not to the number of conversations |
-| Server-initiated drain with spread reconnect hints | Deploys never cause a storm |
+When a phone loses its network, nobody tells the server. The connection looks open. So the app sends a short sign every 30 seconds. After 60 seconds without a sign, the gateway closes it.
 
-The README's "catch-up within 10 s" is the target of this combination: reconnect admitted within a few seconds, SYNC started immediately after.
-
-## 4. Load balancing
-
-An L4 load balancer spreads new connections across gateways (least connections). It does not route messages to devices — that is the registry's job. Sticky routing only matters for resuming a session on the same gateway, which this design does not need because state is in the log and cursors. See [Load balancers and reverse proxies](../../../../04-Infrastructure-Components/02-load-balancers-and-reverse-proxies/README.md).
+Why not every second? It would empty the battery. Why not every ten minutes? Between the phone and us, there are network boxes that close a silent connection after a few minutes.

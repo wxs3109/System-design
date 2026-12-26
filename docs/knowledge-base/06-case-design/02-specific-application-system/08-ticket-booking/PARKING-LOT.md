@@ -1,31 +1,11 @@
 # Ticket Booking: Parking Lot
 
-Not needed to complete the case. Reopen a topic only when its signal appears.
+Questions that an interviewer may ask at the end. A short answer is enough.
 
-## 1. Multi-region active-active inventory
+**"What about standing places without seat numbers?"** Then there is only a number: "8,000 left". One row would be changed by everybody. If this gets too slow, cut it into 20 rows with 400 places each, and take from any of them.
 
-Reopen when: a region outage during an on-sale is unacceptable. Prefer a per-event home region with warm standby; active-active writes on one event need inventory partitioned per region or a consensus store across regions, adding latency to every hold. See [Cell and Multi-Region Topology](../../../05-general-design-patterns/09-cell-and-multi-region-topology/README.md).
+**"How do you stop programs that buy tickets?"** The waiting room with random places takes away their speed. Then one place for each account, a checked phone number, and at most six tickets. It never works completely.
 
-## 2. Dynamic pricing
+**"Can the band have a second database in another region?"** For reading, yes. For selling, one place must decide about each seat. So one concert has one home.
 
-Reopen when: prices change during the sale. Holds must lock the price; the order records the quoted price; fairness auditing becomes a pricing audit as well.
-
-## 3. Resale and transfer marketplace
-
-Reopen when: tickets can be transferred or resold. Ticket ownership becomes its own state machine; the original seat inventory is no longer the only truth for "who holds seat A12".
-
-## 4. Gate scanning and offline validation
-
-Reopen when: entry validation is in scope. Signed, rotating tickets validated offline at the gate, with a sync of used-ticket lists to detect duplicates.
-
-## 5. Payment ledger internals
-
-Reopen when: we become the payment processor. Then it is the payment-system case, not this one.
-
-## 6. Advanced anti-bot
-
-Device attestation, behavioural scoring, verified-fan registration. These change enforcement quality, not the architecture.
-
-## 7. Reopening rule
-
-A topic enters the main line only if it changes the architecture, an invariant, the dominant capacity or the failure semantics, and you can name the scenario that fails without it.
+**"The concert is cancelled."** Set all paid orders to "to refund", and let a program pay back slowly, with one number for each refund, so that nobody gets the money twice.

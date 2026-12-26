@@ -4,7 +4,7 @@
 
 "Atomic" means: all of it or none of it. In one database, you get this for free. So before you look for a clever protocol, ask **what really has to happen together**.
 
-A user publishes a post. The post must be saved, the search index changes, the followers' feeds change, and a counter grows. Only *one* of these four is the fact. The other three can be calculated from it. So save the post and an [outbox](../05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md#transactional-outbox) row in one local transaction, and let the rest follow a second later. See [News Feed Outbox](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/02-outbox-events-and-derived-indexes.md).
+A user publishes a post. The post must be saved, the search index changes, the followers' feeds change, and a counter grows. Only *one* of these four is the fact. The other three can be calculated from it. So save the post and an [outbox](../05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md#transactional-outbox) row in one local transaction, and let the rest follow a second later. See [News Feed Outbox](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#prepare-the-list-before-ben-asks).
 
 Most "distributed transactions" disappear with this question. The rest of the lesson is about those that do not.
 
@@ -89,7 +89,7 @@ The difficult case: the seat is held until 20:10, and the charge with the number
 - "Paid", but only at 20:12: the hold is over. Give another seat or a refund, *not* Ben's seat.
 - "Declined": free the seat.
 
-See [Ticket Booking](../../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#7-pressure-payment-is-remote-slow-and-sometimes-unknown) and [Payment System](../../06-case-design/02-specific-application-system/09-payment-processing/README.md#trace-a-timeout-without-charging-twice).
+See [Ticket Booking](../../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#when-the-payment-comes-too-late) and [Payment System](../../06-case-design/02-specific-application-system/09-payment-processing/01-payment-processing-progressive-design-mainline.md#the-answer-does-not-come).
 
 ## Choosing a transaction mechanism
 

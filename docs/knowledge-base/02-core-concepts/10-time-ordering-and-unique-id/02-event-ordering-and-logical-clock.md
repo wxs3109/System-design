@@ -99,7 +99,7 @@ One case needs special care. A post has three versions: created (1), changed (2)
 | Deleted, 3 | Row is gone | Row says "deleted, version 3" |
 | Changed, 2 | "Unknown post, so create it." **It is back** | 2 is older than 3, so ignore it |
 
-The marker is called a **tombstone**. Keep it as long as an old message can still arrive, including replays from the dead-letter queue. See [Deletion and Consistency](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/07-post-deletion-and-consistency.md).
+The marker is called a **tombstone**. Keep it as long as an old message can still arrive, including replays from the dead-letter queue. See [Deletion and Consistency](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#deleted-not-followed-any-more-and-just-followed).
 
 ## Cost of wider ordering
 

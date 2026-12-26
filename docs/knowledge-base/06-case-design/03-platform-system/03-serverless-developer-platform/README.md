@@ -1,76 +1,28 @@
-# Design a serverless developer platform
+# A platform that runs your code
 
-**Status: Skeleton only (optional).** Sketch a deployment and rollback. This is a design prompt, not a worked solution.
+You write a small function, `resize_picture`, and give it to the platform. You do not think about machines. If nobody calls it, you pay nothing. And if many people call it, the platform can run up to 1,000 calls at the same time. This is one page about the hard part. You do not need to practice this case.
 
-## What does deployment success mean?
+## The first call is slow
 
-A developer submits source code or a built artifact. The platform must build, deploy, isolate, scale and route requests to a revision. Does success mean the artifact exists, the revision is ready, or real traffic has passed the rollout checks?
+Nobody has called the function for an hour, so it is not running anywhere. Now a call comes. The platform has to
 
-Assume bursty builds, many infrequently used applications, continuous logs and a mix of functions and containers. Balance cold-start latency against idle capacity. Keep each tenant's code, secrets, resource consumption and billing records isolated.
+1. find a machine with free space,
+2. load your code to it,
+3. start a closed box for it, so that it cannot see the code of other people,
+4. start your program.
 
-## Core object model
+This takes from half a second up to some seconds, and only then the real work begins. It is called a **cold start**. The next call is quick, because the box is still there.
 
-Define these objects, their identities and the versions that an invocation must be able to trace:
+What helps?
 
-- `Project` and `Application`: tenant, permissions, environments, quotas and billing boundary.
-- `Build`: source reference, builder, dependencies, status, provenance and logs.
-- `Artifact`: immutable digest, signature, software bill of materials, scan results and retention policy.
-- `Deployment`: target environment, artifact, configuration and secret references, release strategy.
-- `Revision`: immutable runtime specification and identity. Track health and capacity separately as changing observations.
-- `Route`: domain, path, traffic split, revision, retries, timeout and TLS policy.
-- `Invocation`: request ID, deadline, revision, outcome, usage and metering records.
+- **Keep the box for some minutes** after the last call. Most calls then find a warm one.
+- **Have some boxes ready** that are started but still empty. Then only the code has to be loaded.
+- For a function that must always be quick, the customer pays for one box that is always on.
 
-## From source to a running revision
+## How many boxes?
 
-### Build plane
+One call takes 200 ms, so one box can do 5 calls per second. For 1,000 calls per second, 200 boxes are needed. The platform looks at the number of calls that are running or waiting, and starts or stops boxes.
 
-- How do source and prebuilt artifacts enter the platform? Define queue fairness, caching, concurrency and cancellation.
-- How do you isolate untrusted builds, restrict network and secret access and produce verifiable provenance?
-- Can you distinguish a retry from a new build? If two builds differ, how will you locate dependency or environment drift?
+But careful: your database can take 100 connections. If the platform starts 1,000 boxes, all of them connect to it, and it breaks. So there is a **limit for each function**. What is over it waits in a queue, or gets an error.
 
-### Deployment control plane
-
-- When are the artifact, configuration, secret references and runtime version pinned?
-- How do rolling, canary and blue-green deployments change traffic allocation? What triggers promotion or rollback?
-- How do you keep traffic off unready instances while route changes propagate?
-
-### Runtime and data plane
-
-- Choose a process, container or microVM boundary. When can a sandbox be reused and when must it be destroyed?
-- Define deadlines, concurrency, queuing, cancellation, retry and streaming semantics.
-- Break a cold start into placement, sandbox creation, artifact loading, runtime initialization and user initialization.
-- Compare scaling to zero with warm pools and minimum instance counts. Who pays for idle capacity?
-
-## Traffic, overload and rollback
-
-- Version route updates. Define the scope of atomic visibility, propagation delays and behavior for sticky sessions and long-lived connections.
-- A healthy process can still return wrong results. Which error, latency, saturation and business metrics guard the rollout?
-- Can the data plane keep serving the last known good configuration during a control plane outage? Which changes must stop?
-- Order bounded queuing, load shedding, explicit errors, fallback and regional failover. Which requests are safe to retry?
-- Restore compatible artifacts, configuration, valid secret references and routing together. What if an old credential has been revoked or a schema has changed?
-
-## Multi-tenancy and security
-
-- Distinguish build, deployment and runtime identities. When are secrets injected and how are they rotated?
-- Limit CPU, memory, duration, concurrency, build minutes, storage, log volume and network egress.
-- Define isolation for untrusted code, dependencies, sensitive logs, private networks and outbound requests.
-- Assign ownership for domains, certificates, data residency, retention and deletion propagation.
-
-## Observability and metering
-
-Correlate tenant, build, deployment, revision, route version and invocation IDs in restricted logs or traces. Measure build delay, deployment progress, readiness, cold starts, request latency and errors, throttling, scaling decisions, resource usage, dropped logs and metering lag.
-
-Where is billable usage committed? Define deduplication, late-event handling, price versions and reconciliation. A lost runtime log does not prove that an invocation never happened.
-
-## Failure tests
-
-- Crash during revision creation or a route change. Can the deployment resume from durable state?
-- Fail startup or degrade live metrics. Verify that the previous revision can serve traffic and specify who can roll back.
-- Send a burst to an application scaled to zero. Define queue limits, a cold-start objective, a rejection policy and a cost ceiling.
-- Overload one tenant's build, logging or invocation path. Check the impact on other tenants.
-- Rotate a secret, renew a certificate or delete a project. What evidence proves propagation and cleanup?
-- Back up the logging or metering pipeline. How do serving, debugging and billing degrade and recover independently?
-
-## Compare adjacent designs
-
-The [resource control prompt](../02-declarative-control-platform/README.md) exposes a resource and controller contract. The [multi-tenant data platform](../01-multi-tenant-data-platform/README.md) centers on data assets and compute budgets. Which details should a developer deploying a revision never need to see?
+**What to remember:** you pay nothing while nobody calls. The price for it is a slow first call.

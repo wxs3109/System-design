@@ -1,6 +1,6 @@
 # Optional: spatial index comparison
 
-Review [spatial indexing](../01-proximity-service-the-main-line-of-progressive-design.md#4-pressure-2-d-query-on-1-d-indexes--map-space-to-cells) before this exercise.
+Review [spatial indexing](../01-proximity-service-the-main-line-of-progressive-design.md) before this exercise.
 
 ## 1. Geohash details
 
@@ -40,4 +40,4 @@ PostGIS (GiST R-tree) and similar engines index bounding boxes of arbitrary shap
 | Uniform grid for aggregation, moving supply/demand | H3 |
 | Rich geometry in one DB | PostGIS R-tree |
 
-Back to the [main line](../01-proximity-service-the-main-line-of-progressive-design.md#4-pressure-2-d-query-on-1-d-indexes--map-space-to-cells).
+Back to the [main line](../01-proximity-service-the-main-line-of-progressive-design.md).

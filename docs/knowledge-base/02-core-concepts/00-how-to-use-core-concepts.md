@@ -87,7 +87,7 @@ The author now waits for one save, perhaps 20 ms. The million writes have not di
 | A task runs twice | At most one entry per follower and post |
 | Tasks pile up | A measurement of how long posts take to appear |
 
-Defer work only if the user can accept the delay and you can meet these obligations. [Asynchronous processing](05-synchronous-asynchronous-and-event-driven-architecture/README.md) explains how. The complete case is [News Feed Evolution](../06-case-design/02-specific-application-system/03-news-feed/README.md#how-the-nine-versions-build-on-each-other).
+Defer work only if the user can accept the delay and you can meet these obligations. [Asynchronous processing](05-synchronous-asynchronous-and-event-driven-architecture/README.md) explains how. The complete case is [News Feed](../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md).
 
 ## Ticket booking: when CAP matters
 

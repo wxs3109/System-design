@@ -1,27 +1,26 @@
 # Optional: Ordering and delivery states
 
-Review [ordering](../01-chat-system-the-main-line-of-progressive-design.md#6-pressure-2--ordering-inside-a-conversation), [durable acknowledgements](../01-chat-system-the-main-line-of-progressive-design.md#7-pressure-3--retries-and-the-durable-ack), [catch-up](../01-chat-system-the-main-line-of-progressive-design.md#8-pressure-4--offline-devices-multi-device-and-catch-up) before this exercise.
+The app shows small marks next to each message. What does each one mean, and who says it?
 
-## 1. Assigning seq safely
+| Mark | Meaning | Who knows it |
+|---|---|---|
+| A clock | No answer from the server yet | Ana's app |
+| One check | Saved, with a number | The server's answer |
+| Two checks | On one of Ben's devices | Ben's app: "I have up to 42" |
+| Blue | Ben has read it | Ben's app: "read up to 42" |
 
-1. Install a new fencing epoch when the conversation owner changes. The store rejects a stale owner even when the requested sequence number is still free.
-2. Check the current epoch and the previous committed sequence. In one atomic operation, append at `last_seq + 1`, advance the counter and store the client message ID with its sequence.
-3. Acknowledge only after durable replication. On timeout, look up the client message ID with a strongly consistent read and resume the conditional operation if necessary. Reading only the maximum sequence does not identify the message.
+The last two go back to Ana. They are also only numbers that go up. So one can get lost, or come twice, without harm: "up to 45" includes "up to 42".
 
-This design allocates a number only when the append commits. If gaps are allowed instead, the server must distinguish a permanent gap from a delayed message before clients advance their contiguous cursor. See [leases and fencing](../../../../02-core-concepts/09-concurrency-control-and-distributed-transactions/02-optimistic-lock-pessimistic-lock-and-lease.md).
+## Before there is a number
 
-## 2. Dedup window
+Ana sends "Dinner at 7?" and at once "Or 8?" She sees both immediately, with a clock. They have no numbers yet. The app puts them at the end, in the order in which she wrote them.
 
-The dedup table keeps `client_msg_id` for 24 h. A client that retries after more than 24 h (an outbox that was stuck for a day) could create a duplicate; clients cap outbox retries at a few hours and show failure after that.
+Then the answers come: 42 and 44. In between, Ben's "Pizza?" got 43. So the app moves "Pizza?" between them. Now it looks the same as on Ben's phone.
 
-## 3. Delivered and read at scale
+Could "Or 8?" get the smaller number? Yes, if both are on their way at the same time. So the app sends the second one only after the first one is saved. Or it sends them together, in one request.
 
-- Devices send `RECEIVED up_to_seq` batched (once per sync or every few seconds), not per message.
-- For 1:1 chats the sender gets a "delivered" update when the peer's max device cursor passes `seq`; for groups, "delivered to all" is rarely shown and expensive — show "read by N" on demand.
-- Cursors only move forward: `UPDATE ... SET read_seq = max(read_seq, :new)`, so out-of-order receipts are harmless.
+## A hole that stays
 
-## 4. Client rendering
+Ben has 42 and gets 44. He asks for 43. Can it be that there is no 43? In our design, the number and the message are saved together or not at all. So there are no holes, and it is right to wait for the answer.
 
-- Local outbox messages are shown with a pending marker at the end of the conversation.
-- On ACK they move to their `seq` position; if other members' messages got earlier seqs, the pending message may move up visually — accept it, or render pending messages separately.
-- Duplicates from push + SYNC are ignored by `(conv, seq)` key on the device.
+If the numbers came from somewhere else, a number could be taken and never used. Then the server must be able to say: "There is no 43, go on."

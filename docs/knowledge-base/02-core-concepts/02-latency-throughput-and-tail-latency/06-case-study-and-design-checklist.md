@@ -68,7 +68,7 @@ It breaks for famous authors. One post by an author with 10 million followers me
 
 The price is two paths to maintain and to keep consistent. Set the boundary by the work per post and the delay you can accept, not by a famous number of followers.
 
-To verify it, let a famous author post under load. The feeds of ordinary authors must not be delayed, and p99 must hold when one shard is slow. See [News Feed Evolution and Upgrade Signals](../../06-case-design/02-specific-application-system/03-news-feed/README.md#upgrade-threshold-example).
+To verify it, let a famous author post under load. The feeds of ordinary authors must not be delayed, and p99 must hold when one shard is slow. See [News Feed: an account with 30 million followers](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#an-account-with-30-million-followers).
 
 ## Ticket booking: can a queue prevent overselling?
 
@@ -95,7 +95,7 @@ A queue does not replace this check. Several workers take requests from it at th
 - If the reply to a hold is lost, asking again shows the same hold, not a second one.
 - When a hold expires, the seat becomes free for the next person.
 
-To verify it, let many requests compete for one seat: exactly one may win. Send more requests than the capacity for a minute: the queue must stay within its limit. See [Ticket Booking](../../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#5-pressure-concurrent-buyers-on-the-same-seat).
+To verify it, let many requests compete for one seat: exactly one may win. Send more requests than the capacity for a minute: the queue must stay within its limit. See [Ticket Booking](../../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#two-people-one-seat).
 
 ## Video streaming: why QPS alone misses the bottleneck
 
@@ -111,7 +111,7 @@ So separate the two paths. The API servers decide who may watch. The video itsel
 
 Request latency does not describe this service either. Measure what a viewer notices: time to the first picture, how often playback stops, and how often the quality drops.
 
-See [Video Streaming](../../06-case-design/02-specific-application-system/05-video-streaming/README.md#video-streaming-architecture).
+See [Video Streaming](../../06-case-design/02-specific-application-system/05-video-streaming/01-video-streaming-progressive-design-mainline.md).
 
 ## Performance design worksheet
 

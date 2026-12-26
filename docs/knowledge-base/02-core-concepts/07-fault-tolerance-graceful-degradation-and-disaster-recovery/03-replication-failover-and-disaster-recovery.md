@@ -67,7 +67,7 @@ With an RPO of 10 minutes and an RTO of 60 minutes, this afternoon was within th
 
 This plan misses an RTO of 60 minutes. The restore is the largest part. A copy that is already running in the other region would remove it.
 
-Not all data needs the same numbers. In a news feed, posts cannot be calculated again, so they come first. The finished feeds can be rebuilt from posts and followers. See [News Feed: regional failover](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/13-migration-disaster-recovery-and-acceptance-from-07-to-08.md#regional-failover-sequence).
+Not all data needs the same numbers. In a news feed, posts cannot be calculated again, so they come first. The finished feeds can be rebuilt from posts and followers. See [News Feed: regional failover](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#what-may-be-lost-and-the-whole-picture).
 
 ## Replication, backup and reconciliation
 

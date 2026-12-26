@@ -1,35 +1,12 @@
 # Proximity Service: case review
 
-## Design question
+The short answer to the [practice](02-proximity-service-review-and-practice.md).
 
-How do you find nearby businesses across cell boundaries without scanning the map?
-
-[Scope](README.md) · [Worked design](01-proximity-service-the-main-line-of-progressive-design.md) · [Practice](02-proximity-service-review-and-practice.md)
-
-## What is kept on the main line
-
-- Search contract with cursor and separate details.
-- Estimates that show a read-dominated workload with an in-memory-sized index.
-- Geohash precision, neighbor expansion and distance filtering; quadtree and S2 as alternatives.
-- Density handling, read replicas, cell-keyed caching, hot cells, latency budget.
-- Source of truth vs derived index with CDC and versioned upserts.
-- Moving objects as a separate write-heavy design.
-
-## What is isolated
-
-- [optional: Spatial index comparison](optional/optional-spatial-index-comparison.md): geohash internals, quadtree k-nearest, S2 vs H3, R-tree.
-
-## What is deliberately omitted
-
-- Full schemas, mobile SDK details, map rendering.
-- Exact library APIs.
-
-## Consistency check of numbers
-
-- 100 M DAU × 5 = 500 M/day ≈ 5,800/s average, ≈ 20k/s peak.
-- 200 M × ~24 B ≈ 5 GB, ×2 overhead ≈ 10 GB index; 200 M × 1 KB = 200 GB source table.
-- 5 M drivers / 5 s = 1 M updates/s; ≈ 20k/s per shard at 50 shards.
-
-## Completion judgment
-
-A learner who can redo the estimates, defend the index choice, draw read and edit paths, and adapt the design to moving objects has finished.
+| Question | Answer |
+|---|---|
+| Two normal indexes? | Each one gives a stripe around the earth. Much too many places |
+| Instead? | A name for each square, and a normal index on this name |
+| The border? | Ask for nine squares, then calculate the real distance |
+| Size of a square? | At least the distance, with some room: 6 letters for 500 m, 5 letters for 2 km |
+| Nothing found? | Say so, and offer a larger distance with larger squares |
+| How much data? | 200 million × 100 bytes = 20 GB. Every machine has all of it |

@@ -1,46 +1,23 @@
 # Optional: Disable and the stale-cache window
 
-Review [disable races](../01-url-shortener-the-main-line-of-progressive-design.md#8-pressure-4--disable-must-beat-every-cache) before this exercise.
+We said: change the database, then delete the entry in the cache. There is a small hole in this plan.
 
-## 1. The guarantee
+## The slow reader
 
-Within 60 s of a successful disable call, no redirect returns the old target. Normal staleness for other changes (expiry is checked inline, so only status matters) may be 5 min.
+| Time | What happens |
+|---|---|
+| 10:00:00 | A server does not find `k7Qm2xB` in the cache. It reads the row: "works". Then the server is slow |
+| 10:00:01 | We change the row to "stopped" and delete the entry in the cache |
+| 10:00:02 | The slow server puts "works" into the cache |
 
-## 2. The read-old-then-set race
+Now the bad link works again, until the entry in the cache ends. If the entry is kept for five minutes, we broke our promise.
 
-```mermaid
-sequenceDiagram
-    participant R as Redirect (miss)
-    participant D as Link Store
-    participant K as Cache
-    participant A as Disable API
-    R->>D: read code (ACTIVE)
-    A->>D: write DISABLED
-    A->>K: delete code
-    R->>K: SET code = ACTIVE (TTL 5 min)
-```
+## Three ways to close the hole
 
-After the delete, a slower reader repopulates the stale value for up to 5 minutes. Mitigations:
+- **Let entries end soon.** 25 seconds in the cache and 30 in the CDN are 55 seconds. Count the 25 seconds from the moment when the *database was read*. Then a slow server does not matter. The price: the database gets more questions.
+- **Delete twice.** Delete again after a few seconds. Simple, and it helps nearly always. "Nearly" is the weak point.
+- **A list of stopped links.** Bad links are few, perhaps some thousand. Each server keeps the whole list in memory, gets news every few seconds, and looks at the list **before it answers**. Then it does not matter what the cache says.
 
-- Delayed second delete (~2 s after the first), which closes the window in practice but not in theory (a reader paused for longer).
-- Versioned set: the cache only accepts `SET` if `status_ver` is not lower than what it holds; requires an atomic version check and a version tombstone that survives invalidation.
-- Deny list: independent of cache ordering; the actual guarantee.
+Take the first one if the database can carry it. Take the list if the cache has to keep entries for a long time.
 
-## 3. The deny list
-
-- On disable, record an outbox event with the database update, then relay `(code, status_ver)` to a small topic.
-- Every redirect instance subscribes and keeps each disabled code in memory for at least one hour, and longer if the eviction condition below is not yet met.
-- On every redirect, check the deny list before returning a 302.
-- A starting instance loads a snapshot of the list before it receives traffic.
-- An instance that falls behind the topic by more than ~30 s marks itself unhealthy and leaves the load balancer pool, so a lagging consumer cannot silently violate the bound.
-- Evict entries only after stale replicas, delayed fills and all cached copies can no longer reintroduce the old version. Enforce absolute deadlines on fills.
-
-## 4. The CDN layer
-
-The edge is outside the deny list. The 302 response uses `s-maxage` for the remaining disable budget (at most 60 s minus the age of the last fully applied disable cutoff), capped again by time to link expiry. A 30 s delay at the origin leaves at most 30 s at the edge. As in the main line, the purge call usually makes it seconds, but purge APIs are asynchronous and best effort, so the guarantee must not depend on them. If the business needs < 60 s, lower the shared freshness limit and measure the resulting increase in origin traffic.
-
-## 5. Verification
-
-- A test that disables a hot code under load and measures the last 302 seen per layer.
-- Metric: deny-list consumer lag per instance.
-- Alert if any redirect for a disabled code is observed after 60 s (sample CDN logs).
+The list works only on our servers. The CDN does not know it, so its 30 seconds stay.

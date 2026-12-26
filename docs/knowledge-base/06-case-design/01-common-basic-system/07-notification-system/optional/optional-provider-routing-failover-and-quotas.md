@@ -1,39 +1,23 @@
 # Optional: provider routing, failover and quotas
 
-Read only after the [main line](../01-notification-system-the-main-line-of-progressive-design.md).
+The SMS company allows 500 messages per second. We have 20 senders. How do they stay below 500 together?
 
-## 1. Routing table
+## Sharing one limit
 
-Per channel and region, an ordered list of provider accounts with weights, limits and cost, published as a versioned snapshot to dispatchers (control plane off the request path, like the [Rate Limiter](../../04-rate-limiter/README.md) rule snapshots).
+If each sender counts alone and may send 25 per second, 20 × 25 = 500. This is simple. But when only five of them have work, we send 125 and waste the rest.
 
-| Field | Example |
-|---|---|
-| Channel, region | SMS, US |
-| Providers | A weight 70, B weight 30 |
-| Limit | A 3,000/s, B 1,500/s |
-| Categories | OTP may use both; marketing only A |
-| Cost | per-message price for budget checks |
+So count together: one [token bucket](../../04-rate-limiter/README.md) for each company, in a shared place. It gets one token every 2 milliseconds, and it holds only one. So nobody can save them up and send 1,000 at once. Each sender takes a token before it calls.
 
-Weighted routing keeps B warm; a cold standby fails exactly when needed (expired credentials, unverified sender IDs).
+Now the kinds of messages. Advertisements may use at most 400 of the 500. If there are few codes, some of the 100 stay unused. This is the price for codes that never wait.
 
-## 2. Sharing a provider limit across dispatchers
+## Changing to the second company
 
-Options:
+When do we change? Not after one error. For example: more than half of the calls in the last minute failed, and there were at least 50 calls.
 
-- Central token bucket (for example in Redis) per provider account: precise, but one more hop per send.
-- Local buckets: each of $N$ dispatchers gets a share of $1/N$; drift when $N$ changes.
-- Token leases: dispatchers take batches of tokens; bounded over-use.
+Then three things need care:
 
-Allow overshoot only if the provider contract permits it. On `429`, reduce the send rate and respect the retry delay. Strict caps require coordinated admission.
+- **Messages without an answer.** Company A perhaps sent the code. If we give the same code to company B, Mia may get it twice. For a code, this is fine.
+- **Not everything at once.** Perhaps company B allows us only 200 per second. So only codes go there. Advertisements wait.
+- **Going back.** Send a few messages to A first. If they arrive, slowly send more.
 
-## 3. Reserved shares
-
-With limit $L$ and reservations $r_c$ for `critical`, $r_t$ for `transactional`: `bulk` may use at most $L - r_c - r_t$ unless the others are idle. Implement as hierarchical buckets: a parent bucket of $L$ and child buckets with guaranteed minimums and borrowing.
-
-## 4. Cross-channel fallback
-
-Declared per category: "OTP: push, then SMS after 30 s without push success" is a product decision and has cost. Never fall back from email to SMS for marketing: different consent.
-
-## 5. Budget
-
-SMS and international SMS costs are significant. Keep a per-tenant daily budget counter; when exhausted, `bulk` SMS is rejected at accept time. Watch for SMS pumping fraud (attackers triggering OTPs to premium numbers): per-destination-prefix rate limits and country allow-lists.
+And let company B carry 5% of the codes every day, also when all is well. A second company that nobody has used for a year usually does not work when you need it.

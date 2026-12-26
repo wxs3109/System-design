@@ -1,190 +1,140 @@
 # Chat System: progressive design
 
-Numbers come from the [README](README.md#3-non-functional-assumptions): 10 M concurrent connections, peak 1 M messages/s, ~5 deliveries per message, online P99 < 500 ms, ack only after cross-zone durability, groups ≤ 1,000.
+We follow one message, from Ana to Ben: "Dinner at 7?"
 
-## 1. Requirements and the external contract
+## One message from Ana to Ben
 
-Client ↔ server frames over one connection per device:
+Start with one server and one database.
 
-```text
-→ SEND   {conversation_id, client_msg_id, body | attachment_ref}
-← ACK    {client_msg_id, seq, server_ts}            -- message is durable
-← ERROR  {client_msg_id, reason}                    -- not stored; safe to retry
-← MSG    {conversation_id, seq, sender, body, ...}  -- new message for this device
-→ RECEIVED {conversation_id, up_to_seq}             -- device cursor (drives "delivered")
-→ READ     {conversation_id, up_to_seq}             -- user read cursor (drives "read")
-→ SYNC   {inbox_version}                            -- after reconnect; returns changed conversations
-```
-
-State definitions — the most common interview follow-up:
-
-| State | Exact meaning | Who decides |
-|---|---|---|
-| Sent | Server stored the message durably and assigned `seq` (`ACK` received) | Server |
-| Delivered | At least one recipient device reported `RECEIVED` with `up_to_seq ≥ seq` | Recipient device cursor |
-| Read | Recipient user reported `READ` with `up_to_seq ≥ seq` | Recipient read cursor |
-
-Timeout without `ACK`: the outcome is unknown. Within the deduplication window the client retries with the same `client_msg_id`; the server returns the original `seq` if the first attempt was stored.
-
-## 2. Estimates that change decisions
-
-| Quantity | Calculation | What it decides |
-|---|---|---|
-| Gateways | 10 M connections ÷ ~50 k per instance (memory and file descriptors, TLS) ≈ 200; ×2 for headroom and failure → ~400 | Connection state must be distributed; routing to the right gateway is a first-class problem |
-| Ingest | 1 M msg/s × 1 KB = 1 GB/s at peak | Message store must be partitioned; one database cannot take it |
-| Deliveries | 1 M × 5 = 5 M device pushes/s | Fan-out must be parallel and asynchronous with respect to the sender's ack |
-| Storage | ~200 k/s avg × 86,400 × 1 KB ≈ 17 TB/day; 1 year ≈ 6 PB raw | Append-optimized, partitioned by conversation plus a time bucket; cold tiering later |
-| Heartbeats | 10 M ÷ 30 s ≈ 330 k/s | Presence writes are larger than many systems' total traffic; keep them in memory with TTL, never in the message store |
-| Reconnect storm | One gateway with 50 k connections dies; clients reconnect within ~10 s → 5 k connects/s, each with a SYNC | Reconnect must be jittered and SYNC must be cheap (only conversations with new messages) |
-
-## 3. Data model
-
-```text
-messages     partition key: (conversation_id, time_bucket)   clustering: seq
-             (seq, sender_device, client_msg_id, server_ts, body | attachment_ref)
-message_buckets (conversation_id, time_bucket, first_seq)  -- finds the bucket that holds a seq
-conversations (conversation_id, type, member_count, owner_epoch, last_seq)
-members      (conversation_id, user_id, role, joined_seq, left_seq?)
-             index: user_id → conversations
-user_inbox   (user_id, conversation_id, last_seq, last_preview, inbox_version)  -- for the chat list
-inbox_heads  (user_id, inbox_version)  -- per-user counter of inbox changes
-cursors      (user_id, device_id, conversation_id, received_seq, device_read_seq)
-user_reads   (user_id, conversation_id, read_seq)  -- max reported read across devices
-dedup        (conversation_id, sender_device, client_msg_id) → (seq, payload_hash), TTL 24 h
-```
-
-Store the log **once per conversation**, not once per recipient. `time_bucket` (for example one day) keeps a long conversation from growing one partition forever. The sequencer chooses it from the server time and never goes back to an older bucket, so `seq` still rises from bucket to bucket. A wide-column store such as Cassandra, ScyllaDB or HBase fits the pattern of appending to a partition and reading ranges by sequence. Transaction support can be limited. Verify that the chosen layout supports a [fenced append](01-chat-system-the-main-line-of-progressive-design.md#6-pressure-2--ordering-inside-a-conversation): check the epoch and `last_seq`, append the message, advance `last_seq` and save the deduplication record in one atomic operation. When a new bucket starts, the same operation inserts its `message_buckets` row. These rows are in different tables, so the store must be able to commit them together, for example because it keeps all rows of one conversation on one shard. See [Data model, primary key and schema](../../../03-data-and-storage/02-data-model-primary-key-and-schema/README.md).
-
-`joined_seq` limits what a new group member may read (no history before joining, if that is the product rule).
-
-## 4. Minimal design
-
-One server, clients poll `GET /messages?since=...` every 2 s, messages in one table with an auto-increment ID.
-
-It works for a demo. It fails on latency (average 1 s added by polling), cost (10 M devices × 0.5 req/s = 5 M requests/s of mostly empty responses) and scale (one table).
-
-## 5. Pressure 1 — real-time delivery: long-lived connections and routing
-
-**Mechanism:** each device keeps one WebSocket (or MQTT / HTTP/2 stream on mobile) to a **Connection Gateway**. The gateway holds connections and does nothing else: authenticate the device on connect, forward frames to the Chat Service, push frames down.
-
-Now the server must find the gateway for a recipient device:
-
-- **Session Route Registry**: `device_id → gateway_id`, written on connect, deleted on disconnect, with a TTL refreshed by heartbeat so a crashed gateway's entries expire. An in-memory replicated store (for example Redis) fits: 10 M entries × ~100 B = 1 GB.
-- Fan-out workers look up recipients' devices, group by gateway, and send one batch per gateway over internal RPC.
-- Alternative: gateways subscribe to a pub/sub topic per user. Simpler lookup, but millions of topics and subscription churn on reconnect; the registry is easier to reason about.
-
-The gateway layer is stateful; deploys must **drain**: stop accepting new connections, tell clients to reconnect with jitter over minutes, then stop. See [Long connection, sticky routing and connection draining](../../../02-core-concepts/04-stateless-and-stateful-service/03-long-connection-sticky-routing-and-connection-draining.md) and [Connection layer and reconnect storms](optional/optional-connection-layer-and-reconnect-storms.md).
-
-Guarantee: online delivery without polling. Boundary: the registry may be briefly wrong (device moved gateways); a push to the wrong gateway is dropped, and the device recovers through catch-up (invariant 4).
-
-## 6. Pressure 2 — ordering inside a conversation
-
-Two members send at the same moment from different gateways. If each Chat Service instance stamps its local clock, members can see different orders, and clock skew can place a reply before its question.
-
-**Mechanism:** each conversation has one sequencer. Hash the conversation ID to an owner shard. On failover, install a higher ownership epoch in the log store before accepting sends. Each append must match the active epoch and previous `last_seq`. A unique sequence key alone cannot reject a paused owner writing an unused number.
+How does Ben's phone learn that there is a new message? It could ask every second, "Anything new?" With 60 million devices, that is 60 million questions per second, and nearly every answer is "no". So turn it around. Each app opens **one connection and keeps it open** (a WebSocket). Then the server can say something at any time.
 
 ```mermaid
 sequenceDiagram
-    participant A as Sender device
-    participant G as Gateway
-    participant C as Chat shard (owner of conv)
-    participant L as Message Store
-    participant F as Fan-out
-    A->>G: SEND client_msg_id=42
-    G->>C: forward
-    C->>C: check membership and dedup key, propose last_seq + 1 on a miss
-    C->>L: if epoch and last_seq match, atomically append, advance last_seq and store dedup record
-    L-->>C: committed seq, durable in 2+ zones
-    C-->>G: ACK seq
-    G-->>A: ACK seq
-    C->>F: deliver (conv, seq)
+    participant A as Ana's phone
+    participant S as Server
+    participant D as Database
+    participant B as Ben's phone
+    A->>S: chat 77: "Dinner at 7?"
+    S->>D: save it, number 42
+    S->>A: saved, number 42
+    S->>B: number 42: "Dinner at 7?"
 ```
 
-- Ordering is per conversation only; nothing orders messages across conversations, which is exactly what keeps the sequencer shardable.
-- A hot group (1,000 members all typing) still has a single owner. Each append waits for the one before it, so with 2–5 ms per cross-zone commit, one message per append gives only ~200–500 messages/s. If the owner puts the waiting messages together in one append (batching), it handles a few thousand messages/s, far above any human group. Truly hot broadcast channels are a [Parking Lot](PARKING-LOT.md#1-very-large-groups-and-broadcast-channels) topic.
-- Clients display by `seq`; if a device sees `seq` 41 then 43, it knows 42 is missing and fetches it. Gaps are detectable because the sequence is dense.
+First save, then answer, then send it to Ben. If the server dies after the answer, the message is in the database, and Ben gets it later.
 
-Details, including how to resolve a timed-out append without creating a gap: [Ordering and delivery states](optional/optional-ordering-and-delivery-states.md). Background: [Event ordering and logical clock](../../../02-core-concepts/10-time-ordering-and-unique-id/02-event-ordering-and-logical-clock.md).
+A message is one row:
 
-## 7. Pressure 3 — retries and the durable ack
+| chat | number | from | text | time |
+|---|---|---|---|---|
+| 77 | 41 | ana | I am hungry | 17:02:11 |
+| 77 | 42 | ana | Dinner at 7? | 17:02:30 |
 
-Mobile networks drop. The client sent, the server stored, the ACK was lost; the client resends.
+The key is `(chat, number)`. So "the newest 50 messages of chat 77" are 50 rows that lie next to each other.
 
-**Mechanism:**
+Now the size. 200 million people × 40 messages are 8 billion per day, about **93,000 per second** on average, and perhaps 300,000 in the evening. With 300 bytes each, that is 2.4 TB per day. One database cannot do that. But every request is about one chat. So cut the data by `chat`: all messages of chat 77 are in one part.
 
-- Client generates `client_msg_id` once per message and keeps it across retries (and app restarts — it is stored in the local outbox).
-- Check `(conversation_id, sender_device, client_msg_id)`. On a hit, verify the payload and return the stored `seq`. On a miss, atomically append, advance the sequence and record the deduplication result. Bound automatic retries to less than the 24-hour deduplication window.
-- ACK is sent only after the store confirms replication to at least two zones. Sending ACK earlier (after the gateway received the frame, or after writing to a local queue) would let a crash lose a message the user saw as "sent" — the invariant forbids it.
-- Client UI: one tick for "sending" (local), "sent" only on ACK.
+## Finding Ben among 60 million connections
 
-For sizing, allow a few milliseconds for a cross-zone write as an initial estimate. Measure replication latency under load against the 500 ms delivery budget. See [Message idempotency, deduplication and out-of-order](../../../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md).
+One server can hold perhaps 200,000 open connections. So we need 300 servers that only hold connections, and some more in case a few break. We call them **gateways**. Ana is connected to gateway 12, and Ben to gateway 250. How does the message get from one to the other?
 
-## 8. Pressure 4 — offline devices, multi-device and catch-up
+Keep a list in memory, in a shared place: **which device is on which gateway**.
 
-Devices go offline for seconds (tunnel) or days. A user has three devices. Pushing messages into a per-device queue would multiply storage by device count and lose messages for any device that was not registered at send time.
+| device | gateway |
+|---|---|
+| ana-phone | 12 |
+| ben-phone | 250 |
+| ben-laptop | 31 |
 
-**Mechanism: cursor-based sync from the conversation log.**
+```mermaid
+flowchart LR
+    A["Ana"] --> G12["Gateway 12"] --> C["Chat service"]
+    C -->|"1. save"| D[("Messages")]
+    C -->|"2. where is Ben?"| L["List of devices"]
+    C -->|"3."| G250["Gateway 250"] --> P["Ben's phone"]
+    C -->|"3."| G31["Gateway 31"] --> T["Ben's laptop"]
+```
 
-- Each device advances `received_seq` only through the last contiguous message stored locally. Its `device_read_seq` records how far the user has read on that device. Apply receipts with `max(old, reported)` so a delayed receipt cannot move a cursor back.
-- `inbox_version` counts the inbox changes of one user. Each `user_inbox` update adds 1 to the user's counter in `inbox_heads` and stores the new value in the changed row, in one transaction. It is not a message `seq` and is never compared with one.
-- On reconnect, the client sends `SYNC` with the `inbox_version` it last saved. The server returns the `user_inbox` rows with a higher `inbox_version` (the conversations that changed, each with its `last_seq`) and the current version. For each of them the client pages `messages WHERE conv = ? AND seq > cursor`, starting in the bucket that holds the cursor, with [cursor pagination](../../../02-core-concepts/10-time-ordering-and-unique-id/04-stable-ordering-and-cursor-pagination.md).
-- The client saves the new `inbox_version` only after it has stored those messages. If it stops halfway, the next `SYNC` returns the same conversations again.
-- Real-time pushes and catch-up use the same `seq`, so duplicates are ignored by the client (it already has that `seq`).
-- A new device starts with no `inbox_version` and an empty cursor and loads recent history on demand.
+The gateways are kept simple: they hold connections and pass messages on. All the thinking is in the chat service, and we can change it without closing 60 million connections.
 
-**Example:** the phone received through 42 and read through 40. The laptop received and read through 45. The sender sees 45 as read, and the user-level cursor clears the unread badge on both devices. The phone still syncs from 42, not 45, or it would skip messages 43–45. If only a shared unread badge is needed, keep the user read maximum without persisting individual device read positions.
+Can the list be wrong? Yes. Ben goes into a tunnel, and the list still says "gateway 250" for a minute. Then step 3 fails. That is not bad, because **the message is already saved**. The list only makes it fast. It never decides if a message exists.
 
-**Push notifications:** if a recipient has no connected device (registry miss), the Fan-out worker sends a notification through the platform push services (APNs, FCM). Push is best effort and may be delayed or collapsed by the platform; it only wakes the app, which then syncs. The message content in the notification may be omitted for privacy.
+## Everybody sees the same order
 
-Guarantee: any device eventually has every message, in order, regardless of which pushes were lost. Cost: `user_inbox` is updated for every member on every message — that is the real write Fan-out of this design.
+Ana writes "Dinner at 7?" At the same moment, Ben writes "Pizza?" Which one comes first?
 
-## 9. Pressure 5 — group Fan-out
+It does not matter much. But it must be **the same for both**. If Ana's phone sorts by its own clock, and Ben's by his, they can see two different orders.
 
-A message to a 1,000-member group means up to 1,000 inbox updates and up to ~3,000 device pushes.
+So the clocks do not decide. The chat does. Each chat has a counter, and each message gets the next number:
 
-| Strategy | Write cost | Read cost | Fits |
+```sql
+BEGIN;
+UPDATE chats SET last = last + 1 WHERE chat = 77 RETURNING last;   -- gives 42
+INSERT INTO messages VALUES (77, :last, 'ana', 'Dinner at 7?', now());
+COMMIT;
+```
+
+The database lets only one of them change the row at a time. One message gets 42, the other gets 43, and all devices sort by this number.
+
+Is one counter too slow? One counter for *all* chats would be: 300,000 changes per second on one row. But this is one counter **per chat**. In a group, there are perhaps five messages per second. That is easy.
+
+Nobody needs an order between two different chats, so we do not pay for it.
+
+## Nothing lost, nothing twice
+
+Three things go wrong all the time with phones.
+
+**Ana gets no answer.** She sent the message, and then the train went into a tunnel. Was it saved? Her app does not know, so it sends the message again. For this, the app gives each message its own ID before the first try, for example `ana-phone-881`. The database allows this ID only once in a chat. The second time, the server finds number 42 and answers "saved, number 42" again.
+
+**Ben misses one.** His phone has shown everything up to 40. Now number 42 arrives. The app sees at once that 41 is missing, and asks: "Chat 77, please give me everything after 40."
+
+**Ben was away for two hours.** The gateway could not reach him. When he connects again, the app has to know which chats have something new. So for each person, we keep a list of the chats:
+
+| person | chat | newest number | read up to |
 |---|---|---|---|
-| Fan-out on write (copy message into each member's inbox) | O(members) copies of the body | Cheap | Small groups only; storage × members |
-| Store once in the conversation log, Fan-out **notifications** on write | O(members) small inbox / cursor updates + pushes to online devices | One range read per conversation | Groups up to ~1,000 — this design |
-| Fan-out on read (members pull) | O(1) | Members poll many conversations | Huge channels where most members are idle |
+| ben | 77 | 42 | 40 |
+| ben | 90 | 512 | 512 |
 
-**Decision:** store once; Fan-out workers, partitioned by conversation, read the member list (cached), update `user_inbox.last_seq` and `inbox_version` (can be batched / coalesced), and push to online devices grouped by gateway. Fan-out runs after the ACK, asynchronously, through a durable queue keyed by conversation so a worker crash resumes delivery. The owner can crash between the ACK and the enqueue, so the queue must not be the only record: the owner keeps a per-conversation `fanned_out_seq`, and a new owner (or a periodic sweep) re-enqueues `(fanned_out_seq, last_seq]` from the log. Duplicates are harmless because devices dedup by `(conv, seq)`. Average Fan-out 5 → 5 M device deliveries/s; a 1,000-member group burst is bounded by the group limit.
+This is also the first screen of the app, with "2 new messages" at chat 77. The app compares the list with what it has, and gets what is missing.
 
-Beyond 1,000 members the inbox update cost and push storms change the design (pull model, sampled read receipts, no per-member "delivered" tracking): [Parking Lot](PARKING-LOT.md#1-very-large-groups-and-broadcast-channels). See [Fan-out and aggregation](../../../05-general-design-patterns/05-fan-out-and-aggregation/README.md).
+Ben's laptop does exactly the same. **Each device remembers its own last number.** The server does not have to know what each device already has.
 
-Read receipts in groups: store per-user read cursors; show "read by N" computed on demand, not a per-message, per-member matrix.
+And if the app is closed? Then there is no connection. We send a short push message through Apple or Google: "New message from Ana". It is only a bell. The message itself comes from us, when Ben opens the app.
 
-## 10. Pressure 6 — presence
+## A message to a group
 
-330 k heartbeats/s and "who is online" queries for every contact list.
+Ana writes to "Family". Five people, about eight devices. The message is saved **once**, in chat 90. Then the work grows with the people:
 
-- Presence lives in an in-memory store: `user_id → {online, last_seen}` with a TTL of 90 s counted from the last good heartbeat, refreshed by gateway heartbeats (batched per gateway, not one write per device). Devices send a heartbeat every 30 s, so one lost heartbeat does not show a user as offline.
-- Clients subscribe to presence only for contacts on screen; changes are pushed through the same gateway path, debounced (no flapping on short disconnects).
-- Presence may be stale for up to 90 s: a device that disappears right after a heartbeat looks online until the TTL ends. No delivery decision depends on it; delivery uses the session registry.
+- The list of each person gets the new number: 5 small changes.
+- Each connected device gets the message: up to 8 sends.
 
-For users with huge contact lists, presence Fan-out is capped (only mutual contacts, or lazy query). This is the easiest place to save cost and the hardest to get exactly right, so it is explicitly advisory.
+With 100 people, it is 100 changes and perhaps 150 sends. That is fine, but Ana should not wait for it. So her "saved" comes directly after the message is saved. The rest goes through a [queue](../../../04-Infrastructure-Components/06-task-queues-and-pub-sub//README.md), and is done a moment later.
 
-## 11. Pressure 7 — failures
+This is why the task says "at most 100". With a million readers, each message would mean a million sends. For that, you would not send. The readers would come and ask. That is another design, more like a [news feed](../03-news-feed/README.md).
 
-| Failure | User-visible result | Recovery |
-|---|---|---|
-| Gateway crash (50 k connections) | Those devices disconnect; messages sent to them in flight are not pushed | Clients reconnect with jitter to other gateways, SYNC by cursor; registry entries expire by TTL |
-| Chat shard owner crash | Sends for its conversations fail or time out for seconds | After the lease expires, the new owner installs a higher epoch in the store, then reads the committed `last_seq`. Clients retry with the same `client_msg_id`. |
-| Message store zone down | Writes continue if the store's replication quorum still spans 2 zones; otherwise sends return ERROR (never a false ACK) | Zone recovery and repair |
-| Fan-out backlog | Online delivery slows beyond 500 ms; nothing lost | Queue absorbs, workers scale; clients still get messages on SYNC |
-| Push service delay | Offline users notified late | Best effort; app sync on open |
-| Registry stale | A push goes to the wrong gateway and is dropped | Device catches up by cursor on its next activity or heartbeat-driven sync |
+### "Read by Ben"
 
-The ordering of guarantees under failure is the priority in the portrait: latency degrades first, durability never. See [Failure model, timeout and overload protection](../../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/01-failure-model-timeout-and-overload-protection.md) and [Queueing, backpressure and overload protection](../../../02-core-concepts/02-latency-throughput-and-tail-latency/05-queueing-backpressure-and-overload-protection.md).
+If we save "read" for each message and each person, a group of 100 people makes 100 rows for one message. But people read from top to bottom. So one number is enough: **Ben has read up to 42**. All messages up to 42 are read. The number only goes up.
 
-## 12. Security boundaries
+## Who is online, and the whole picture
 
-- Device identity: each device has its own credential; revoking a device closes its connection and stops its push token.
-- Membership is checked on send (by the sequencer) and on history read; removed members stop receiving at their `left_seq`.
-- Attachments: uploaded directly to object storage with pre-signed URLs; downloads are pre-signed and short-lived; malware scanning before recipients can fetch.
-- Spam: per-device send rate limits, new-account limits for messaging strangers, report flow.
-- Encryption: TLS on every hop by default. With end-to-end encryption the server stores ciphertext and the design above is unchanged for ordering and delivery, but server-side search, moderation and multi-device history need per-device key distribution — a [Parking Lot](PARKING-LOT.md#2-end-to-end-encryption-protocol) topic.
+Under Ben's name stands "online". Every app sends a short sign to its gateway every 30 seconds. If nothing comes for 60 seconds, the gateway closes the connection and takes the device out of the list. "Online" simply means: "One of his devices is in the list."
 
-## 13. Where to stop
+Should we tell all his 300 friends each time his phone loses the network? No, this would be far more work than the messages. Ana's app says **which people are on her screen**, and gets the changes only for them. "Online" may be a minute old. Nobody is hurt by that.
 
-Stop when the [README map](README.md#5-target-architecture-map) is derived and you can defend the durable ack, per-conversation sequencing, idempotent retry, cursor catch-up and group Fan-out for ≤ 1,000 members. Huge channels, E2EE protocols, search, calls and multi-Region active-active are out of the main line.
+| What breaks | What happens |
+|---|---|
+| A gateway | 200,000 apps lose the connection. They wait a random time and connect to others. Nothing is lost |
+| The list of devices | Messages are still saved. They arrive when the apps connect again and fill the list |
+| One part of the message database | Its copy takes over. For some seconds, some chats cannot send. The app tries again with the same ID |
+
+### Say it in two minutes
+
+> "Each app keeps one connection open to a gateway. 60 million connections are about 300 gateways. A shared list says which device is on which gateway.
+>
+> A message first goes into the database and gets the next number of its chat. Only then does the sender see 'sent'. After that, we push it to the devices that are connected. All devices sort by the number, so the order is the same.
+>
+> If the sender gets no answer, the app sends again with the same ID, and it is saved only once. If a receiver was away, the app compares its last number and gets the rest. So a push can fail without any loss.
+>
+> The data is cut by chat. A group message is saved once and sent to each member, with a queue behind it. This is good up to some hundred people.
+>
+> The price: the gateways hold connections, so restarting them needs care, and 'online' can be a minute old."

@@ -1,47 +1,29 @@
 # Optional: versioning and conflict resolution
 
-Start with [concurrent writes and conflict policy](../01-key-value-store-the-main-line-of-progressive-design.md#7-pressure-concurrent-writes-and-partitions--versions-and-conflict-policy). This file explains how to compare versions, why vectors grow, and which alternatives exist.
+How does the store know that two carts are a real conflict, and not just "old" and "new"? It compares the counters.
 
-## 1. Comparing Vector Clocks
+## The rule
 
-A Vector Clock is a map `node → counter`. For versions $a$ and $b$:
+Compare machine by machine. A missing counter is 0.
 
-- $a \le b$ if every counter in $a$ is ≤ the same counter in $b$ (missing = 0).
-- $a < b$ ($b$ supersedes $a$) if $a \le b$ and $a \ne b$.
-- If $b < a$, then $a$ supersedes $b$. Equal vectors describe the same causal history.
-- Only if neither vector dominates and they are unequal are they **concurrent**. Keep both versions as siblings.
+| First | Second | Result |
+|---|---|---|
+| A:2 | A:1 | The first is newer. Forget the second |
+| A:2, C:1 | A:2 | The first is newer |
+| A:2 | A:1, C:1 | A is higher in the first, C in the second. **A conflict: keep both** |
 
-The client returns the history it observed. The coordinator adds a fresh event to that context. A blind write cannot prove which prior values it supersedes. The example assumes distinct coordinators; for concurrent writes through one coordinator, track individual events as described under [bounding vector size](optional-versioning-and-conflict-resolution.md#3-bounding-vector-size).
+If one has *all* counters equal or higher, it knew the other one. If not, the two were made without knowing each other.
 
-## 2. Worked example: shopping cart
+## What the client has to do
 
-```text
-Read [] ctx {}               (client 1 and client 2 both start empty)
-client 1 add book via A → {A:1}  value [book]
-client 2 add pen  via B → {B:1}  value [pen]      concurrent with {A:1}
-read returns siblings [book] {A:1}, [pen] {B:1}, merged context {A:1,B:1}
-client merges → [book, pen], writes via A with ctx {A:1,B:1} → {A:2,B:1}
-```
+The counters must come back. When the shop reads the cart, it gets the value **and** its counters. When it saves, it sends these counters with it. This says: "I saw this version, and my change is based on it."
 
-Under LWW the result would have been one item. Under siblings the client merged by union. Union has a known anomaly: a removed item can reappear if the removal is concurrent with an add on another branch — which is why removals need their own markers (an OR-Set CRDT) if they matter.
+If the shop forgets this, each save looks as if it knew nothing, and there will be conflicts all the time.
 
-## 3. Bounding vector size
+## Putting two carts together
 
-A vector can gain an entry for each coordinator. Dropping entries loses causal evidence: it can make an ordered pair appear concurrent or hide a real conflict. For example, discarding B from `[A:1, B:1]` makes it look dominated by `[A:2]`. Preserve full context or compact it only under a protocol that proves the discarded history is safe.
+Take all things from both carts. `shoes, hat` and `shoes, socks` become `shoes, hat, socks`. No new thing is lost.
 
-Dotted Version Vectors (used by Riak) fix a related problem: with plain client-ID or server-ID clocks, concurrent writes through the same coordinator can be mis-ordered or produce sibling explosion. They attach a "dot" identifying the exact event.
+But there is a trap. On her laptop, Mia **removed** the shoes. On the phone they are still there. If we take everything from both, the shoes are back. So the cart must also remember what was removed: `shoes: removed`. This is the same idea as the mark for a deleted key.
 
-## 4. Alternatives
-
-| Approach | Result | Cost | Fits |
-|---|---|---|---|
-| LWW timestamp | One value, silent loss on concurrency | Clock skew decides winners | Overwrite-only values, caches, sessions |
-| Vector Clock + siblings | No silent loss | Client merge logic, sibling growth | Merge-able values (carts, sets) |
-| CRDTs (G-Counter, PN-Counter, OR-Set, LWW-Map) | Automatic deterministic merge | Type-specific, metadata overhead | Counters, sets, flags |
-| Consensus per key/range | Serialized writes within a range | Minority side cannot write; leader hop | CAS, uniqueness, money-like invariants |
-
-## 5. Hybrid timestamps
-
-LWW stores often use Hybrid Logical Clocks (physical time plus a logical counter) so that causally later writes get larger timestamps even with small skew. This reduces, but does not remove, lost updates for truly concurrent writes. See [Wall clock, monotonic clock and clock skew](../../../../02-core-concepts/10-time-ordering-and-unique-id/01-wall-clock-monotonic-clock-and-clock-skew.md).
-
-Back to the [main line](../01-key-value-store-the-main-line-of-progressive-design.md#7-pressure-concurrent-writes-and-partitions--versions-and-conflict-policy).
+There are ready data types that do this by themselves, called CRDTs: counters, sets and lists that can always be put together. Use one if it fits, and you do not have to think about the traps.

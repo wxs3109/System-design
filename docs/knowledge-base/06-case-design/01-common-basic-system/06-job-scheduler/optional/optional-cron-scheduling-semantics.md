@@ -1,57 +1,28 @@
 # Optional: Cron scheduling semantics
 
-Start with the [execution state machine](../01-job-scheduler-progressive-design-mainline.md#7-unified-state-machine-and-invariants). Cron generates occurrences; each one uses the same claim and retry protocol.
+"Every day at 06:00" sounds clear. Three questions show that it is not. Ask the customer when the job is made, not when it goes wrong.
 
-## 1. Occurrence Identity
+## Which 06:00?
 
-Periodic Job saves Cron expression, time zone and `scheduleVersion`. A scheduled trigger is uniquely identified by the following combination:
+06:00 in Lisbon is not the same moment in winter and in summer. So save the time **and the place**: "06:00, Lisbon". Calculate the exact moment for each day.
 
-```text
-(jobId, scheduleVersion, scheduledAt)
-```
+Two nights in the year are special:
 
-The unique constraint guarantees that a Coordinator retry or repeated scan will not generate two identical occurrences. Add `scheduleVersion` when modifying the expression to avoid confusion between the old and new plans.
+- In spring, the clock jumps from 01:00 to 02:00. A job at 01:30 has no moment on this day. Common choices: start it at 02:00, or skip this day.
+- In autumn, 01:30 happens twice. Usually, the job should run only once.
 
-## 2. Time zone and DST
+## The last one is still running
 
-Use the schedule’s explicit time zone rather than the coordinator’s local clock. Define how to handle daylight saving transitions:
+A job copies files every 10 minutes. Today, one copy takes 25 minutes. What happens when the next one is due?
 
-- **Spring forward:** skip a nonexistent local time or move it to the next valid instant?
-- **Fall back:** run a repeated local time once or twice? If once, choose which offset applies.
+| Choice | Good for |
+|---|---|
+| Skip the new one | Copying files: the next copy brings everything anyway |
+| Wait, and then start | Invoices: each one must be done, in the right order |
+| Run both together | Jobs that have nothing to do with each other |
 
-Store `scheduledAt` as a UTC instant and retain the time zone and schedule version so the occurrence remains explainable.
+If nobody chose, "skip" is the safest beginning. A slow job then cannot fill all the workers with copies of itself.
 
-## 3. Misfire Policy
+## We were down for two hours
 
-When the Scheduler is down or backlogged, multiple scheduled times may be missed. Common strategies:
-
-| Strategy | Behavior | Applicable Scenarios |
-|---|---|---|
-| Skip | Skip missed occurrences and only calculate the future one | Only care about the latest moment |
-| Fire once | Combined into one immediate execution | Refresh and synchronization tasks |
-| Catch up | Run several times in order | Every occurrence has business significance |
-
-Catch up must set the maximum number of catch ups and be limited by normal capacity and tenants to avoid traffic peaks during recovery.
-
-## 4. Overlap Policy
-
-When the last Execution has not yet ended:
-
-| Strategy | Behavior | Cost |
-|---|---|---|
-| Allow | New occurrences are queued normally | The same business status may be modified concurrently |
-| Queue | Wait until the previous execution ends before enqueueing | Delay may continue to accumulate |
-| Skip | This occurrence enters `SKIPPED` | Explicitly discard a plan execution |
-
-Define overlap per job. Competition between workers for one execution does not decide whether two different occurrences may run together.
-
-## 5. Modify, pause and resume
-
-- Modify Cron: generate new `scheduleVersion`, old version no longer materializes new occurrences.
-- Pause: Stop generating new Executions; Executions already `QUEUED/RUNNING` will continue to completion by default.
-- Resume: Determine how to handle occurrences during the suspension period based on the Misfire Policy.
-- Cancellation: Stop future occurrences; forced termination of a running business requires another set of cooperative cancellation protocols.
-
-## 6. Stopping point
-
-Explain how the scheduler identifies an occurrence, handles daylight saving time, applies misfire and overlap policies, and responds to a schedule change.
+The mail for 06:00 was not sent. It is 08:00 now. Send it? For news, probably yes. For "good morning, breakfast is ready", no. So a job can have a rule: "not later than 60 minutes".

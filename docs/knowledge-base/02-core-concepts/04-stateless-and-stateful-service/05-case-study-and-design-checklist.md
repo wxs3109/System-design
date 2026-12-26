@@ -32,7 +32,7 @@ Cut the file into parts of 10 MB. That makes 200 parts, and 140 have arrived. Su
 
 The parts do not pass through the API server. It checks that Ana may upload, and gives her app a permission to write directly to the storage. So a restart of the API server does not stop a part that is on its way.
 
-One moment is left. The app says "all parts are there, finish the video", and the answer gets lost. So it asks again with the same upload number. The server has saved the result and returns the *same* video, not a second one. If the list of parts is different this time, it refuses. See [Video Streaming](../../06-case-design/02-specific-application-system/05-video-streaming/README.md#end-to-end-request-flow).
+One moment is left. The app says "all parts are there, finish the video", and the answer gets lost. So it asks again with the same upload number. The server has saved the result and returns the *same* video, not a second one. If the list of parts is different this time, it refuses. See [Video Streaming](../../06-case-design/02-specific-application-system/05-video-streaming/01-video-streaming-progressive-design-mainline.md#ready-after-some-minutes).
 
 ## Common state management mistakes
 

@@ -108,7 +108,7 @@ The last row is called *failing closed*. Choose it for private data, not for a p
 
 Deleted data can also come *back*. A document is deleted as version 8, and a delayed update with version 7 arrives. If an update creates a missing row, version 7 brings the document back. If it kept a tombstone with version 8, it sees that 7 is older and ignores the update.
 
-The News Feed case [Deletion and Consistency](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/07-post-deletion-and-consistency.md#delete-process) works through this in detail.
+The News Feed case [Deletion and Consistency](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#deleted-not-followed-any-more-and-just-followed) works through this in detail.
 
 ## Choosing a consistency guarantee
 

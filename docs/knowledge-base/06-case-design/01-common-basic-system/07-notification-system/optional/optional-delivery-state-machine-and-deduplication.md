@@ -1,49 +1,22 @@
 # Optional: delivery state machine and deduplication
 
-Read only after the [main line](../01-notification-system-the-main-line-of-progressive-design.md).
+What exactly can go wrong between "I will send it" and "it is sent"? Go through delivery 1, the mail to Mia, and stop the program in each line:
 
-## 1. Task states
-
-```mermaid
-stateDiagram-v2
-    [*] --> QUEUED
-    QUEUED --> SUPPRESSED: preference or suppression list
-    QUEUED --> SENDING: CAS with lease
-    SENDING --> SENT: provider accepted
-    SENDING --> RETRY_WAIT: retryable error or lease expired
-    QUEUED --> EXPIRED: past expires_at
-    RETRY_WAIT --> SUPPRESSED: consent withdrawn
-    RETRY_WAIT --> SENDING: due and new lease claimed
-    RETRY_WAIT --> EXPIRED: past expires_at
-    SENDING --> FAILED: permanent error
-    RETRY_WAIT --> DEAD: max attempts
-    SENT --> DELIVERED: receipt
-    SENT --> BOUNCED: receipt
-    QUEUED --> CANCELLED
-    RETRY_WAIT --> CANCELLED
-```
-
-For push, each device send record runs this state machine on its own.
-
-Rules:
-
-- Claim only a queued or due retry task with no valid lease and time remaining. Atomically enter `SENDING` and set a fresh lease token, owner and expiry. Fence completions by token. Two dispatchers holding the same redelivered message: one wins.
-- The lease must exceed provider timeout plus margin (for example timeout 5 s, lease 30 s). If a dispatcher dies after the provider accepted, the lease expires and the task is retried: this is the remaining duplicate window.
-- Terminal states are absorbing; receipts only move forward by rank.
-
-## 2. Where duplicates remain
-
-| Window | Cause | Mitigation |
+| Step | If the sender stops here | Then |
 |---|---|---|
-| Provider timeout | Unknown outcome | Provider idempotency reference when supported; per-category retry policy |
-| Crash after provider accept, before `SENT` write | Lease expiry retries | Write `SENT` immediately; keep the window milliseconds wide |
-| Failover A → B | A may have sent | Accept a possible duplicate for `critical`. For other traffic, switch only after confirming A did not send. |
-| Two requests with different keys for the same business event | Caller bug | Optional content hash dedup per user over minutes (catches only exact repeats) |
+| 1. Status `WAITING` → `SENDING` | Nothing was sent | Try again |
+| 2. Call the mail company | We do not know | Ask, or decide |
+| 3. The company answers "I have it, number m-77" | It was sent, but our table says `SENDING` | Ask, or decide |
+| 4. Status `SENDING` → `SENT`, number m-77 | All is fine | |
 
-## 3. Idempotency key retention
+After a restart, the cases 1, 2 and 3 look the **same**: the row says `SENDING`. So "try again" is wrong sometimes, and "do not try again" is wrong sometimes, too.
 
-Keep `(tenant, key)` at least as long as caller retries can happen (24 h is common). Store a hash of the body to detect key reuse with a different payload and reject it.
+## Ask or decide
 
-## 4. Scale of the CAS
+- Some companies answer the question "Do you have a message with our number 1?". This is the best way. Ask, and write down the answer.
+- Some accept our number with the call and throw away a repeat. Then trying again is always safe. But look how long they remember it. If it is 24 hours, do not try again after two days.
+- Some offer nothing. Then the kind of the message decides: send a login code again, and leave an advertisement.
 
-At 500,000 tasks/s, two to three conditional writes per task mean 1–1.5 million conditional writes/s. Partition by `task_id` to spread that load. Queue ownership can reduce contention, but a rebalance can leave a stale consumer running. Keep the durable claim and reject stale completions by lease token.
+## How long do we keep the key of a team?
+
+The order team tries again after seconds, perhaps after an hour. If we keep its keys for some days, we are safe. For ever is not needed. After that time, a second request with the same key would make a new message, and the teams must know that.

@@ -1,6 +1,6 @@
 # Pastebin: progressive design
 
-Numbers come from the [README](README.md#3-non-functional-assumptions): peak 1,000 creates/s, 10,000 origin reads/s, max 1 MB, mean 20 KB, ~60 TB/year of content, deletion visible within 5 min, private reads fail-closed.
+Numbers come from the [README](README.md): peak 1,000 creates/s, 10,000 origin reads/s, max 1 MB, mean 20 KB, ~60 TB/year of content, deletion visible within 5 min, private reads fail-closed.
 
 ## 1. Requirements and the external contract
 
@@ -172,4 +172,4 @@ Background: [Bulkhead, circuit breaker and graceful degradation](../../../02-cor
 
 ## 11. Where to stop
 
-Stop when the [README map](README.md#5-target-architecture-map) is derived and you can defend write ordering, visibility-aware caching, the 5-minute deletion bound and fail-closed private reads. Version history, search, collaborative editing, very large files and multi-Region are in the [Parking Lot](PARKING-LOT.md).
+Stop when the [README map](README.md) is derived and you can defend write ordering, visibility-aware caching, the 5-minute deletion bound and fail-closed private reads. Version history, search, collaborative editing, very large files and multi-Region are in the [Parking Lot](PARKING-LOT.md).

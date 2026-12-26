@@ -99,7 +99,7 @@ You can still use them, to avoid useless work. But if they fail, the rule must h
 
 ## Seat hold lifecycle
 
-Put it together for the [Ticket Reservation System](../../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#5-pressure-concurrent-buyers-on-the-same-seat). Ana has ten minutes to pay:
+Put it together for the [Ticket Reservation System](../../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#two-people-one-seat). Ana has ten minutes to pay:
 
 | Step | Condition in the update |
 |---|---|

@@ -12,7 +12,7 @@ Prioritize areas that satisfy several of the following conditions:
 - They present a challenge specific to the prompt rather than a generic component found in any system.
 - The interviewer has shown explicit interest.
 
-For example, upload transcoding and distribution in a media system, [fan-out on write](../06-case-design/02-specific-application-system/03-news-feed/05-fan-out-on-write-news-feed/01-why-pre-generate-feeds.md) in a feed (one post triggers writes to many followers’ feeds), spatial indexing in a mapping system, and data durability in object storage usually deserve deeper treatment than the login service.
+For example, upload transcoding and distribution in a media system, [fan-out on write](../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#prepare-the-list-before-ben-asks) in a feed (one post triggers writes to many followers’ feeds), spatial indexing in a mapping system, and data durability in object storage usually deserve deeper treatment than the login service.
 
 A useful transition is:
 
