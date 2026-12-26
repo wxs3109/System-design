@@ -1,83 +1,68 @@
 # Read Scaling and Derived Read Models
 
-A catalog can handle checkout writes but struggle to serve searches. Would another copy of the same tables help, or does the query need a different representation? Try an index, a smaller projection or a better query plan before adding another store.
+A job site has 2 million open jobs. Employers add about 5 jobs per second. People who look for work send 8,000 requests per second, but the database can answer only 3,000.
 
-## Choosing a read path
+So writing is easy, and reading is the problem. There are three kinds of help. They cost very different amounts, so begin with the cheapest.
 
-| Pressure | Starting point | Why it helps |
+## Which help do you need?
+
+Do not ask "how do I scale the database?" Look at what people do:
+
+| What people do | Why it is slow | What helps |
 |---|---|---|
-| Too many reads of the same shape | Read replica | Spreads queries across copies |
-| Full-text or geographic search | Specialized index | Supports different lookup operations |
-| Expensive repeated joins or aggregates | Materialized view | Moves work out of the request path |
-| Commands and queries need different models | Separate write and read models | Lets each evolve around its access patterns |
+| "All jobs of company 12, newest first" | The database looks through 2 million rows | An **index** |
+| Open the page of job 5012 | Each read is fast. There are just too many | **Replicas**, or a cache |
+| "Nurse, near Lyon, part-time" | Words, distance and filters at the same time. Even with good indexes, it takes too long | A **copy in another form**, here a search index |
 
-The [authoritative database](../../03-data-and-storage/05-source-of-truth-and-derived-view/README.md) owns business facts. Replicas and projections may lag. A query service chooses a path, enforces tenant and access rules, and limits fallback traffic. It never edits a projection to correct an authoritative fact.
+An index is one line of work, so look at the slowest queries first. Sometimes one missing index is the whole problem.
+
+Each copy costs more. You must keep it up to date, and it can be wrong. So for each copy, be able to name the question that needs it.
 
 ## Scaling reads with replicas
 
-```mermaid
-flowchart TD
-  W[Write service] -->|commit| P[Primary]
-  P -->|replicate changes| R[Read replica]
-  Q[Query service] -->|ordinary read| R
-  Q -->|fresh read| P
-```
+A **replica** is a full copy of the database that takes over every change. The first database, the **primary**, gets all the writes. The replicas share the reads.
 
-A successful write meets the primary's commit contract. With asynchronous replication, a replica can be healthy and still lack that write. For [read-your-writes consistency](../../02-core-concepts/03-cap-and-consistency-model/03-consistency-model-and-session-guarantee.md#read-your-writes), return a version or replication position with the write. Read from a replica known to have applied it, wait within the request deadline, or use a sufficiently current primary read.
+How many? With three replicas, each gets 8,000 ÷ 3 = 2,667 requests per second. That is under 3,000, so it works. But if one breaks, the other two get 4,000 each, and they are too slow. So take **four**.
 
-Routing a user to the primary for a fixed interval reduces surprises but does not prove that replicas have caught up when the interval ends. If the product allows lag, say how long a new item may be absent.
+### "Where is my job?"
+
+A baker writes a job offer and clicks "save". The next page shows the list of all their jobs, and the new one is missing. The page came from a replica that was 2 seconds behind. The baker writes the job a second time.
+
+| Way out | Good | Not so good |
+|---|---|---|
+| For 10 seconds after a save, this baker reads from the primary | Very simple | Not enough if a replica is a minute behind |
+| The save returns a number, for example "change 90,412". The next read takes a replica that already has this change, or else the primary | Always right | More work |
+
+Only the baker needs this. A nurse who looks for work does not notice 2 seconds. See [read your own writes](../../02-core-concepts/03-cap-and-consistency-model/03-consistency-model-and-session-guarantee.md#read-your-writes).
+
+One warning. If all replicas are down, do not send 8,000 requests to the primary. It can do 3,000, and then the employers cannot save anything either. Let a part through, and tell the others to try again later.
 
 ## Building a query-specific view
 
+For "nurse, near Lyon, part-time", you need a search index. It is a copy in another form: for each word, it has a list of the jobs. A small program builds it from the changes in the database:
+
 ```mermaid
 flowchart TD
-  W[Write service] -->|commit| P[Primary]
-  P -->|committed changes| B[Projector]
-  B -->|versioned updates| V[Read model]
-  Q[Query service] -->|search or lookup| V
+  E[Employer saves a job] --> D[Database]
+  D -->|changes| P[Small program]
+  P --> I[Search index]
+  S[Person searches] --> I
 ```
 
-A projector builds a search index **from the authoritative item catalog**. Similarly, posts and follow relationships produce feed entries, orders produce monthly lists per customer, and transaction details produce report totals.
+**The database is right, and the index is only a copy.** Nobody corrects a job in the index. If something is wrong there, correct the source or the program.
 
-Store source IDs, source versions, stable sort keys and only the fields the query needs. Every extra copy makes edits, deletions and access changes more expensive to propagate.
+The index is a few seconds behind. So a search can still show a job that was filled a moment ago. That is fine, as long as the primary database is asked when somebody clicks "apply". It knows that the job is no longer open.
 
-Command Query Responsibility Segregation (CQRS) separates command and query models. They can share a database. Neither event sourcing nor independent services are prerequisites. Split storage when scaling, isolation or ownership justifies the additional failure modes.
+### When the copy is wrong
 
-## Freshness and fallback policies
+One day, somebody notices that part-time jobs from June are missing. The small program had a mistake in June. It read these changes, did nothing, and went on. No message is waiting, and every light is green. You only find this if you **compare the index with the database**.
 
-| Request | Preferred path | If the view is behind |
-|---|---|---|
-| Search or browse | Index or replica | Serve allowed stale results or reduce features |
-| Read after editing | Copy at or beyond the write position | Wait briefly or read the primary |
-| Verify access or deletion | Current authoritative check | Withhold the item if the check fails |
-| Audit | Authoritative records or audit log | Report unavailability rather than inventing facts |
+Now build a second index beside the first:
 
-Cap fallback concurrency and requests per second. A failing replica pool must not send more traffic to the primary than it can handle. A full-text query may have no affordable equivalent on the primary.
+1. Remember where you are in the list of changes, for example at 90,000.
+2. Copy all 2 million jobs from the database into the new index.
+3. Apply all changes since 90,000. If a job comes twice, the newer version wins.
+4. Compare the new index with the database.
+5. Let the search use the new index. Keep the old one for some days.
 
-## Diagnosing stale or incorrect results
-
-- **Replica unavailable or behind:** compare applied positions and route only eligible reads elsewhere.
-- **Projector stalled:** alert on commit-to-visibility delay and suspend features that depend on fresh data.
-- **Missing change:** compare expected IDs and values against the source. Zero consumer lag cannot detect a change skipped by faulty code.
-- **Duplicate or out-of-order delivery:** apply changes idempotently. For full replacements, reject older versions. For deltas, detect gaps and replay missing inputs.
-- **Incompatible schema:** isolate the affected records, fix the reader and replay. Track omissions even if the pipeline resumes.
-
-## Rebuilding and validating a view
-
-1. Create an empty version and capture a consistent source snapshot with a matching change position. Retain changes throughout the rebuild.
-2. Backfill the snapshot, then apply subsequent changes, including deletions and permission changes. If the two overlap, prevent older copies from overwriting newer versions.
-3. Compare coverage, versions, permission checks and representative query results at a common position.
-4. Start a canary rollout. Compare latency and correctness before expanding traffic.
-5. Keep the previous view current during the rollback window. Retire it only after the window closes.
-
-See [reliable event publishing](../03-reliable-event-publishing-path/README.md) and [schema compatibility](../../03-data-and-storage/09-schema-evolution-and-data-life-cycle/README.md) for the change pipeline.
-
-## Capacity and interview checklist
-
-Estimate primary write load, replica read load, storage and update amplification, and p95/p99 time from commit to query visibility. Check the hottest tenant and partition. Reserve capacity for bounded fallback and measure rebuild time under normal traffic.
-
-- [ ] Which query justifies the extra copy? Would an index suffice?
-- [ ] Which reads can tolerate lag, and which require a current authorization decision?
-- [ ] What happens if every replica fails at once?
-- [ ] Can the team reconstruct the view without trusting its existing contents?
-- [ ] What comparison detects wrong results even when replication is current?
+While you build, people go on searching in the old one. And all this works only because the database still has everything.

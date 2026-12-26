@@ -1,90 +1,76 @@
 # Choosing and Explaining Design Patterns
 
-A design pattern describes how components cooperate to solve a recurring problem. A [consumer group](../../04-Infrastructure-Components/07-event-streaming-platforms/README.md#consumer-groups-and-rebalancing) is a component feature. Committing an order and publishing a recoverable event to several consumers is a [design pattern](../03-reliable-event-publishing-path/README.md).
+A museum sells tickets on its website. After the payment, the visitor gets the ticket by email. The program does everything in one go:
 
-## Start with an invariant and a simpler alternative
+```text
+take the money → save the ticket → ask the email company to send it → show "thank you"
+```
 
-An invariant is a condition that must remain true even when a step fails. For example, once the API accepts a report request, a worker crash must not erase the only record of the work. Before introducing a queue, ask whether one worker could claim pending rows directly from the database.
+Normally, this takes one second. Last Saturday, the email company was slow and needed 30 seconds. The visitors looked at an empty page and thought that it had failed. 200 of them bought a second ticket.
 
-| Requirement | Try first | Signal to reconsider |
-|---|---|---|
-| Fast reads | Indexed query | Repeated reads saturate the database |
-| Reliable completion | Synchronous call | Execution exceeds the request deadline |
-| Safe migration | Pause writes and copy | Copy time exceeds permitted downtime |
-| Limited failure impact | Single regional deployment | One fault affects too many tenants |
+A **design pattern** is a known way to put parts together for a problem that comes up again and again. This stage has ten of them. But first: how do you choose one, and how do you talk about it?
 
-Use the signal to justify each new component. A second store, a broker or an orchestrator also adds state that someone must operate and recover.
+## Begin with the simple solution
 
-## State ownership and reconstruction
+Many people begin with the product: "I would use Kafka here." Then the interviewer asks "Why?", and it gets difficult.
 
-The owner is the service allowed to interpret and change a fact. Persistence alone does not make a copy authoritative.
+Go the other way. Say **what hurts**, with a number: "The visitor waits up to 30 seconds for an email that could also come later." Then try the simplest idea, and go on only if it is not enough:
 
-| State | Owner | Recovery source |
-|---|---|---|
-| Order | Order service | Authoritative database and recovery log |
-| Publication intent | Order service | Outbox committed with the order |
-| Delivery progress | Messaging system or consumer | Retained messages and checkpoints |
-| Search document | Projector | Catalog snapshot and committed changes |
-
-Ask who can correct an order, then who can rebuild a search document. A projector may rewrite a document without gaining authority to edit the catalog. A lost order usually cannot be reconstructed from search results.
-
-## API success versus end-to-end completion
-
-Suppose an API commits a report request and returns an operation ID. The caller knows the request is durable, not that a report exists. Completion requires a readable result with the correct tenant, inputs and version. Specify a time target, a status query and a recovery owner for the interval between those two promises.
-
-Trace three paths for each pattern:
-
-1. **Normal execution:** identify the input, stable ID, state changes, commit boundary and response. Follow any asynchronous work to its visible result.
-2. **Failure:** interrupt the flow between commits. Consider a lost response, partial fan-out, duplicate delivery or an older result arriving late. What can the caller tell?
-3. **Recovery:** name the component that retries, compensates, rebuilds or reconciles. Specify the checkpoint, idempotency rule, stopping condition and evidence of success.
-
-## Detecting and repairing partial results
-
-A failure window is the interval in which one action can commit without the next. A concrete example gives more information than a claim of eventual consistency.
-
-| Failure window | Detection | Recovery and verification |
-|---|---|---|
-| Commit succeeds, relay stops | Old pending outbox rows | Republish; compare view versions with source versions |
-| Worker commits, acknowledgment lost | Redelivery and retry counts | Reuse the result; verify a single business effect |
-| Cache invalidation lost | Stale response samples | Refresh or bypass; measure time until old values disappear |
-| Old writer resumes after cutover | Commits under a stale epoch | Fence it; reconcile both sides through the last commit |
-
-For an uncertain external outcome, look it up by the original business key. Retrying without knowing whether the first attempt committed can create a second effect.
-
-## Comparing benefits and costs
-
-- **Correctness:** which states may diverge, for how long, and which may never be stale?
-- **Latency:** what does the synchronous path cost? When do asynchronous results become visible?
-- **Throughput:** does the design move work from reads to writes? Which key becomes hot?
-- **Availability:** during failure, can the service return older data, offer a reduced result or safely fall back? When must it reject the request?
-- **Recovery:** how much spare capacity and retained history does repair need?
-- **Cost:** what extra storage, network traffic, compute and operational work does the design require?
-
-For example, cache-aside reduces database reads but introduces stale data and fallback spikes. Fan-out on write speeds up reads but multiplies writes and may build a backlog.
-
-## Building a one-page pattern card
-
-| Field | What to explain |
+| Idea | Is it enough? |
 |---|---|
-| Problem | The measured limit of the simpler approach |
-| Invariant | The business condition to protect |
-| Authority | Which state wins a conflict |
-| Flow | Request path and asynchronous work |
-| API success | What has committed at response time |
-| Failure windows | The most consequential interruptions |
-| Recovery | How to repair partial work and prove completion |
-| Trade-off | Benefits gained and costs accepted |
-| Exit | When to simplify or replace the pattern |
+| Wait at most 2 seconds for the email company | The page is fast. But if the company is slow, some visitors never get an email |
+| Show the ticket on the "thank you" page, too | A good idea. But many people close the page and look for the email later |
+| Save a note "email for ticket 88 is open" together with the ticket. A small program sends all open emails every few seconds | Yes |
 
-Use [core concepts](../../02-core-concepts/README.md) for guarantees, [data and storage](../../03-data-and-storage/README.md) for ownership, and [infrastructure components](../../04-Infrastructure-Components/README.md) for product contracts. Practice applying the card to a [case](../../06-case-design/README.md).
+The third idea needs one more table and one small program. It needs no Kafka and no new database.
 
-## Interview checklist
+Also say when you would think again: "If one program can no longer send all the emails, I will run several of them." This shows that you know the next step, and that you do not need it today.
 
-- [ ] Can I explain why a simpler design fails before drawing the solution?
-- [ ] Does every copy have an owner and a recovery plan?
-- [ ] Can the caller distinguish acceptance from completion?
-- [ ] Have I named a retry limit and a way to handle unknown outcomes?
-- [ ] Is the freshness limit separate from the permission-revocation deadline?
-- [ ] Can I demonstrate recovery rather than just describe a retry?
+## Follow one ticket
 
-[Design pattern index](../README.md)
+Now test your idea. Follow **one** ticket through it, three times.
+
+**First: all goes well.**
+
+1. Save order 88: "waiting for the payment".
+2. Take the money.
+3. In one transaction, save ticket 88 and the note "email open".
+4. Show "thank you", one second after the click.
+5. The small program sends the email and writes "sent".
+
+**Second: it stops halfway.** Put your finger between two steps and ask: what is left if the program stops *here*?
+
+**Third: somebody repairs it.** For each place, say who does it and how:
+
+| It stops | What is left | Who repairs it |
+|---|---|---|
+| Between 2 and 3 | The money is taken, but there is no ticket | Every five minutes, a program looks for orders that still wait, and asks the payment company |
+| Between 3 and 4 | The ticket exists, but the visitor does not know | The page asks again: "Is there a ticket for order 88?" |
+| Between 4 and 5 | The note is still open | The small program finds it in the next round |
+| In 5, after sending, before writing "sent" | The email is sent, but the note is open | Nobody. The visitor gets the email twice, and that is fine |
+
+Look at the first and the last line. Money without a ticket is bad, and two emails are not. You do not have to repair everything. You have to know **what must never happen**.
+
+## Say it in two minutes
+
+In an interview, you can put all this into a short talk:
+
+> "Today, the visitor waits for the email company. On Saturday, this took 30 seconds, and 200 people bought twice.
+>
+> A shorter timeout alone would lose emails. So I save the ticket and a note 'email open' in one transaction, and answer at once. A small program sends the open emails.
+>
+> The worst place to stop is after the payment and before the ticket. So I save the order first, and a program checks orders that wait too long. An email may be sent twice. I accept that.
+>
+> The price is one more table and one more program to watch. If one program cannot send all the emails, I will run more of them."
+
+It has five parts. You can use them for every pattern in this stage:
+
+| Part | Here |
+|---|---|
+| What hurts, with a number | 30 seconds, 200 double tickets |
+| Why the simplest idea is not enough | A short timeout loses emails |
+| The normal way, and when the user gets the answer | After the ticket and the note are saved |
+| The worst place to stop, and the repair | Between the payment and the ticket |
+| The price, and when you would change it | One more program. Later, several of them |
+
+Now try it with a [case](../../06-case-design/README.md) of your choice.

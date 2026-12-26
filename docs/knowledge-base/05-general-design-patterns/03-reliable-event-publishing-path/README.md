@@ -1,91 +1,72 @@
 # Reliable Event Publishing
 
-How do we publish an event even if the service crashes just after committing a business change? A **transactional outbox** stores the event in the same database transaction as the change. A background publisher, called a relay, forwards committed events to a broker.
+Somebody adopts Bruno, a dog from an animal shelter. The shelter's program saves "Bruno is adopted". Three other programs must hear about it: the website takes his photo down, the vet prepares his papers, and the bookkeeping expects a fee.
 
-## Why two independent writes are unsafe
-
-- **Commit first:** the service can crash before publishing. The order exists, but downstream systems never hear about it.
-- **Publish first:** the transaction can fail after a consumer acts on an order that never committed.
-
-Retries alone cannot close this gap. A timeout leaves the outcome unknown. The invariant is that every committed change requiring publication has a recoverable publication intent, and a rolled-back transaction creates neither the change nor its event.
+An [earlier lesson](../../02-core-concepts/05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md#transactional-outbox) shows why "save, then send a message" can lose the message, and why the **outbox** solves this. Now we follow Bruno's message all the way, and look at what you need around it.
 
 ## Commit, publish and consume
 
-| Participant | Responsibility | Persistent state |
+1. The **shelter's program** saves two things in one transaction: Bruno is "adopted", and event e7 is in the outbox table.
+2. The **relay**, a small program, reads e7 from the outbox and sends it. When the broker says "I have it", the relay marks e7 as sent.
+3. The **broker** works as [pub/sub](../../04-Infrastructure-Components/06-task-queues-and-pub-sub/README.md). It keeps one copy each for the website, the vet and the bookkeeping.
+4. The **vet's program** makes the papers and saves them with the number e7. Then it says "done".
+
+Now stop it at each place:
+
+| It stops | What is left | What happens then |
 |---|---|---|
-| Business service and database | Atomically commit the fact and publication intent | Business record and outbox row |
-| Relay | Find pending records and publish to the broker | Delivery status or change-log checkpoint |
-| Broker | Buffer, retain and deliver events | Messages and delivery state |
-| Consumer | Apply each logical effect once despite retries | Result, processed IDs or source versions |
-| Reconciler | Compare expected and actual outcomes | Audit and repair progress |
+| In 1 | Nothing. Bruno is not adopted, and there is no event | The employee clicks again |
+| Between 1 and 2 | e7 is in the outbox | After a restart, the relay sends it |
+| In 2, after sending, before marking | e7 still looks unsent | The relay sends it **again** |
+| In 4, after saving, before "done" | The broker does not know that it is done | The broker brings it **again** |
 
-### What each success means
+So the event is not lost, but it can come twice. That is why the vet's program saves the number e7 together with the papers. If e7 comes again, it finds the number and does nothing.
 
-1. **Commit:** validate the request, write the business change and outbox row, then commit. The API can confirm the change, not broker delivery or downstream visibility.
-2. **Publish:** read committed events, send them to the broker and wait for the required acknowledgment. Only then mark them sent or advance a recoverable checkpoint. A crash after acknowledgment but before recording progress causes a repeat send.
-3. **Consume:** apply the effect idempotently and commit the result before acknowledging the message or advancing the partition offset. Each subscription or group progresses independently.
-
-For example, commit post `p42` and outbox event `e7: PostCreated(p42)` together. The relay might publish `e7` twice. The feed consumer inserts each entry under a unique `(user_id, post_id)` key and treats an existing matching entry as success. A duplicate delivery still leaves one entry per reader.
+What does the employee know when the page says "saved"? That the adoption is saved. *Not* that the photo is gone. That takes a few seconds more.
 
 ## Event identity and relay design
 
-| Field | Purpose |
-|---|---|
-| `event_id` | Stable identity across retries, isolation and replay |
-| `aggregate_type`, `aggregate_id` | Identify the affected business object |
-| `event_type` | Describe the committed fact, such as `PostCreated` |
-| `source_version` | Detect stale updates or gaps |
-| `occurred_at` | Record business time, not delivery time |
-| `payload` or reference | Provide required fields or a stable versioned lookup |
-| `schema_version` | Select a compatible reader |
-| `tenant_id` | Enforce isolation and route work |
+This is Bruno's event:
 
-An ambiguous `EntityUpdated` event may force consumers to inspect internal producer tables. A reference to the current row also cannot reconstruct the exact earlier version unless history is available.
+```json
+{
+  "event_id": "e7",
+  "type": "DogAdopted",
+  "dog_id": "bruno-12",
+  "version": 4,
+  "time": "2026-03-14T10:05:00Z"
+}
+```
 
-### Polling versus change data capture
+Three things in it are worth a closer look:
 
-- **Polling:** start with indexed pending rows, bounded batches and recoverable claims. Account for polling delay, concurrent relays and cleanup.
-- **Change data capture (CDC):** read committed outbox changes from the transaction log. Track positions, schema compatibility, access and log retention. Resume from durable progress, not the latest observed position.
+- **`event_id`** stays the same when the event is sent again. Otherwise, nobody can see that it is a repeat.
+- **`type`** says what *happened*. "DogChanged" would be worse, because then each receiver has to find out what changed.
+- **`version`** says that this is the fourth change to Bruno. The next day, the family brings him back, and this is version 5, "DogReturned". If 5 arrives before 4, the website must not take the photo down. It already knows version 5, so it ignores version 4.
 
-Both approaches can duplicate publication. Preserve ordering where required by the aggregate. Remove outbox rows only after confirmed publication and the required audit and repair window. Compare the delivery contracts of [queues and pub/sub](../../04-Infrastructure-Components/06-task-queues-and-pub-sub/README.md) and [event streams](../../04-Infrastructure-Components/07-event-streaming-platforms/README.md).
+The name and address of the family are *not* in the event. Otherwise, three programs would have a copy. If the vet needs the address, the vet asks the shelter.
 
-## Idempotent consumer effects
+### How does the relay find new events?
 
-Prefer a business uniqueness constraint when one exists. Otherwise insert a processed-event record and apply the business change in **one target transaction**, applying the change only on the first insertion. A separate deduplication write can suppress unfinished work after a crash.
-
-For external actions, use a stable operation key and an outcome lookup. A local transaction cannot atomically send a payment or email. If replay is possible from a [dead-letter queue (DLQ)](../../04-Infrastructure-Components/06-task-queues-and-pub-sub/README.md#acknowledgment-and-redelivery), retain deduplication state through that window too. See [message idempotency and ordering](../../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md).
-
-## Failure windows and recovery
-
-| Interruption | Observable state | Recovery |
+| Way | Good | Not so good |
 |---|---|---|
-| Transaction rolls back | Neither change nor event exists | Retry with the same request key |
-| Commit succeeds but response is lost | Caller cannot tell whether the write succeeded | Look up the result by idempotency key |
-| Relay stops before publication | Pending rows age | Resume scanning or replay from the checkpoint |
-| Broker accepts before relay records progress | Duplicate publication possible | Republish under the original event ID |
-| Consumer crashes before local commit | No committed local result | Broker redelivers or consumer resumes from its offset |
-| Consumer commits before acknowledgment | Result exists on redelivery | Recognize the existing result and acknowledge |
-| Permanent format error | Repeated failures | Isolate, repair and replay at a bounded rate |
-| Consumer silently drops valid records | Lag may look normal | Reconcile with authoritative facts |
+| Look into the outbox every second | Simple | Up to a second late, and it asks the database all the time |
+| Read the change log of the database itself. This is **change data capture**, or CDC | Fast, and no extra queries | One more system that you must run |
 
-Assign an owner to alerts, repair and replay. A DLQ isolates failures; moving a record there is not business completion.
+Begin with the first. And delete old events that are sent, or the table grows for ever.
 
-## Reconciliation and capacity
+## Reconciliation: is anything missing?
 
-Compare expected IDs, counts and versions at a common processing boundary by tenant, time window or partition. Sample values and access decisions. Produce a discrepancy report before repairing with stable business IDs. Test replay for one tenant and check the impact on live traffic.
+The vet's program gets a small mistake: it reads events about cats, does nothing, and says "done".
 
-Estimate peak writes, events per write and bytes per event. Monitor pending count, oldest pending age, cleanup throughput, retries, duplicate rate, consumer lag and p95/p99 time from commit to visible results. Budget separate capacity for replay and backfill.
+Now look at the chain. The relay has sent everything. In the broker, nothing is waiting. There is no error. Every light is green, and 30 cats have no papers.
 
-## Applications and simpler alternatives
+No part of the chain can see this. You must **compare the two ends**. Every night, a program asks the shelter: "Which animals were adopted yesterday?" It asks the vet: "Which animals have new papers?" Then it compares the two lists, animal by animal. Comparing only the totals is not enough, because one missing cat and one double dog give the same total.
 
-Use this pattern for feed distribution, catalog indexing, order notifications and analytical event ingestion. A single local transaction suffices if it can update the fact and view together. A periodic scan may meet a relaxed freshness target. Low-value sampling may tolerate loss.
+The repair is easy: correct the program, and send the events of these 30 cats again, with their old numbers. The vet never saved these numbers, so now the papers are made. The website and the bookkeeping know the numbers and do nothing.
 
-If all results must exist before the response, reconsider the transaction boundary. If services must compensate earlier actions, use a [Saga](../06-saga-and-business-workflow/README.md). An outbox does not create a distributed transaction.
+During the day, watch one more thing: the **age of the oldest event that is not sent yet**. If it is ten minutes old, look at the relay first.
 
-## Interview checklist
+### When you do not need all this
 
-- [ ] Which fact and event commit together?
-- [ ] What does the API promise before the [asynchronous work](../../02-core-concepts/05-synchronous-asynchronous-and-event-driven-architecture/README.md) completes?
-- [ ] What happens when the relay or consumer crashes just before recording progress?
-- [ ] Do [retry and deduplication rules](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md) cover delayed DLQ replay?
-- [ ] Which check detects incorrect output even when lag is zero?
+If the papers are in the *same* database as the dogs, save both in one transaction. And if it is early enough to make the papers every night, a nightly program is much simpler.

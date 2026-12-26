@@ -1,90 +1,84 @@
 # Batch and Streaming Data Pipelines
 
-An order dashboard might promise that 99% of paid orders appear within five minutes. A daily settlement report may require every eligible payment before publication. The difference determines when the pipeline can declare its output ready, not just how quickly it reads events.
+A power company has a million smart meters. Every 15 minutes, each one sends how much power was used since the last time. That is about 1,100 values per second, or 96 million per day.
 
-## Choosing a processing model
+From these values, the company makes two things: a **bill** at the end of each month, and a **page** where people can see how much power they are using today.
 
-| Approach | Trigger and progress unit | Recovery | Cost | Typical latency |
-|---|---|---|---|---|
-| Batch | Schedule or complete file set | Rerun a partition or batch | Peak capacity and rescans | Hours to days |
-| Micro-batch | Short interval of input positions | Replay a small range | Scheduling and small files | Seconds to minutes |
-| Streaming | Continuous input, per-partition progress | Restore state and replay | Persistent workers and window state | Milliseconds to seconds, depending on the path |
+## How fresh must the result be?
 
-Start with a scheduled batch if it finishes within the freshness budget. Move to incremental processing when full scans no longer fit or retries cost too much. A minute-long micro-batch may satisfy the dashboard without a continuously running stream processor. For one business action with a completion status, use a [task](../04-long-running-task-submission-and-execution/README.md) instead.
+There are three ways to work through such data:
 
-See [online and analytical workloads](../../03-data-and-storage/07-online-data-and-analytical-data/README.md) for workload isolation and [event streaming](../../04-Infrastructure-Components/07-event-streaming-platforms/README.md) for replay limits.
+| | Batch | Small batches | Stream |
+|---|---|---|---|
+| How it works | Every night, take all values of the day | Every 5 minutes, take the new values | Take each value when it arrives |
+| The result is behind by | Up to a day | Some minutes | Seconds |
+| After a mistake | Run the night again | Run the last 5 minutes again | Bring back its saved state, then read on from there |
+| What you run | A job for an hour | A job every few minutes | A program that is always on |
 
-## Components and durable state
+**Take the slowest one that is still fresh enough.** It is the simplest.
 
-| Component | Responsibilities | Not responsible for |
+- The bill comes once a month, so a nightly batch is enough.
+- For the page, it is fine if a value shows up 5 minutes after it arrives, so take small batches.
+- Later, the company buys meters that send an alarm at once when they get too hot. People should be warned within 10 seconds. *This* needs a stream.
+
+"Then let us use the stream for everything" sounds modern. But a stream holds half-finished sums in its memory, must save them all the time, and is harder to repair. For a bill, it brings nothing.
+
+## Publishing a complete result
+
+The nightly job adds up 96 million values and writes one line for each of the million customers. After 600,000 lines, it crashes.
+
+If the job writes into the table that the customers see, 600,000 people now have the new sum, and the rest have the old one. Nobody can see which is which.
+
+So write beside it, and switch at the end:
+
+1. Write everything into a **new table**, for example `usage_2026_03_14_try_2`.
+2. **Check** it. Are there a million customers? Is the sum similar to yesterday's?
+3. **Switch.** The name "current" now points to `try_2`.
+
+The switch is one small change. Before it, everybody sees the old day. After it, everybody sees the new one. If the job crashes, or the check fails, nothing has happened yet. Throw the table away and start again.
+
+### Where do the small batches go on?
+
+The job for the page runs every 5 minutes. It has added the values up to number 6,000 and notes: "done up to 6,000". This note is called a **checkpoint**. Again, it can stop in the middle:
+
+| Order | It stops in between | Result |
 |---|---|---|
-| Source | Supply snapshots, files or committed changes | Publishing the report |
-| Ingestion | Retain inputs and record their boundaries | Defining business metrics |
-| Processor | Apply metric definitions, joins and transformations | Keeping the only progress record in memory |
-| Checkpoint store | Persist recoverable input positions and state references | Serving business results |
-| Sink | Store versioned output | Declaring a partial batch complete |
-| Publisher | Expose a verified version | Repairing missing inputs |
-| Reconciler | Compare source, progress and results | Replacing normal processing |
+| First the note, then the sums | The values are never added | Too low |
+| First the sums, then the note | After the restart, the same values are added again | Too high |
+| Both in **one transaction** | Both are there, or neither | Right |
 
-A dashboard is normally derived from authoritative payments. If the sink itself is an authoritative ledger, it needs a separate durable write and audit contract. Do not assume it can be discarded and rebuilt.
-
-## Processing and publishing a complete version
-
-1. Assign a run ID and pin the input range, code version, schema and metric definitions. For a payment total, specify whether refunds count and which date assigns a payment to a day.
-2. Process the range into a staging area identified by run, window and output version. Record durable progress only for recoverable work.
-3. Validate coverage, errors, key totals and business invariants. Account explicitly for filtered or quarantined records.
-4. Atomically switch a manifest or catalog pointer to the verified output. Preserve enough metadata to trace that version back to its inputs.
-
-| Milestone | What this guarantees |
-|---|---|
-| Ingestion accepted | The input is durably available under the retention contract. |
-| Computation finished | The processor produced results, not necessarily durable ones. |
-| Sink write committed | The specified output is durable, not necessarily complete. |
-| Checkpoint advanced | Recovery will resume from the recorded boundary. |
-| Version published | Readers can select the verified result. |
-
-## Checkpoint ordering and replay
-
-Suppose a worker processes offsets 100 through 109. The checkpoint stores the **next** offset to read.
-
-- **Checkpoint 110 first:** a crash before the sink write makes recovery skip those ten inputs. The result is missing output.
-- **Write output first:** a crash before checkpoint 110 causes replay. An unconditional increment can double the total.
-- **Commit together if possible:** atomically persist the corresponding output, processing state and position. Otherwise make output durable and replay-safe before advancing progress.
-
-Use a stable event ID for deduplication or replace a complete window by key and version. Recover staged but unpublished runs from durable metadata. A processor's exactly-once guarantee does not automatically cover an external database, email or payment API. See [idempotency and deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md).
+What if the sums and the note are in two different databases? Then save the sums first, but in a way that can be repeated. "Add 3 kWh to Ana's day" is bad, because the second time, it adds 3 again. "Ana, 10:00 to 10:15: 3 kWh" is good. If you write it twice, it is still 3.
 
 ## Event time, late data and revisions
 
-An order paid at 23:59 may arrive at 00:03. Decide whether the report groups by payment time or processing time, and state the time zone. A watermark estimates event-time progress; it does not prove that no earlier event will arrive.
+A meter in a cellar often has no signal. It measures a value at 23:50 on Monday, but the value arrives on Tuesday at 02:00. To which day does it belong?
 
-Define allowed lateness and a policy for records arriving after closure: publish a correction, store them for review or exclude them under an explicit rule. Deduplicate repeated events and quarantine invalid timestamps. Financial close requires a business cutoff and reconciliation, not just a watermark.
+To Monday. What counts is when it was **measured**, not when it arrived. The first is called **event time**.
 
-## Backfill without corrupting live results
+But a job that adds up Monday at 00:05 does not know this value yet. How long should it wait? Look at the data. At this company, it looks like this:
 
-Backfill can load history, repair a transformation or incorporate late data. Use a separate run ID, frozen inputs and an isolated output version. Rate-limit by partition to protect ingestion, broker and sink capacity.
+| After | Values that have arrived |
+|---|---:|
+| 5 minutes | 98% |
+| 3 hours | 99.9% |
+| 3 days | Nearly all |
 
-Compare coverage, sampled records and aggregates. Catch up with concurrent changes before switching readers, or use version checks so older calculations cannot overwrite newer results. If verification fails, keep the current version and resume from a durable boundary.
+There is no right number for everything. It depends on the result:
 
-## Failure recovery and verification
+| Result | How long to wait |
+|---|---|
+| The page | Not at all. Show what you have, and correct it when more arrives |
+| The sum of the day | Until 03:00 |
+| The bill | Until the 4th of the next month. What comes even later goes on the next bill as a correction |
 
-| Failure | Recovery | Evidence |
-|---|---|---|
-| Source unavailable | Preserve the planned range and resume later | No files or offsets skipped |
-| Processor crash | Restore state and replay from checkpoint | Replays leave totals unchanged |
-| Partial sink write | Rewrite failed partitions or stage a new version | No partial output visible |
-| Checkpoint store unavailable | Stop advancing progress; restore from durable state | Inputs match committed results |
-| Incompatible schema | Isolate records, fix the reader and replay | Every rejected record accounted for |
-| Growing backlog | Throttle backfill or add processing capacity | Oldest input age declines |
-| Incorrect transformation | Restore a known-good version and recompute | Affected windows reconcile |
+So **say beforehand what happens to late values**. Correcting is fine. Dropping them without telling anybody is not.
 
-A successful restart is not proof of recovery. Reconcile the input range, checkpoint, durable results and published version. Compare source and sink counts according to the transformation: a daily total should not have one output row per payment.
+(A stream has the same question. It uses a **watermark**. This is its guess: "I have probably seen everything up to 23:50." It is a guess, not a proof.)
 
-## Capacity and interview questions
+### Calculate a month again
 
-Estimate peak events and bytes per second, processing cost, window state, sink throughput, replay capacity and retention. Monitor end-to-end age, the hottest partition, errors, retries, quarantined inputs, checkpoint age and published version. Measure backfill's impact on live traffic.
+In April, somebody finds a mistake: in March, the night price was wrong. All of March must be calculated again.
 
-1. Which freshness target rules out a simpler processing model?
-2. What breaks if the worker crashes between the sink write and checkpoint?
-3. How do late records, duplicates and corrections affect a closed window?
-4. Which evidence establishes completeness before readers see the new version?
-5. Can a replay finish before the source discards its oldest required input?
+This works like the nightly job. Take the saved values of March, write into a new table, compare it with the old one, and switch. Let it run slowly, so that the daily jobs do not suffer.
+
+It is possible only because the company kept the **original values**. If it had kept only the sums, March could not be repaired.
