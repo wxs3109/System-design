@@ -1,126 +1,64 @@
 # DNS and Global Traffic Entry
 
-DNS and global traffic entry solve the question: which public entry point should a user contact on the first visit to a service?
+A travel site runs in Dublin. On a Tuesday at 10:00, the team moves it to new servers with a new address. They change one record, open the site, and see the new version. At 10:30, some customers still land on the old servers.
 
-An application can configure routing policies and health checks. What a client actually reaches also depends on cached answers and existing connections.
+Nobody made a mistake. To see why, look at how a browser finds a server.
 
-## DNS resolution and the client connection
+## From a name to an address
+
+A browser cannot connect to `trips.example`. It needs a number, an IP address such as `203.0.113.10`. **DNS** is the phone book that turns the name into the address:
 
 ```mermaid
 flowchart TD
-  C[Client] -. name lookup .-> R[Recursive resolver]
-  R -. on cache miss .-> D[Authoritative DNS]
-  D -. DNS answer .-> R
-  R -. address .-> C
-  C -->|application request| L[Regional load balancer]
+  B[Browser] -.->|1. Where is trips.example?| R[DNS server of the internet provider]
+  R -.->|2. Asks, if it does not know| A[DNS server of trips.example]
+  B -->|3. Connects to the address| S[Servers in Dublin]
 ```
 
-DNS returns “where to connect”; it does not proxy subsequent requests. After receiving an address, the client establishes a connection to the regional entry point, load balancer, or edge network.
+DNS only gives the address. The request itself does not go through it. So DNS cannot see whether the server is slow, and it cannot send a single request somewhere else.
 
-Some products select a region through DNS responses. Some expose an Anycast IP and let the network direct connections to a nearby entry point. Others combine both approaches. A design depends on their external contracts; it does not need to design their internal routing protocols.
+### Why a change takes time
 
-## Input, Output, and Success Semantics
+Asking every time would be slow, so everybody on the way remembers the answer. How long? The answer carries a number of seconds, the **TTL**. Here it is 3,600, one hour.
 
-| Item | Description |
+| Time | What happens |
 |---|---|
-| Input | Domain name, record type, resolver location, routing policy, and endpoint health |
-| Output | An IP address, another domain name, or no result; the response usually includes a TTL |
-| DNS success | The resolver obtained an answer permitted by the current policy |
-| Does not mean | The target is reachable, the application is healthy, the request will succeed, or traffic necessarily enters the nearest region |
+| 9:50 | A provider in Spain asks and remembers the *old* address for one hour |
+| 10:00 | The team changes the record |
+| 10:30 | A customer in Spain asks. The provider still gives the old address |
+| 10:50 | The hour is over. The provider asks again and gets the new address |
 
-Only the purposes of common records need to be understood: A and AAAA return IP addresses; CNAME points to another name; cloud vendors' Alias-like features can point an apex domain to a managed entry point, subject to product-specific restrictions.
+So make the TTL small *before* you change something. On Monday, set it to 60 seconds. On Tuesday, change the address. Most customers follow after about a minute. When all is well, set it back to an hour.
 
-## TTL Is a Cache Contract
+Why not always 60 seconds? A busy provider then asks 60 times as often, and if your DNS server is down for ten minutes, nearly all customers lose you. With one hour, most of them do not notice.
 
-TTL tells resolvers and clients how long an answer may be cached. Even with a TTL of 60 seconds, changing a record cannot promise that “all users will complete the switch within 60 seconds”:
+And even after the TTL, some stay behind. An open connection does not move, and some programs remember an address for too long. So **keep the old servers running** until nobody comes any more.
 
-- resolvers with cached data may continue using the old answer;
-- established TCP, TLS, or other long-lived connections do not migrate automatically when DNS changes;
-- applications, operating systems, and proxies may have their own caches and connection pools;
-- failover also includes health-detection, configuration-propagation, and client-reconnection time.
+## Global routing capabilities
 
-A shorter TTL generally lets new queries observe changes sooner, but increases authoritative queries and dependence on authoritative DNS availability. A longer TTL improves cache hits and resilience to brief failures, but leaves incorrect addresses in use longer.
+The site now has a second location in Virginia. Which customer goes where? DNS can give different answers to different people:
 
-## Global Routing Capabilities
-
-| Policy | Suitable for | Primary limitation |
-|---|---|---|
-| Weighted | Canaries, migrations, and proportional traffic splitting | Controls the proportion of DNS answers, not an exact proportion of every request |
-| Latency | Selecting a region with lower estimated network latency | Resolver location may differ from user location; a fast network does not imply a fast application |
-| Geo | Regional preferences and localization | Geolocation is imprecise; enforce authorization and residency separately |
-| Failover | Simple primary/standby entry points | Subject to probe and cache delay; does not prevent conflicting business writes |
-| Multi-value | Returning multiple healthy addresses | Client selection is not fully controllable and is not complete load balancing |
-
-With Anycast, multiple locations announce the same IP address and the network usually routes a connection to a reachable location with a nearby path. An application cannot rely on “always entering the geographically nearest data center,” nor assume that a path change will preserve an existing connection.
-
-The global entry point selects a region or edge entry point. Instance selection within a region belongs to [Load Balancers and Reverse Proxies](../02-load-balancers-and-reverse-proxies/README.md).
-
-## Health-Probe Contract
-
-When selecting a product, verify:
-
-- where probes originate and which protocol they use;
-- probe interval, timeout, failure threshold, and recovery threshold;
-- whether the probe checks only the entry process or a bounded path through critical dependencies;
-- how long a status change takes to propagate into actual routing;
-- whether the product returns the last known endpoint, a standby endpoint, or no answer when every endpoint is unhealthy.
-
-A probe that is too shallow can retain a region that cannot serve traffic. A probe with dependencies that are too deep can let a noncritical dependency failure trigger endpoint removal in every region. A health endpoint should answer, “Can this entry point safely accept requests?”
-
-## Configuration, Capacity, and Cost
-
-| Item | Why it matters |
+| Rule | Example |
 |---|---|
-| TTL and negative caching | How long successful or nonexistent answers remain cached |
-| Routing-rule priority | Combining policies can produce an unexpected default route or fallback |
-| Probe parameters | Overly aggressive probes can remove endpoints incorrectly; slow probes delay failover |
-| Record and policy quotas | Large numbers of tenant domains and ephemeral environments may reach limits |
-| Query and probe charges | Often billed separately from application traffic |
-| DNSSEC and change permissions | Incorrect keys, delegation, or permissions can make an entire domain unresolvable |
+| **By place** | Customers in Europe get Dublin |
+| **By speed** | Everybody gets the location with the shortest way |
+| **By share** | 5% get the new location, to test it |
+| **By health** | Everybody gets Dublin. If it is down, they get Virginia |
 
-Do not treat application QPS as DNS QPS. Resolutions are cached, and many users may share a recursive resolver.
+DNS decides once for each question, and many people may share the answer. So 5% of the *answers* go to the new location, and that may be 4% or 8% of the requests.
 
-## Failure Behavior
+There is another way, without different answers. Both locations announce the *same* address, and the network brings each customer to one that is near. This is called **anycast**. Many CDNs work like this. If a location fails, it stops announcing the address, and new connections go to the next one. Nobody needs to wait for a TTL.
 
-| Failure | What a caller may observe |
-|---|---|
-| Authoritative DNS is briefly unavailable | Users with cached answers continue; new resolutions or expired caches time out |
-| A record is deleted accidentally | New queries may report a missing name or record type; negative caching can delay recovery |
-| A regional entry point fails | Old entry points may still be returned until probes and answers update |
-| A Geo rule is wrong | Some regions receive no answer, enter the wrong region, or violate residency requirements |
-| An Anycast path changes | New connections enter another location; existing connections may be re-established |
+### How long does a switch take?
 
-DNS failures often appear as “only some users fail.” Troubleshooting must examine authoritative records, resolution results from multiple regions, TTLs, endpoint health, and actual connection targets together.
+Dublin goes down. A health check asks Dublin "are you well?" every 30 seconds and gives up after three bad answers. The TTL is 60 seconds.
 
-## Common Products and Selection
+| Step | Time |
+|---|---:|
+| Notice the failure: 3 × 30 s | 90 s |
+| Old answers run out | up to 60 s |
+| **Most customers are in Virginia** | **about 2.5 minutes** |
 
-| Product form | Examples | Verify first |
-|---|---|---|
-| Authoritative DNS | Route 53, Azure DNS, Google Cloud DNS, Cloudflare DNS | Record, DNSSEC, query, and change quotas |
-| DNS-based global traffic management | Route 53 Routing, Azure Traffic Manager | Routing, probes, and failover behavior under caching |
-| Proxy-based global entry | Azure Front Door, Google Cloud Load Balancing, Cloudflare | Anycast, TLS, L7 proxying, and origin capabilities |
+If you need it much faster, DNS is the wrong tool.
 
-Product capabilities change. Verify the current contract for the target geography, SKU, and protocol.
-
-## Remaining Application Responsibilities
-
-- The standby region must have the required data, keys, configuration, and capacity.
-- Define how existing connections, write requests, and background tasks behave during failover.
-- Change weights in stages and prepare a rollback.
-- Monitor actual resolution and end-to-end success rates, not just the DNS control plane.
-- Prevent misconfiguration and retain approvals, version history, and recovery paths.
-
-DNS can direct new connections to another entry point, but it cannot solve data replication or write conflicts. For the relevant principles, see [CAP and Consistency Models](../../02-core-concepts/03-cap-and-consistency-model/README.md) and [Fault Tolerance and Disaster Recovery](../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/README.md).
-
-## Small Case Study and Checklist
-
-Suppose there is one region in North America and one in Europe. North America can initially remain the default entry point, a small traffic weight can validate Europe, and then Geo routing can direct European users there. The design must state that TTLs and existing connections prevent an instantaneous switch, and confirm that the European region's data and capacity are ready.
-
-Before selection, answer:
-
-- Is a DNS policy needed, or a proxy-based Anycast entry point?
-- Is routing based on latency, location, weight, health, or compliance?
-- Is the TTL compatible with the actual failover target?
-- How does the product respond when every endpoint is unhealthy?
-- How do established connections reconnect?
-- How will actual results be validated from multiple regions?
+One more thing. DNS can send the customers to Virginia, but it does not bring their bookings there. If Virginia has no copy of the data, it opens an empty shop. That part is [replication and failover](../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/03-replication-failover-and-disaster-recovery.md).

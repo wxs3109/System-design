@@ -1,182 +1,83 @@
-# Service-to-Service Communication Infrastructure
+# Service-to-Service Communication
 
-Service-to-service calls require protocols, connection management, identity, and traffic policies. Applications can use HTTP/gRPC clients directly or centralize some common capabilities in proxies or a service mesh.
+A customer of an online shop clicks "buy". The order service must ask two others: "is it in stock?" and "take the money". In one program, this would be a simple function call. Now it goes through the network. It can be slow, it can fail, and sometimes you do not know what happened.
 
-This article discusses only the communication stack's contract, configuration, and failure behavior. For the principles behind deadlines, retries, circuit breakers, and overload protection, see [Core Concepts](../../02-core-concepts/README.md). For an example, see [resilient synchronous calls](../../05-general-design-patterns/08-resilient-synchronous-call-path/README.md).
+## First agree on the call
 
-## Define the Call Contract First
+Before you choose a product, write down what the call promises:
 
-| Item | Question to answer |
+| Question | For "take the money" |
 |---|---|
-| Protocol | HTTP/JSON, gRPC, streaming, or another protocol? |
-| Address | Is it resolved by DNS, a registry, a platform service, or a proxy? |
-| Identity | How do caller and service authenticate each other? |
-| Deadline | At what latest time must the entire call end? |
-| Size | What are the upper limits for requests, responses, and streams? |
-| Concurrency | What are the connection-pool, per-connection concurrency, and call limits? |
-| Success | Which status codes represent business success, rejection, or retryable failure? |
-| Version | How does the schema remain compatible with old and new callers? |
-| Observability | How are traces, metrics, and logs correlated with a call? |
+| What goes in? | Order number, amount, currency |
+| What comes out? | `paid`, or `refused` with a reason |
+| How long do I wait? | 2 seconds |
+| What if no answer comes? | **I do not know if it was paid.** Ask again with the same order number |
+| May I send it twice? | Yes, the order number makes it safe |
 
-A framework's ability to send a request does not mean the business contract has been defined.
+The fourth line is the one that people forget. "No answer" does not mean "not paid".
 
-## Comparing HTTP/JSON with gRPC
+### HTTP with JSON, or gRPC?
 
-| Dimension | HTTP/JSON API | gRPC |
+Two ways are common:
+
+| | HTTP with JSON | gRPC |
 |---|---|---|
-| Schema | Can be described with OpenAPI and is often looser at runtime | IDL generates strongly typed clients |
-| Readability | Text is easy to debug, with broad browser and external ecosystems | Binary transport usually requires tooling for inspection |
-| Call form | Request/response is most common, but streaming is also possible | Unary and multiple streaming modes |
-| Compatibility | Field and status-code conventions must be agreed upon | Field numbers and schema-evolution rules are important |
-| Typical use | Public APIs, browser access, and general integration | Strongly typed internal APIs, high-frequency calls, and streaming interfaces |
+| Looks like | Text that you can read | Small binary data, which needs a tool to read |
+| The form of the data | You agree on it, often in a document | It is in a file, and code is made from it |
+| Good for | Browsers, other companies | Many calls between your own services |
 
-This table does not imply a universal performance conclusion. Payload, TLS, proxies, serialization, and connection reuse all affect results. Start with client ecosystem, schema management, and call pattern, then validate using the actual workload.
+So "JSON to the outside, gRPC inside" is a common answer. But JSON inside is fine, too. It is seldom the reason why a system is slow.
 
-## A Connection Pool Is Also a Capacity Boundary
+With both, old and new versions run at the same time. So only *add* fields, and never change the meaning of an old one, as with [tables](../../03-data-and-storage/09-schema-evolution-and-data-life-cycle/README.md).
 
-Clients usually reuse connections. Examine:
+## A connection pool is also a capacity boundary
 
-- maximum connections per downstream service, instance, and process;
-- idle connections, maximum connection lifetime, and endpoint changes;
-- concurrent stream count under multiplexing;
-- whether requests queue in the client, proxy, or downstream service;
-- behavior when connections reset, are exhausted, or rebuild in a burst;
-- how long-lived connections drain during deployment, scale-in, and failover.
+To open a new connection for every call costs time. So a service keeps some open and uses them again. This is a **connection pool**.
 
-A pool that is too small causes queueing; one that is too large may overwhelm the downstream service or exhaust ports. Derive the configuration from instance count, per-instance concurrency, call duration, and downstream capacity.
+How many? A call to the stock service takes 20 ms, and here a connection does one call at a time. So it can do 1,000 ÷ 20 = 50 calls per second. One order machine needs 400 calls per second, so it needs 400 ÷ 50 = 8 connections. Take some more for bad moments, for example 12.
 
-## Where Proxies and Service Meshes Fit
+**Why not 200?** Because a pool also protects the other side. There are 30 order machines:
 
-Central proxies can provide:
+| Pool | All machines together | The stock service can do 500 at once |
+|---:|---:|---|
+| 12 | 360 | Fine |
+| 200 | 6,000 | If it gets slow, it is flooded and stops |
 
-- integration with service discovery and load balancing;
-- mutual Transport Layer Security (mTLS), where both peers verify each other's certificates to authenticate service identities, plus certificate rotation;
-- deadlines, connection pools, and controlled retry policies;
-- traffic splitting, canaries, mirroring, and fault injection;
-- call metrics and distributed-tracing context;
-- egress control and basic access policies.
+And one day the stock service *is* slow. A call takes 200 ms instead of 20. Now 12 connections can do only 60 calls per second, and 400 are needed. The others wait for a free connection. If they wait without a limit, all the threads of the order service wait as well, and soon it cannot even show the start page.
 
-In a service mesh, a control plane distributes routing and security rules. The proxies that apply them to live traffic form the data plane. A proxy running alongside each service instance is called a sidecar. It adds capabilities but also increases resource use and the complexity of configuration, upgrades, and troubleshooting.
+So a call also needs a limit for the *waiting*: "if no connection is free in 50 ms, give up". Then show the product without the stock number. More about this is in [bulkheads and circuit breakers](../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/02-bulkhead-circuit-breaker-and-graceful-degradation.md).
 
-## A Mesh Does Not Understand Business Success
+### One limit for the whole chain
 
-A proxy usually does not know:
+The customer waits at most 2 seconds. The order service has used 0.5 seconds and now calls the payment. It should say: "you have 1.5 seconds". If each service allowed itself 2 new seconds, the last one would still be working long after the customer has left. This is a [deadline](../../02-core-concepts/02-latency-throughput-and-tail-latency/03-latency-budget-deadline-and-critical-path.md).
 
-- whether a POST is safe to retry;
-- whether an external provider accepted a payment;
-- whether an empty response is a valid result or missing data;
-- whether the current user owns a business resource;
-- when compensation or reconciliation is complete.
+## Where proxies and service meshes fit
 
-Therefore, idempotency keys, business error classification, transaction boundaries, and reconciliation remain application concerns. Before a retry is configured centrally, the API owner must declare which operations are retryable and define the budget.
+The shop now has 60 services in four programming languages. Each needs the same things for its calls: encryption, a time limit, a second try, numbers for the dashboard. Writing this four times, and changing it in 60 services, is a lot of work.
 
-## A Deadline Must Propagate Through the Call Chain
+So put a small helper program next to each service, a **proxy**. The service talks only to its own proxy, and the proxies talk to each other:
 
-If the upstream caller has only a 500 ms budget, each downstream cannot use a one-second timeout. Clients, proxies, and service frameworks should propagate the remaining deadline and reserve budgets for connection setup, individual attempts, and retries.
+```mermaid
+flowchart LR
+  A[Order service] --> P1[Proxy]
+  P1 -->|encrypted| P2[Proxy]
+  P2 --> B[Payment service]
+  M[Central settings] -.-> P1
+  M -.-> P2
+```
 
-Verify:
+All the proxies together, with one place for their settings, are a **service mesh**. Istio and Linkerd are examples.
 
-- which layer sets the total deadline and which sets the per-attempt timeout;
-- whether cancellation stops unnecessary downstream work;
-- whether proxy retries overlap SDK retries;
-- whether the business operation may have succeeded after the timeout;
-- which idle and total limits apply to streaming and long polling.
+| A mesh can do | A mesh cannot know |
+|---|---|
+| Encrypt every call, and prove which *service* is calling | Whether this *user* may see the order |
+| Send 5% of the calls to a new version | Whether the new version gives right answers |
+| Try again after a failure | Whether trying again takes the money twice |
 
-For budgeting methods, see [Latency, Throughput, and Tail Latency](../../02-core-concepts/02-latency-throughput-and-tail-latency/README.md).
+It is not free. With 60 services on 5 machines each, you have 300 more programs that need memory and updates. And one wrong setting reaches all of them.
 
-## Scope of Traffic Policies
+**So when do you need it?** With five services in one language, a shared library is enough. Think of a mesh when there are many services, several languages, and a rule such as "every call must be encrypted".
 
-| Policy | Direct use | Primary risk |
-|---|---|---|
-| Traffic split | Route by proportion or version | A correct traffic proportion does not mean the business sample is unbiased |
-| Canary | Gradually send traffic to a new version | Schema and rollback compatibility remain application responsibilities |
-| Request mirroring | Copy traffic for validation | A mirrored request must not produce real side effects |
-| Outlier ejection | Temporarily remove an abnormal endpoint from the balancing pool | During general overload, it may further reduce capacity |
-| Connection draining | Stop accepting new requests during release or scale-in | Long-lived connections and streams need separate policies |
-| Egress policy | Restrict services from reaching external targets | Misconfiguration can cause widespread blocking |
+### Do not try again in three places
 
-Every policy should define matching conditions, scope, duration, and fallback.
-
-## Critical Capacity and Cost Factors
-
-- requests per second, concurrent requests, and call size;
-- service-instance, proxy, and connection counts;
-- CPU and memory overhead from TLS and proxies;
-- telemetry label cardinality and sampling rate;
-- streaming-connection duration and bandwidth;
-- control-plane object count, configuration-propagation time, and proxy-reload time;
-- cross-region and egress network charges.
-
-Small per-sidecar overhead becomes significant across many instances. Measure the actual deployment density and traffic.
-
-## Failure Behavior
-
-When a service call fails, distinguish a broken transport path from a rejected business operation. Check local proxies and shared policies before assuming that the destination is down.
-
-### Local Proxy Unavailable
-
-An application may lose access to every downstream service even when those services are healthy. Define proxy startup ordering, readiness, upgrades, and crash recovery.
-
-### Control Plane Unavailable
-
-Existing proxies can often continue forwarding with their last known configuration, but new endpoints, certificates, or routes may not take effect promptly. Verify configuration-cache duration and certificate-expiration risks.
-
-### Configuration Error
-
-A global retry, routing, or authorization rule can affect many services. Configuration needs validation, canary rollout, scope restrictions, auditing, and rapid rollback.
-
-### Telemetry Backend Slows Down
-
-The data plane should not block requests while exporting logs or traces. Verify buffering, sampling, dropping behavior, and resource caps.
-
-### Retry Amplification
-
-An SDK, sidecar, gateway, and load balancer may each retry, creating multiplicative amplification. Critical calls must identify one responsible layer and a total attempt budget.
-
-## Choosing between a client library and a service mesh
-
-Language SDKs, platform services, and a small number of shared libraries may suffice when:
-
-- there are few services and implementation languages;
-- the platform can provide mTLS and identity simply;
-- traffic-splitting and observability needs are limited;
-- the team cannot yet operate control-plane and proxy upgrades;
-- a mesh does not solve the current primary problem.
-
-Re-evaluate a mesh when consistent cross-language security policies, large-scale certificate rotation, complex traffic management, or uniform service identity becomes necessary.
-
-## Comparing RPC clients, proxies and meshes
-
-| Form | Representative implementations | Verify first |
-|---|---|---|
-| RPC/HTTP framework | gRPC, language HTTP clients | Deadlines, connection pooling, schemas, and error models |
-| General-purpose proxy | Envoy, HAProxy, NGINX | Protocols, routing, connections, observability, and deployment boundaries |
-| Service mesh | Istio, Linkerd, Consul Service Mesh | Data plane, identity, policies, upgrades, and resource cost |
-| Cloud-platform communication | Platform services and managed meshes | Regions, quotas, integration, and vendor boundaries |
-
-Specific guarantees come from the documentation for the selected version and deployment mode.
-
-## Case Study: Synchronous Order Query
-
-An order service queries inventory and payment status:
-
-- the API contract defines stable IDs, error codes, and the remaining deadline;
-- client connection pools limit concurrency to avoid downstream overload;
-- the mesh provides mTLS, endpoint routing, and tracing;
-- only read requests declared safe receive controlled retries;
-- if the payment status query times out, report an unknown status. A missing response is not evidence that payment failed.
-
-Communication infrastructure is responsible for transport and common policies. The service contract still defines business outcomes.
-
-## Checklist
-
-- [ ] Defined protocol, schema, error codes, deadline, and size limits.
-- [ ] Derived connection-pool and concurrency limits from total instance count and downstream capacity.
-- [ ] Avoided stacking SDK, proxy, and gateway retries.
-- [ ] Did not mistake mTLS identity for business authorization.
-- [ ] Defined control-plane, data-plane, and telemetry failure behavior.
-- [ ] Included scope, canarying, audit, and fallback in traffic policies.
-- [ ] Kept business idempotency, success decisions, and reconciliation in the application.
-- [ ] Established a clear need and affordable operating cost before introducing a mesh.
-
-[Back to this chapter's contents](../README.md)
+The library tries 3 times, the proxy tries 3 times for each of these, and the gateway does the same. One click becomes 3 × 3 × 3 = 27 calls, just when the payment service has a bad day. Choose **one** place that tries again.

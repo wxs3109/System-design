@@ -1,148 +1,79 @@
 # Load Balancers and Reverse Proxies
 
-A load balancer selects a target from healthy backends. A reverse proxy accepts connections on behalf of backends and may perform TLS termination, HTTP routing, and connection management.
+A site for school timetables runs on one server. On the first day of school, one server is not enough, so the team starts four. But the browser knows only one address. Who decides which of the four gets a request?
 
-This article studies only the usage contract of off-the-shelf components. It discusses where scheduling algorithms apply without covering their implementation. For the complete design of a load balancer, see the [case study](../../06-case-design/01-common-basic-system/01-load-balancer/README.md).
+A **load balancer**. All requests come to it, and it hands each one to a server. The browser never sees the four servers.
 
-## Position and Boundaries
+It brings three things. You can add servers when there is more to do. If one breaks, the others go on. And you can update the servers one after another, while the site stays open.
 
-```mermaid
-flowchart TD
-  C[Client] -->|connect| L[Public load balancer]
-  L -->|forward| G[Gateway or web service]
-  G -->|internal request| I[Internal load balancer]
-  I -->|select one| A[Instance A]
-  I -->|or| B[Instance B]
-```
-
-- An external load balancer accepts entry traffic from the public Internet or an enterprise network.
-- An internal load balancer provides a stable entry point for service-to-service calls.
-- Global region selection belongs to [DNS and Global Traffic Entry](../01-dns-and-global-traffic-entry/README.md).
-- API-level authentication, quotas, and version policies belong to the [API Gateway](../03-api-gateway/README.md).
+A program that takes requests in front of other servers and passes them on is called a **reverse proxy**. A load balancer that reads HTTP is one.
 
 ## L4 and L7
 
-| Type | Visible information | Common capabilities | Suitable for |
-|---|---|---|---|
-| L4 | IP, port, and TCP/UDP connection | Connection forwarding and source-address handling | Non-HTTP protocols, high connection throughput, and end-to-end TLS |
-| L7 | Host, path, method, and headers | Content routing, TLS termination, and HTTP observability | Web, REST, and gRPC |
+How much of the request does it look at? There are two kinds:
 
-L7 enables richer routing, but the proxy must understand the protocol, consumes more resources, and becomes part of TLS and HTTP semantics. Product support for HTTP/2, HTTP/3, gRPC, WebSocket, and UDP must be verified separately.
-
-## Input, Output, and Success Semantics
-
-| Item | Description |
-|---|---|
-| Input | Connection or request, listener, routing rules, and a set of healthy backends |
-| Output | Delivers the connection or request to one backend and returns the response |
-| Successful forwarding | Selects a backend and completes the proxy operation defined by the component contract |
-| Does not mean | Business success, durable data, or a response satisfying user semantics |
-
-An L7 proxy should distinguish among no matching route, no healthy backend, a connection timeout, and a backend business error.
-
-## Backend Selection
-
-| Method | Suitable for | Considerations |
+| | **L4** | **L7** |
 |---|---|---|
-| Round robin | Instances with similar capacity and requests with similar cost | Large differences in request cost cause imbalance |
-| Weighted | Heterogeneous instances, canaries, and migrations | Weights are expected proportions, not exact proportions |
-| Least connections | Workloads with significantly different connection durations | The amount of work per connection may still differ |
-| Hash | Cache affinity or bounded session affinity | Instance changes remap keys, and popular keys remain hot spots |
+| Sees | IP address and port, but not the content | The whole HTTP request: host, path, headers |
+| Can do | "This connection goes to server 3" | "`/api` goes to these servers, `/images` to those" |
+| Good for | Things that are not HTTP, such as a database or a game | Websites and APIs |
 
-Round robin only equalises the *number* of requests. Suppose one request in ten takes 2 s and the others 20 ms. An instance that happens to receive several slow ones falls behind but keeps getting its turn. Selecting the instance with the fewest **requests in progress** avoids this.
+The names come from the layers of the network: TCP and UDP are on layer 4, and HTTP is on layer 7.
 
-Counting connections is not the same. One HTTP/2 connection carries many requests at once, so an instance with 2 connections can be busier than one with 20. For HTTP/2 and gRPC, count requests in progress, not connections.
+For a website, take L7. To read the request, it must open the encryption (TLS). So it holds the certificate, and there is only one place where you must renew it. The way from it to the servers can be encrypted again.
 
-Business correctness must not depend on “always selecting the same instance.”
+And if the load balancer itself breaks? A cloud provider runs it on several machines, so you do not see this. If you run your own, you need at least two.
 
-## Health Checks and Connection Draining
+### Do not keep things in one server
 
-At minimum, verify:
+Ana signs in, and server 2 remembers it in its own memory. Her next request goes to server 4, and server 4 does not know her.
 
-- probe protocol, path, interval, timeout, and thresholds;
-- when a new instance joins and whether it uses slow start;
-- when an unhealthy instance stops accepting new traffic;
-- whether existing connections close immediately or wait for connection draining;
-- what is returned when all backends are unhealthy;
-- how long control-plane updates take to reach every data plane.
+You can tell the load balancer to send Ana always to server 2. This is called a **sticky session**. But when server 2 restarts, Ana is signed out. It is better to keep the sign-in [where all servers can read it](../../02-core-concepts/04-stateless-and-stateful-service/02-stateless-scaling-and-session-external.md). Then every server can take every request.
 
-### Choosing the failure threshold
+## Backend selection
 
-Remove an instance only after several failed probes in a row, and add it back after several successes. With a probe every 5 s and a threshold of 3, a broken instance can receive traffic for about 15 s, plus the probe timeout.
+Which server gets the next request? The simplest rule is **round robin**: 1, 2, 3, 4, and again 1.
 
-- A threshold that is **too low** removes healthy instances after one lost packet or a short pause. The others then get more traffic and may fail too.
-- A threshold that is **too high** keeps sending users to a broken instance.
+This is fair if all requests are alike. But on our site, most requests take 20 ms, and "print the timetable of the whole school" takes 2 seconds, a hundred times as long. Server 2 happens to get three of these. It is now busy for seconds, but round robin still gives it every fourth request.
 
-Measure both sides: how often a healthy instance was removed, and how long a broken one was still selected. After recovery, raise its share of traffic step by step, because its caches and connection pools are cold.
+A better rule is **fewest requests in progress**:
 
-Readiness means that an instance can safely accept new requests; it is not the same as the process still being alive. Endpoint removal by the load balancer cannot undo a write already in progress. For safe retries, see [Idempotency, Retries, and Deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md).
+| Server | In progress now | Round robin says | Fewest in progress says |
+|---|---:|---|---|
+| 1 | 2 | | |
+| 2 | 9 | **Next** | |
+| 3 | 3 | | |
+| 4 | 1 | | **Next** |
 
-## TLS, Identity, and Long-Lived Connections
+A slow server collects open requests, so it automatically gets less work.
 
-| TLS approach | Benefit | Cost |
-|---|---|---|
-| Terminate at the load balancer | Centralizes certificates and encryption and enables L7 routing | The path to the backend must be protected separately |
-| Passthrough | Preserves end-to-end TLS to the backend | Usually exposes only a smaller set of L4/SNI capabilities |
-| Terminate and re-encrypt | Combines L7 capabilities with internal encryption | Two certificate segments and additional performance cost |
+Two more rules you will meet. With **weights**, a server of double size gets double the share. A new version can get 5% this way. And with a **hash** of the user ID, the same user comes to the same server as long as the servers do not change. This helps if that server has the user's data in its memory.
 
-When a proxy forwards the original IP, protocol, and host, the application may trust only fields written by a controlled proxy. The boundary must remove client-forged values before writing canonical headers.
+For a design interview, "round robin, or fewest in progress if the requests are very different" is a good answer.
 
-A WebSocket connection or an active gRPC stream stays on its selected backend. An L7 proxy may still route new streams independently. Scaling out does not migrate old connections. A deployment should stop accepting new connections before connection draining. Allow enough idle time for the heartbeat interval and network delays, and clients must reconnect with backoff.
+## Health checks and connection draining
 
-## Boundaries of Sticky Sessions
+Server 3 crashes. How does the load balancer know? It asks every server again and again: `GET /health`. If the answer is bad several times in a row, the server gets no more requests. When it is well again, it comes back.
 
-A sticky session makes the same client tend toward the same instance and can improve in-process cache hits, but it cannot be the sole guarantee for critical state. Instance restarts, scaling, and failure-triggered endpoint removal all change the target.
+How many times? With a question every 5 seconds:
 
-Critical state should be externalized and recoverable, or the system should explicitly accept reauthentication. See [Stateless and Stateful Services](../../02-core-concepts/04-stateless-and-stateful-service/README.md) for the concepts.
-
-## Capacity, Configuration, and Cost
-
-| Metric | Impact |
+| Remove after | What happens |
 |---|---|
-| Concurrent connections | Connection tables and memory |
-| New connections per second | Accept operations, TLS, and source-port resources |
-| Request count | HTTP parsing, routing, and logging |
-| Throughput | Bandwidth, buffering, and charges |
-| TLS handshake rate | CPU and cryptographic capacity |
-| Rule and target counts | Control-plane quotas and matching cost |
+| 1 bad answer | One short pause is enough, and a healthy server is out. The other three get its work |
+| **3 bad answers** | A broken server still gets requests for about 15 seconds |
+| 20 bad answers | A broken server gets requests for more than a minute and a half |
 
-Also verify cross-availability-zone charges, static IP support, idle timeout, header and body limits, log charges, health-check quotas, and capacity pre-warming before scale-up.
+Two or three is usual.
 
-## Failure and Overload Behavior
+What should `/health` test? "I am running and can take requests." Do not let it also ask the weather service. If the weather service is down, all four servers would say "I am ill", and the whole site would be gone, just because of the weather.
 
-| Situation | What a caller may observe |
-|---|---|
-| No healthy backend | A fast 5xx, connection refusal, or timeout |
-| Backends slow down | Queueing, proxy timeouts, or connection-pool exhaustion |
-| Load balancer reaches a quota | New connection failures, packet loss, or rising latency |
-| Routing error | A 404, traffic sent to the wrong service, or failures on some paths |
-| Instance goes offline immediately | In-progress connections are interrupted |
+### Updating without lost requests
 
-Retries at multiple proxy layers amplify traffic. Consider a bounded retry only when both the request and the failure type make it safe, and include it in the end-to-end budget.
+To update server 1, do not simply stop it. Some requests are still running there. So:
 
-## Common Products and Selection
+1. Server 1 says "give me nothing new".
+2. The load balancer sends new requests to the others. The old ones finish. This is called **draining**.
+3. After 30 seconds, at the latest, server 1 stops and gets the new version.
+4. When `/health` is good, it comes back. Then server 2 is next.
 
-| Form | Examples | Selection focus |
-|---|---|---|
-| Managed L4 | AWS NLB, Azure Load Balancer, Google Cloud passthrough LB | TCP/UDP, connection throughput, and static entry points |
-| Managed L7 | AWS ALB, Azure Application Gateway, Google Cloud Application LB | HTTP routing, TLS, and managed scaling |
-| Self-hosted proxy | NGINX, HAProxy, Envoy | Flexible configuration; the team owns capacity, upgrades, and high availability |
-| Kubernetes entry point | A concrete Gateway API or Ingress implementation | The contract depends on the controller and cloud implementation |
-
-A product name does not replace validation of limits for the target protocol, geography, SKU, and deployment mode.
-
-## Application Responsibilities and a Small Case Study
-
-The application must still provide a bounded-cost health-check endpoint, set deadlines, reject new traffic before connection draining on shutdown, avoid relying on sticky sessions for unique state, protect trusted headers, and monitor routes, backends, errors, latency, and connections.
-
-For example, consider 20 stateless HTTP instances in one region with a small number of WebSocket connections. An L7 load balancer can terminate TLS and use default balancing for regular requests. During a deployment, mark each instance Not Ready before waiting for connection draining. Use longer draining and idle timeouts for WebSockets, and make clients responsible for reconnecting.
-
-Before selection, answer:
-
-- Is L4 or L7 required?
-- Is this a global, regional, or service-internal entry point?
-- How are “healthy” and “safe to accept traffic” defined?
-- Where does TLS terminate?
-- Are there long-lived connections and connection draining?
-- What are the peak connection count, CPS, QPS, bandwidth, and handshake rate?
-- What does the client observe when there are no healthy backends or the load balancer is overloaded?
+A chat connection can stay open for hours, so it will not finish in 30 seconds. The server closes it, and the app must [connect again by itself](../../02-core-concepts/04-stateless-and-stateful-service/03-long-connection-sticky-routing-and-connection-draining.md).
