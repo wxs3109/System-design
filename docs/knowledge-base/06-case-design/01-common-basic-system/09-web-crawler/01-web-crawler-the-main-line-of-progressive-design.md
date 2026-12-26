@@ -1,6 +1,6 @@
 # Web Crawler: progressive design
 
-Each step: pressure or failure → why the current solution fails → minimum new mechanism → guarantee → cost and boundary. Numbers come from the [README](README.md#3-non-functional-assumptions).
+Each step: pressure or failure → why the current solution fails → minimum new mechanism → guarantee → cost and boundary. Numbers come from the [README](README.md).
 
 ## 1. Requirements and the contract
 
@@ -172,7 +172,7 @@ Duplicate content lowers the priority of its URLs and suppresses `PageFetched` e
 - **Malicious responses:** byte caps, decompression caps, parser sandbox and timeouts.
 - **SSRF:** resolve DNS ourselves and refuse private, loopback, link-local and metadata-service addresses, including after redirects.
 
-The [per-host and per-pattern budget](README.md#6-core-invariants) means a trap wastes at most its budget, not the frontier.
+The [per-host and per-pattern budget](README.md) means a trap wastes at most its budget, not the frontier.
 
 ## 9. Pressure: fixed budget vs a changing web
 

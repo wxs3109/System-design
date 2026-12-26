@@ -13,7 +13,7 @@ Four systems, the same three questions: what is the key, what does it make easy,
 
 People open their feed far more often than they post. So the read must be cheap: all entries of one viewer are on one shard, already sorted, and the next page comes from there as well.
 
-The write pays for it. A post from somebody with 300 followers becomes 300 entries on many shards. A queue does that in the background. For a singer with 30 million followers, it would be 30 million writes for one photo. So do not write them. Add the singer's newest posts when somebody *opens* the feed. See [News Feed sharding](../../06-case-design/02-specific-application-system/03-news-feed/07-sharding-extension-news-feed/README.md#what-this-version-adds).
+The write pays for it. A post from somebody with 300 followers becomes 300 entries on many shards. A queue does that in the background. For a singer with 30 million followers, it would be 30 million writes for one photo. So do not write them. Add the singer's newest posts when somebody *opens* the feed. See [News Feed sharding](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#what-may-be-lost-and-the-whole-picture).
 
 ## Chat: ordering in large conversations
 

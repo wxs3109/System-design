@@ -21,7 +21,7 @@ flowchart LR
 
 If a worker crashes now, only its current batch is repeated. That does no harm: a unique key on `(user_id, post_id)` keeps each post in each feed once.
 
-Then measure the time from "saved" until 99% of the feeds have the post. See [Asynchronous Index Version](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/README.md), [Write-time Distribution Version](../../06-case-design/02-specific-application-system/03-news-feed/05-fan-out-on-write-news-feed/README.md) and why a feed entry [stores the follow ID](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/04-home-page-reading-and-feeditem.md#why-store-the-follow-id).
+Then measure the time from "saved" until 99% of the feeds have the post. See the News Feed case: [prepare the lists in advance](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#prepare-the-list-before-ben-asks), and [check again when reading](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#deleted-not-followed-any-more-and-just-followed).
 
 ## Payment: defer receipts, not confirmation
 

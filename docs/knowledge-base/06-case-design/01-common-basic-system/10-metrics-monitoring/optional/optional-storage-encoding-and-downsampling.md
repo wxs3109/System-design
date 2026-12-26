@@ -28,7 +28,7 @@ Immutability makes caching, replication to object storage and compaction simple:
 1. **Vertical**: merge the three replica blocks of the same 2 h range, deduplicate identical samples.
 2. **Horizontal**: merge adjacent blocks into larger ranges (for example 2 h → 12 h → 24 h) to reduce the number of index lookups per query.
 3. **Downsample**: after ~2 days, write a 5-minute resolution block.
-4. **Retention**: delete raw blocks older than 15 days only after their rollup block exists ([invariant 5](../README.md#5-core-invariants)); delete rollups older than 13 months.
+4. **Retention**: delete raw blocks older than 15 days only after their rollup block exists ([invariant 5](../README.md)); delete rollups older than 13 months.
 
 ## 4. Correct rollups
 

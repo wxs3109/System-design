@@ -33,7 +33,7 @@ A distributed system does not have a perfect clock that all machines can see ins
 
 ## Case mapping
 
-- [News Feed home page read](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/04-home-page-reading-and-feeditem.md#why-keep-two-timestamps): stable ordering by `(rank_time, post_id)`.
-- [News Feed Write Reliability](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/09-write-reliability.md): redelivery, lag and idempotent consumption.
+- [News Feed home page read](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#the-next-page): stable ordering by `(rank_time, post_id)`.
+- [News Feed Write Reliability](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#prepare-the-list-before-ben-asks): redelivery, lag and idempotent consumption.
 - [Multi-tenant Platform Operation](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/08-from-item-to-operation-define-how-to-become-a-run.md#one-operation-multiple-attempts): one operation, multiple attempts and fencing tokens.
 - [Short Link System](../../06-case-design/02-specific-application-system/01-url-shortener/README.md): Collision, enumeration and sharding trade-offs with short IDs.

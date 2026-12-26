@@ -1,39 +1,17 @@
 # File Sync: Case Review
 
-## Design question
+The short answer to the [practice](02-file-sync-review-and-practice.md).
 
-How can a device resume a large upload without losing an offline edit on another device?
-
-[Scope](README.md) · [Worked design](01-file-sync-progressive-design-mainline.md) · [Practice](02-file-sync-review-and-practice.md)
-
-## Core content
-
-- Separation of metadata and content; commit after blocks.
-- Content-addressed blocks, resumable direct upload, dedup scope and its privacy limit.
-- Per-namespace journal, cursor, long-poll hint.
-- CAS on base revision and conflict copies; delete-versus-edit rule.
-- Sharding by namespace, hot shared folders.
-- ACL fail-closed, revocation boundary, trash, versions, conservative block GC.
-
-## Moved out
-
-- Content-defined chunking and GC mechanics → [optional chunking](optional/optional-chunking-dedup-and-block-gc.md).
-- Client three-tree reconciliation → [optional client sync engine](optional/optional-client-sync-engine.md).
-- Co-editing, E2EE, multi-region writes, LAN sync, compliance → [Parking Lot](PARKING-LOT.md).
-
-## Numbers to keep consistent
-
-| Number | Value |
+| Question | Answer |
 |---|---|
-| Users | 500M registered, 100M DAU, 2.5 devices each |
-| Commits | 2B/day, ~23k/s avg, ~70k/s peak |
-| Upload | ~2 PB/day ≈ 23 GB/s |
-| Stored | ~1 EB logical |
-| Metadata | ~300B file rows, ~360B with 30 days of versions ≈ 36 TB before inactive users, indexes and logs |
-| Connections | ~100M concurrent, ~1,000 notification nodes |
-| Block size | 4 MB fixed (basic); CDC average ~4 MB in optional |
-| Retention | Trash and versions 30 days; journal 90 days; signed URL ≤ 15 min |
+| Where? | Content in object storage, facts in a database |
+| Order? | First the content, then the new version |
+| Broken upload? | Pieces of 4 MB. Only the missing ones are sent |
+| Small change? | Only pieces with a new fingerprint |
+| What is new? | A diary for each folder. The device asks "after 117?" |
+| Within 15 seconds? | An open connection and a short bell. If it gets lost, the device asks by itself after some minutes |
+| Two changes? | "Based on version 7." The first gets 8, the second becomes a copy |
+| Stop sharing? | The database is asked each time. Signed addresses live for 50 seconds. What he has, he has |
+| Deleted? | Pieces stay for 30 days, and longer if another file uses them |
 
-## Known uncertainties
-
-Dedup savings depend heavily on the user population; the 20–30% figure is a planning guess. Per-shard commit ceilings depend on the database chosen.
+If you missed one, read its page in [the design](01-file-sync-progressive-design-mainline.md) again. Three days later, draw everything from memory.

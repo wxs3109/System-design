@@ -41,4 +41,4 @@ Start with an action and the invariant or SLO it must protect. Estimate the load
 | How do the components work together? | [General design patterns](../05-general-design-patterns/README.md) |
 | How does the design change under real constraints? | [Case Design](../06-case-design/README.md) |
 
-For example, a conditional seat update prevents overselling. The [ticket booking case](../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#5-pressure-concurrent-buyers-on-the-same-seat) adds workload estimates, admission limits and payment recovery around that invariant.
+For example, a conditional seat update prevents overselling. The [ticket booking case](../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#two-people-one-seat) adds workload estimates, admission limits and payment recovery around that invariant.

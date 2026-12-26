@@ -1,28 +1,11 @@
 # Notification System: Parking Lot
 
-Not required to complete this case. Reopen only with a real signal.
+Questions that an interviewer may ask at the end. A short answer is enough.
 
-## 1. Multi-region active-active
+**"The app should also have a list with all messages."** Save them for each user, with "read" or "not read". This list can be the safest way of all: even if every push fails, Mia sees the message when she opens the app.
 
-Reopen when: a regional outage must not stop `critical` delivery, or data residency requires in-region processing.
-Questions: where is a request accepted; how preference changes replicate (60 s across regions?); how dedup works when a request may be accepted twice in two regions.
+**"Messages in many languages?"** The team sends the name of the template and the values, not the text. We take the template in Mia's language. If there is none, we take English.
 
-## 2. Full in-app inbox
+**"How many people opened the mail?"** We cannot know exactly, because many mail programs load or hide pictures by themselves. Count the clicks on a link in the mail instead. This is another question, but one with a clear answer: did the mail bring people to the shop?
 
-Reopen when: the product needs read state, threads and cross-device sync. This becomes a per-user feed store, closer to the news feed case than to delivery.
-
-## 3. Campaign product
-
-Reopen when: marketers author campaigns, A/B test and target segments here. Audience building and experimentation are separate systems.
-
-## 4. Send-time optimization and ranking
-
-Reopen when: engagement goals justify per-user models choosing channel and time. It changes scheduling, not delivery invariants.
-
-## 5. Own SMTP and carrier connectivity
-
-Reopen when: provider cost or deliverability requires it. Brings IP reputation, warm-up, DKIM/SPF/DMARC operations and carrier contracts.
-
-## 6. Reopening rules
-
-Enter the main line only if the topic changes architecture, invariants, dominant capacity, failure semantics or the caller contract, and has its own completion criteria.
+**"Three order messages in one minute?"** Wait two minutes and make one message out of them: "3 news about your orders". Ask first if order messages may be two minutes late. Login codes may never wait.

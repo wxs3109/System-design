@@ -49,7 +49,7 @@ Start from what the user would complain about:
 | "It's slow." | p99 latency | 99% of requests finish within 500 ms |
 | "It's out of date." | Freshness | 99% of new feed entries appear within ten seconds |
 
-A feed can be successful and fast but still out of date, so it needs all three. See the [News Feed targets](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/02-capacity-estimation-and-slo.md#slos-and-consistency-goals).
+A feed can be successful and fast but still out of date, so it needs all three. See the [News Feed targets](../../06-case-design/02-specific-application-system/03-news-feed/README.md).
 
 ### When is another nine worth the cost?
 
@@ -75,7 +75,7 @@ The service crashes just before sending the message. Alice sees her post; her fo
 | A task runs twice | Keep one entry per follower and post (**idempotency**) |
 | A bug skips some followers and reports success | Regularly compare the feeds with the authoritative posts (**reconciliation**) |
 
-Retry handles known failures. Reconciliation detects silent omissions. See [News Feed: Write Reliability](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/09-write-reliability.md).
+Retry handles known failures. Reconciliation detects silent omissions. See [News Feed: Write Reliability](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#prepare-the-list-before-ben-asks).
 
 For now, remember which problem each mechanism solves. How they work comes later, in [Reliable Delivery](../05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md).
 

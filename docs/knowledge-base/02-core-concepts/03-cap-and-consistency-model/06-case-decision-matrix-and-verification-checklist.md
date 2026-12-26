@@ -46,7 +46,7 @@ Two regions can sell at the same time if each has its *own* seats, for example r
 
 ## News Feed visibility
 
-The post and its delivery task are saved together. The author reads her own profile with a minimum version. Followers get the post in the background, 99% of ordinary entries within ten seconds. Each feed entry is unique, so a repeated task does no harm. Each read checks whether the post was deleted. The [first lesson](01-first-define-the-object-and-scope-of-consistency.md#news-feed-visibility-and-deletion) shows the timeline. Compare [write reliability](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/09-write-reliability.md) and [caching and invalidation](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/11-caching-and-invalidation.md).
+The post and its delivery task are saved together. The author reads her own profile with a minimum version. Followers get the post in the background, 99% of ordinary entries within ten seconds. Each feed entry is unique, so a repeated task does no harm. Each read checks whether the post was deleted. The [first lesson](01-first-define-the-object-and-scope-of-consistency.md#news-feed-visibility-and-deletion) shows the timeline. Compare [write reliability](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#prepare-the-list-before-ben-asks) and [caching and invalidation](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#deleted-not-followed-any-more-and-just-followed).
 
 ## Conversation ordering in chat
 

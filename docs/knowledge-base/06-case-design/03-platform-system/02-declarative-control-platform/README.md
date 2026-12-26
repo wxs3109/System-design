@@ -1,56 +1,40 @@
-# Design a declarative resource control platform
+# A platform that keeps things as you want them
 
-**Status: Skeleton only (optional).** Sketch a control loop. This is a design prompt, not a worked solution.
+You tell the platform: "I want 3 copies of my program." You do not say how. The platform starts them. When one breaks at night, it starts a new one without asking you. Kubernetes works like this. This is one page about the idea. You do not need to practice this case.
 
-## What does acceptance mean?
+## What you want, and what there is
 
-A user requests three replicas. The API persists the desired state before any replica is ready. Before the first controller finishes, the user requests five replicas. What should the API return, and when can the user trust a readiness signal?
+A usual program gets **orders**: "Start one more copy." If this order gets lost, or arrives twice, the number is wrong for ever.
 
-Assume many small resources, bursty updates and many subscribers watching changes. Focus on resource identity, placement, isolation and convergence, not the internals of the container runtime.
+Here you save a **wish**, and the platform compares it with the world:
 
-## Core resources and status contract
+| | |
+|---|---|
+| Wish | `web`: 3 copies |
+| There is | 2 copies |
+| So | start 1 |
 
-Define these objects and identify the authoritative writer for each field:
+A small program, the **controller**, does this again and again:
 
-- `Resource`: immutable identity, metadata, `spec`, `status`, `generation` and `resourceVersion`. Distinguish a change in desired state from a change to the stored record.
-- `Spec`: the desired state. Which fields may users and higher-level controllers change?
-- `Status`: observations, conditions, reasons and the generation the controller observed. Can a client distinguish a stale success from current readiness?
-- `Operation` and `Event`: audit and debugging records, not the source of desired state.
-- `Node`, `Capacity` and `Placement`: health, constraints, leases and allocation decisions.
+```text
+for ever:
+    wish = read what is wanted
+    real = look at what there is
+    if they are different: take ONE step in the right direction
+```
 
-When spec, status and running instances disagree, explain what each proves. Distinguish accepted, converging, ready and blocked states. State the assumptions under which convergence is possible.
+What is so good about it?
 
-## Design the control loop
+- **It does not matter why there is a difference.** A machine broke, somebody changed the wish, a copy was deleted by mistake: it is always the same program that repairs it.
+- **The controller remembers nothing.** If it breaks, a new one starts, looks at both, and goes on.
+- **A lost message does no harm.** Messages only make it look sooner. It also looks every few minutes without any message.
 
-1. **Admission:** Order authentication, authorization, defaulting, mutation, validation and policy checks. What happens if an extension times out?
-2. **Resource store:** Define idempotent creation, conditional writes, deletion, pagination and read consistency.
-3. **Watch:** Start from a consistent snapshot. Resume incremental changes after a disconnect or rebuild the view when history has expired.
-4. **Reconciliation:** Use a work queue, deduplication and bounded backoff. Explain why reconciling current state works even if a notification is repeated or missed.
-5. **Placement:** Account for capacity, affinity, exclusions, priority, fairness and preemption. At what point is a binding durable?
-6. **Execution:** Deliver the target to a node, renew its lease and report observations. How are old agents fenced off?
-7. **Deletion:** Coordinate a deletion timestamp, finalizers, dependent resources and garbage collection. How can an operator recover an abandoned finalizer?
+One thing must be right: before it starts copy 3, it must know that it did not start one a second ago that is not visible yet. So the new copy gets a fixed name, `web-3`. Trying to start `web-3` twice gives only one.
 
-## Failure tests
+## "Saved" does not mean "done"
 
-- Time out before and after a store write. A retry must neither create a duplicate identity nor overwrite a newer version.
-- Pause a controller, advance the spec and commit a newer result. **Stale results must not overwrite results from the newer generation.** Test both status updates and external effects.
-- Interrupt a watch and compact its history. Verify that a slow subscriber can rebuild a complete view.
-- Fail between binding and node execution. Two instances must not hold the same exclusive resource at once.
-- Inject a conflicting mutation or unavailable extension. Define the failure policy and limit the blast radius.
-- Lose a finalizer's controller. How will operators identify, audit and repair any external resources left behind?
-- Overload one tenant or cell. Which quotas, priorities and backpressure controls preserve recovery capacity?
+You send the wish and get "OK". This means only that the *wish* is saved. The three copies are running perhaps a minute later, or never, because there is no free machine. So the platform also writes down the **state**: "2 of 3 are running. Reason: no free machine." Wait for this, and not for the "OK".
 
-## Extensions and upgrades
+And who is allowed to change something? If two controllers have different ideas about the same thing, one starts copies and the other one stops them, for ever. So each field has only one owner.
 
-- Add a resource type through schema discovery, conversion, controller and permission contracts. What is the minimum authority its controller needs?
-- Define defaulting, field ownership, unknown fields, deprecation and compatibility between adjacent API versions.
-- Roll out controllers, admission extensions and agents independently. Test version skew, canary deployment, draining and rollback with old objects.
-- Bound object counts, watch bandwidth, reconciliation rates, placement requests and extension CPU and memory by tenant.
-
-## Observability and security
-
-Measure API latency and errors, store saturation, watch lag, queue depth, reconciliation time and failures, desired-versus-observed drift, time awaiting placement, lease expiry, admission latency and finalizer age. Audit who changed which spec version, who approved or rejected the change and which controller reported status.
-
-## Compare adjacent designs
-
-The [multi-tenant data platform](../01-multi-tenant-data-platform/README.md) centers on assets and compute budgets. The [serverless design prompt](../03-serverless-developer-platform/README.md) asks how to hide resource management behind deployment and traffic contracts. Which parts of this control loop could serve both?
+**What to remember:** save the wish, not the order, and compare again and again.

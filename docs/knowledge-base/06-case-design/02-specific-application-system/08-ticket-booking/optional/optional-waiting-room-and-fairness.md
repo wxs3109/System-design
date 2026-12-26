@@ -1,33 +1,24 @@
 # Optional: Waiting Room and Fairness
 
-Review [admission control](../01-ticket-booking-progressive-design-mainline.md#9-pressure-100000-hold-attempts-per-second-on-a-few-thousand-seats) before this exercise.
+Who may go in first? There are two ideas:
 
-## 1. Queue policies
+- **First come, first served.** It sounds fair. But ten million people come in the same second. Who is first? The one with the fastest internet, or a program.
+- **Random.** Everybody who came before 10:00 has the same chance. Whoever comes later stands at the end.
 
-| Policy | Behaviour | Trade-off |
-|---|---|---|
-| Pure FIFO from arrival | Earliest arrival first | Rewards bots and fast networks; arrival at T−1 s beats T+1 s |
-| Randomized pre-queue | Everyone present before T+0 gets a random position; later arrivals FIFO after | Removes the click race; feels less "fair" to early arrivals |
-| Lottery / registration | Register in advance, draw winners | No spike at all; slower sale |
+For a big sale, take the random way, and say so on the page. Then nobody has to press "reload" at 10:00:00.
 
-Whatever the policy, publish it and apply it server-side.
+## How to give out ten million places
 
-## 2. Mechanics
+People come during the hour before 10:00, so that is only about 2,800 per second. Each one gets a random number, signed by us and tied to the account. At 10:00, the sale begins with the smallest numbers.
 
-- Position assignment uses an atomic counter or a random draw stored with the account; refresh or new tabs return the same position.
-- The client polls a position endpoint served from cache/edge every 10–30 s; millions of waiting users cost little.
-- The admitter moves a "now serving" pointer forward at the configured rate; users at or below the pointer receive an **admission token**: signed (for example HMAC or JWT), containing user, event, issue and expiry time, single-use for the session.
-- The gateway verifies tokens without calling the waiting room (stateless verification), so the waiting room is not on the booking hot path.
-- If the admitted user does not act within the token lifetime, the slot is lost; the admitter compensates by admitting slightly more than the target when abandonment is observed.
+The page asks every 30 seconds: "Up to which number may we come in?" That is 333,000 questions per second. But the answer is **the same for everybody**, for example "up to 0.0312". So a CDN keeps it for ten seconds, and our servers are asked only a few times.
 
-## 3. Rate control
+## How fast to open the door
 
-Admission rate is a feedback loop: raise it while hold P99 and inventory errors are healthy; lower it when they degrade; stop when the inventory read model reports sold out, and tell the remaining queue.
+Start slowly, with 500 people per minute, and look at the shop. If orders are quick, open more. If they get slow, open less.
 
-## 4. Auditing fairness
+Not everybody comes who is called. Some have gone away. If only 60% come, call more: to get 2,000 people, call 3,300. The pass is for one account and for 15 minutes. Then it is over, and the place is free for others.
 
-Log position assignments, admissions and token use. After the sale, verify that admissions followed position order and that no account held multiple positions. This is what makes "fair" a checkable claim rather than a promise.
+## When everything is sold
 
-## 5. What it does not solve
-
-Bots that look like humans still get positions. The waiting room only guarantees bounded load and consistent ordering; identity and purchase limits address abuse.
+After about half an hour, most seats are sold. But 9.9 million people are still waiting. Tell them at once: "Nearly sold out. Some seats may come back in the next ten minutes." Seats that were not paid come back in small numbers. People can wait for them, but they know what they are waiting for.

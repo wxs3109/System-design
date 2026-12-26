@@ -39,7 +39,7 @@ Go through one post and stop it at every step. What repairs each failure?
 | A message cannot be read | Dead-letter queue, then replay with the original number |
 | A bug skipped some followers | Comparison of feeds with posts and followers |
 
-No single tool covers the whole table. That is the point of this topic: outbox, unique key, retry, dead-letter queue and comparison each close one gap. See [News Feed: Write Reliability](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/09-write-reliability.md#retry-and-dlq) and, for retries in several layers, [API Gateway: retry amplification](../../06-case-design/01-common-basic-system/02-api-gateway/04-timeout-retry-and-fault-degradation.md#retry-amplification).
+No single tool covers the whole table. That is the point of this topic: outbox, unique key, retry, dead-letter queue and comparison each close one gap. See [News Feed: Write Reliability](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#prepare-the-list-before-ben-asks) and, for retries in several layers, [API Gateway: retry amplification](../../06-case-design/01-common-basic-system/02-api-gateway/04-timeout-retry-and-fault-degradation.md#retry-amplification).
 
 ## Retry and replay metrics
 

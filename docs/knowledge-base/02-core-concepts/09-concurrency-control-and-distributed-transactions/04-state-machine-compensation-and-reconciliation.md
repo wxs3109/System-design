@@ -75,7 +75,7 @@ The comparison is a program, too, so it can be wrong:
 - **Keep the position.** With ten million rows, it must be able to continue after a crash.
 - **Write down each decision.** Who changed what, when and why?
 
-See [News Feed Observability and Recovery](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/12-observability-and-recovery.md) for a comparison without money.
+See [News Feed Observability and Recovery](../../06-case-design/02-specific-application-system/03-news-feed/optional/optional-bringing-back-deleted-posts.md) for a comparison without money.
 
 ## Payment confirmation and recovery
 

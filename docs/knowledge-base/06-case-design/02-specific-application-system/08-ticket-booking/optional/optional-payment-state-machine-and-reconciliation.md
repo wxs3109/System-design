@@ -1,37 +1,30 @@
 # Optional: Payment State Machine and Reconciliation
 
-Review [uncertain payment outcomes](../01-ticket-booking-progressive-design-mainline.md#7-pressure-payment-is-remote-slow-and-sometimes-unknown) before this exercise.
+Leo paid too late and gets his money back. For him, this is not nice: the money leaves his account today and comes back in some days. Many payment companies offer something better, in two steps:
 
-## 1. Authorize, confirm, capture
+1. **Reserve** 80 euros on his card. He cannot spend them, but they are still his.
+2. **Take** them later, or let them go.
 
-1. `CreateOrder` (local transaction): order `PendingPayment`, linked to a valid hold.
-2. Extend the hold by a short grace period and mark `PaymentInFlight`.
-3. Call the provider's **authorize** with idempotency key = `order_id:attempt_n` (recorded on the order before the call; a new attempt number only after a definitive decline).
-4. On authorization, conditionally convert the entire valid hold to `SOLD` for this order. If it has expired, require a fresh atomic acquisition of the same seats.
-5. If the seats are secured, capture with a distinct stable capture key. Confirm only after capture succeeds. If it times out, keep the assignment and query the same attempt. Release it on definitive failure.
-6. If the seats cannot be secured: **void** the authorization; order `Expired` with a clear message.
+So we do it in this order:
 
-Voiding an authorization is cleaner than refunding a capture: the payment was not captured.
-
-With immediate capture, losing the seats requires a refund instead. Use `RefundPending` until the provider confirms the refund.
-
-## 2. Unknown outcomes
-
-| Situation | Action |
+| Step | If it fails |
 |---|---|
-| Timeout on authorize | `PaymentUnknown`; query provider by key; webhook may also arrive |
-| Crash after provider success, before recording | On restart, orders stuck in `PaymentInFlight` are queried |
-| Webhook arrives twice or out of order | Handle by order ID and state machine: only legal forward transitions apply; duplicates are no-ops |
-| Webhook claims success for an unknown order | Store and alert; reconciliation resolves |
+| 1. Reserve the money | No ticket. He tries another card |
+| 2. Order from `HELD` to `PAID`, seats `SOLD` | Let the reserved money go. It never left his account |
+| 3. Take the money | Try again, with the same number. The seat is already his |
 
-Webhooks must be authenticated (provider signature) before they change state.
+The decision about the seat is now *between* the two steps. If Leo is too late, step 2 changes 0 rows, and we let the money go. No refund is needed.
 
-## 3. Reconciliation
+The third step can fail, too, for example because the network breaks. Then the ticket is sold, and we do not know if the money was taken. So a program tries again with the same number until it knows. Do not wait too long: after some days, the bank gives the reserved money back to Leo.
 
-- Near-real-time: a poller for orders in `PaymentInFlight`, `PaymentUnknown`, `Authorized` or `Capturing` for more than N seconds.
-- Daily: match provider settlement files against orders by key and amount. Classes of mismatch: captured but not confirmed (refund or confirm), confirmed but not captured (capture or cancel), amount mismatch (investigate).
-- Every mismatch is a ticket with an owner; the metric "captured without outcome after 1 hour" must be zero.
+## Comparing in the evening
 
-## 4. Refunds and cancellations
+Whatever we do, one day our table and the payment company will not agree. So every evening, we take their list of payments and compare it with our orders:
 
-Key each refund by a stable refund ID. Move from `RefundRequested` to `RefundInFlight`, then to `Refunded` or `RefundFailed` only on a definitive result. Query unknown outcomes. On cancellation, invalidate the ticket before returning its seat to inventory.
+| We say | They say | What to do |
+|---|---|---|
+| `PAID` | paid | Nothing |
+| `EXPIRED` | paid | Pay back |
+| `PAID` | nothing | Try to take the money. If it is not possible, a person looks at it |
+
+On most days, the list of differences is empty. If it is suddenly long, somebody must find out why.

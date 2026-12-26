@@ -85,7 +85,7 @@ Swapping the steps only swaps the problem. The [transactional outbox](../05-sync
 2. A separate process reads such rows, sends the events and marks them as sent.
 3. If it crashes after sending but before marking, it sends the event again. So each event has an ID. The warehouse saves this ID *and* the packing job in one transaction. If the ID is already there, it creates no second job.
 
-Watch the age of the oldest event that has not been sent. If it grows, orders are waiting. See [Outbox Events and Derived Indexes](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/02-outbox-events-and-derived-indexes.md#derived-index).
+Watch the age of the oldest event that has not been sent. If it grows, orders are waiting. See [Outbox Events and Derived Indexes](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#prepare-the-list-before-ben-asks).
 
 ## Cache and index consistency
 

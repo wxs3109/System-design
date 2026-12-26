@@ -59,4 +59,4 @@ Do not react to every small difference. If a program moves partitions as soon as
 
 Before you delete the old copy, check: is every change up to number 80,350 in the new one? Do some real queries give the same answer at the same change number? Are the errors and the slowest 1% as before? Does anybody still ask machine 9?
 
-For a complete example, see [News Feed: Online Migration and Consistency Verification](../../06-case-design/02-specific-application-system/03-news-feed/07-sharding-extension-news-feed/04-online-migration-and-consistency-verification.md).
+For a complete example, see [News Feed: Online Migration and Consistency Verification](../../06-case-design/02-specific-application-system/03-news-feed/optional/optional-changing-a-running-feed.md).

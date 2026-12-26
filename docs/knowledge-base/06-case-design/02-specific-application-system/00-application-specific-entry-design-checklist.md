@@ -1,39 +1,21 @@
-# Application-specific entry design checklist
+# Which way does the traffic come in?
 
-Choose an entry point by traffic type. Keep control requests on the API gateway and give bulk transfers, persistent connections and high-rate event streams their own paths where needed. Each path still needs a policy for identity, limits and retries.
+Many applications have a door, the [API gateway](../01-common-basic-system/02-api-gateway/README.md). But not everything should go through it. Take the [chat](04-chat-system/README.md) as an example. Mia does four things, and each of them needs its own way:
 
-For general principles, see [API Gateway Case](../01-common-basic-system/02-api-gateway/README.md).
+| What Mia does | What it is like | Its way |
+|---|---|---|
+| She logs in and loads old messages | Small and short | Through the gateway |
+| She sends a video of 200 MB | Large | **Directly to the object storage**, with a signed address |
+| She waits for new messages | A connection that is open for hours | Its own **connection servers** |
+| She looks at Ben's profile picture | The same for everybody | From the **CDN** |
 
-## Entry selection for each case
+On a phone with 10 Mbit per second, the video needs 160 seconds. If it went through the gateway, it would take up a place there for all that time. With many such videos, there are no places left, and people who want to log in must wait.
 
-| Application | Standard gateway | Dedicated traffic path | Entry policy |
-|---|---|---|---|
-| URL Shortener | Create and manage links | Edge or redirect service | Separate redirect and management rate limits |
-| Pastebin | Create, authorize and read metadata | Direct object transfer for large pastes | Limit anonymous creation and verify visibility |
-| News Feed | Post, follow, unfollow and read | Upload media to object storage; download through CDN | Forward idempotency keys and enforce media permissions |
-| Chat | Login and history | WebSocket connection gateway | Renew credentials and drain connections |
-| Video Streaming | Metadata, upload sessions and playback grants | Direct uploads and CDN playback | Scope upload URLs and check playback rights |
-| Maps and Navigation | Search and routes | Tile CDN and location ingestion | Budget by route cost and limit location retention |
-| File Sync | Metadata, directory and sharing | Direct block transfers | Restrict signed URLs by object, operation and lifetime |
-| Ticket Booking | Search, holds, orders and cancellations | Waiting room for hot sales | Admit at inventory capacity; do not blindly retry holds |
-| Payment Processing | Payment intents, confirmation and refunds | Signed provider callbacks and secure settlement channel | Authenticate callbacks, deduplicate and audit outcomes |
-| Ride Dispatch | Ride requests, acceptance and trips | Location ingestion stream | Separate location quotas from assignment writes |
-| Search and Autocomplete | Query, filter and manage indexes | Bulk indexing pipeline | Enforce permissions and report partial results |
-| Collaborative Editor | Document metadata, sharing and history | Connection gateway for operations | Deduplicate edits and propagate revocations |
-| Ads and Clickstream Analytics | Schemas and reports | Event ingestion endpoint | Apply producer quotas, consent and privacy controls |
-| E-commerce Orders | Catalog, cart, checkout and returns | Waiting room and payment callback endpoint | Deduplicate checkout and fail closed on uncertain inventory |
-| Recommendations | Recommendations and preferences | Feedback event ingestion | Bound latency, enforce consent and deduplicate events |
-| [Proximity Service](16-proximity-service/README.md) | Nearby search and place details | Dedicated location stream for moving objects | Bound radius and page size, rate-limit queries and expire stale locations |
-| [Leaderboard](17-leaderboard/README.md) | Top-K, player rank and neighbors | Authenticated game-server score ingestion and change stream | Reject client scores, deduplicate by event ID and cache hot reads within the freshness budget |
+There are two more ways that you may need:
 
-## Seven questions to answer for each specific case
+- **Very many small events**, such as the positions of 500,000 drivers. They go to their own entrance, and from there directly into memory or a queue.
+- **Calls from outside**, such as "the payment worked". They come from another company and not from a user. So check the signature. The same call may also come twice.
 
-1. Who is the external caller: an anonymous user, a logged-in user, a partner, or a device?
-2. Which APIs require authentication, and where do services enforce resource authorization?
-3. Is Rate Limiting performed by IP, User, Tenant, Route or globally?
-4. Which requests are safe to retry, and which ones must rely on the Idempotency Key?
-5. Which large files, static content, long connections or high-frequency data should take dedicated paths?
-6. What can still be served safely if the gateway, authentication, rate limiter or target service fails?
-7. What audit fields need to be recorded, and what sensitive data must not be entered into the log?
+In an interview, ask yourself for each thing that a user does: *Is it large? Does it stay open? Is it the same for everybody? Are there very many of them?* If the answer is always "no", it goes through the gateway. That is most of them.
 
-It is not necessary to expand the internal components of the Gateway in the application architecture diagram, just indicate the entrance, key policies and Direct Data Path.
+And each way needs its own check of who is coming. The signed address for the video is valid for one file and for some minutes.

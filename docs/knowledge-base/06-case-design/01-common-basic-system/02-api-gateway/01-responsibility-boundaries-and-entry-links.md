@@ -1,61 +1,33 @@
-# Gateway responsibilities and request paths
+# What the gateway does
 
-## Positioning in one sentence
+Mia opens "My orders" in the app. The request `GET /orders` comes to the gateway. It does five things, always in this order:
 
-API Gateway answers: who made this API request, whether it is allowed, which service it should be sent to, and the maximum number of resources it can consume.
+1. **Is this a request at all?** Too large, or strange? Then stop here.
+2. **Who is it?** Check the signed token from the login. It says "Mia".
+3. **Is it too much?** Mia may send 20 requests per second.
+4. **Where does it go?** `/orders` belongs to the order service.
+5. **Pass it on,** wait for the answer, and give it back.
 
-## Differences from adjacent components
+The cheap checks come first. So a bad request costs almost nothing.
 
-| Components | Main Basis for Judgment | Core Responsibilities |
-|---|---|---|
-| DNS / Global Traffic Manager | Region, health status, latency | Direct users to the appropriate regional entrance |
-| CDN | URL, Cache Key, TTL | Caching and delivering content at the edge |
-| WAF | HTTP attack characteristics and security rules | Block injection, scanning and malicious requests |
-| Load Balancer | Number of connections, weight, instance health | Distribute traffic to healthy instances |
-| API Gateway | API, caller identity, tenant, policy | Routing, authentication, authorization, throttling, timeouts and auditing |
-| Backend Service | Business data and state machine | Execute real business rules |
+## What does not belong here
 
-The actual product may integrate WAF, Load Balancer and Gateway in the same hosting service, but logical responsibilities must still be distinguished during the interview.
+The gateway knows that this is Mia. Does it also check whether order 551 is *hers*? No. For this, it would have to look into the orders. Tomorrow it would have to know the rules of all 60 services. Each change in any service would need a change at the door, and everybody would wait for the same team.
 
-## Request path
+So there is a simple rule:
 
-DNS resolves the public endpoint. Once connected, requests follow the data path below. The gateway uses service discovery to locate backends; clients do not send requests through the registry.
+| At the gateway | In the service |
+|---|---|
+| the same for all services | depends on the data of this service |
+| "Is this Mia?" | "May Mia see order 551?" |
+| "20 requests per second" | "Only one refund for each order" |
 
-```mermaid
-flowchart LR
-    C["Client"] --> E["CDN / WAF"] --> L["Regional LB"]
-    L --> G["API gateway"] --> A["Backend"]
-```
+## Large files take another way
 
-The Load Balancer is in front of the Gateway and distributes requests to healthy Gateway instances; the Gateway then sends the requests to business services based on API routing. Small systems can merge these two layers, but the responsibilities remain separate.
+Mia uploads a video of 2 GB. If it goes through the gateway, it takes the place of thousands of small requests. So the gateway only gives her a signed address, and she uploads directly to the object storage.
 
-## What belongs in the gateway
+## If the gateway breaks
 
-- TLS termination and protocol verification;
-- API routing and version selection;
-- Authentication and coarse-grained authorization;
-- Throttling by caller, tenant or API;
-- Request ID, Trace Context and identity context propagation;
-- Request size, header size and connection duration limits;
-- Timeout, limited retry, Circuit Breaker and overload protection;
-- Access logs, auditing and unified error formatting.
+All 60 services are behind this door. So run many copies of it, more than you need for the work. A copy keeps nothing for itself, so any of them can take any request.
 
-## What belongs in the backend
-
-- Business rules such as order price calculation and feed sorting;
-- Business status changes that require multi-table transactions;
-- Massive response assembly and complex workflow orchestration;
-- Long-term tasks such as video transcoding and file scanning;
-- Authoritative business data such as orders, users and payments.
-
-The reason is straightforward: the Gateway is the shared fault domain for all APIs. The more business logic there is, the more frequent the releases, the more difficult it is to isolate resources, and the wider the business affected by any errors.
-
-## When to bypass the request gateway
-
-- Images, JavaScript, map tiles and video tiles hit by CDN;
-- Upload large files directly to Object Storage using short-lived signed URLs;
-- Internal asynchronous events and message queue traffic;
-- Dedicated Connection Gateway for very large-scale WebSocket connections;
-- Infrastructure traffic such as database replication and backup.
-
-Bypassing a normal Gateway does not mean bypassing security controls. Authorization can be done first by API Gateway, which then issues a limited-scope, short-lived upload or download credential.
+The copies get their rules, such as "`/orders` goes there", from a central place. If that place is down, they go on with the last rules. New rules first go to one copy. If it makes errors, take them back, before all copies have them.

@@ -68,7 +68,7 @@ So wake people for what users feel, and use the other numbers to find the reason
 
 A few alarms have to come *before* users feel anything, because afterwards it is too late: the last good backup is older than planned, the copy is further behind than the RPO allows, the last test restore failed.
 
-See [News Feed: Observability and Recovery](../../06-case-design/02-specific-application-system/03-news-feed/08-resumable-production-version-news-feed/12-observability-and-recovery.md) for a complete example.
+See [News Feed: Observability and Recovery](../../06-case-design/02-specific-application-system/03-news-feed/optional/optional-bringing-back-deleted-posts.md) for a complete example.
 
 ## Recovery decisions by failure type
 

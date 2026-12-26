@@ -1,37 +1,17 @@
 # Notification System: case review
 
-## Test the guarantee
+The short answer to the [practice](02-notification-system-review-and-practice.md).
 
-A provider accepts an SMS, but the dispatcher crashes before saving the reply. A durable request and a task lease prevent lost work, not duplicate sends. Reuse the idempotency key when retrying the same provider, if supported. It cannot deduplicate a send at another provider. For non-critical traffic, reconcile the outcome before failing over. For `critical`, fail over immediately and accept a possible duplicate.
+| Question | Answer |
+|---|---|
+| When do we say 202? | After the message is saved |
+| Phone, tablet and email? | One message, three deliveries. Each has its own status |
+| Login code behind 3 million advertisements? | Almost five minutes. So take own queues and own senders, and keep a part of the SMS limit free |
+| 3 million people? | 3,000 jobs of 1,000 people. One that dies starts again alone |
+| The team asks twice? | Same key, same answer |
+| The company does not answer? | Unknown. Try again with the same number, if the company knows it. Otherwise: code yes, advertisement no |
+| "No advertisements"? | Check directly before sending |
+| At most five per day? | Take a place in one step, then send |
+| Company is down? | Order mails wait. Codes go to a second company, and end after five minutes |
 
-## Design checks
-
-- Accept/dispatch split, outbox, and what `202`, `SENT`, `DELIVERED` prove.
-- Deterministic task IDs, one send record per device for push, CAS lease, honest duplicate windows.
-- Priority bulkheads from the intake on, including reserved provider capacity.
-- Staged fan-out and campaign pacing.
-- Dispatch-time consent re-check.
-- Provider rate limit, breaker, failover, delay queue, expiry, DLQ.
-- Receipts as monotonic derived status.
-
-## Optional trade-offs
-
-- Detailed state machine and dedup at scale.
-- Provider routing table, shared limits, reserved shares, budget and SMS fraud.
-
-## Scope limits
-
-Multi-region, inbox product, campaign tooling, send-time optimization, own SMTP/carrier.
-
-## Assumptions to verify
-
-Provider limits and SMS prices are order-of-magnitude placeholders; real contracts vary widely.
-
-## Further practice
-
-- [Case assumptions](README.md)
-- [Design walkthrough](01-notification-system-the-main-line-of-progressive-design.md)
-- [Review and practice](02-notification-system-review-and-practice.md)
-- [delivery state machine and deduplication](optional/optional-delivery-state-machine-and-deduplication.md)
-- [provider routing, failover and quotas](optional/optional-provider-routing-failover-and-quotas.md)
-- [When to extend the design](PARKING-LOT.md)
+If you missed one, read its page in [the design](01-notification-system-the-main-line-of-progressive-design.md) again. Three days later, draw everything from memory.

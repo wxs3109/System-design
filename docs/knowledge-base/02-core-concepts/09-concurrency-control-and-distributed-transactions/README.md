@@ -36,7 +36,7 @@ Rebuildable counts, indexes and recommendations can often lag behind the authori
 
 - [Ticket Reservation](../../06-case-design/02-specific-application-system/08-ticket-booking/README.md): Seat holds, expiry and protection against overselling.
 - [Payment System](../../06-case-design/02-specific-application-system/09-payment-processing/README.md): Unknown outcomes, idempotent charges, compensation and reconciliation.
-- [News Feed Basic Writing](../../06-case-design/02-specific-application-system/03-news-feed/01-basic-news-feed/03-write-operations-and-sql.md): Unique constraints and idempotency keys.
+- [News Feed Basic Writing](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md): Unique constraints and idempotency keys.
 - [Saving an item definition](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/07-workload-and-item.md#saving-a-definition): ETags, lost-update prevention and immutable versions.
 
 ## Interview checklist

@@ -1,77 +1,30 @@
-# Designing ads and clickstream analytics
+# Counting clicks on ads
 
-## Case portrait
+A shoe company pays 20 cents for each click on its ad. At the end of the day, it gets a bill, and during the day it wants to see a chart. This is one page about the hard part. You do not need to practice this case.
 
-| Dimensions | Focus |
-|---|---|
-| Primary Archetype | Write-heavy Stream Analytics |
-| Core invariants | Bill each event at most once. Preserve traceability to eligible source events and rebuild aggregates by replay or backfill. |
-| Quality attribute priority | Ingestion Durability → Analytical Correctness → Freshness |
-| Traffic / Data Shape | Extremely high Write Throughput, Append-only Event, Duplicate, Late / Out-of-order Event and multidimensional aggregation |
-| Failure strategy | Dashboard can be temporarily stale; original events are persisted first; consumers can replay; billing results need to be settled after reconciliation |
-| Security Boundaries | User Behavior Privacy, Consent, Data Retention, Advertiser Isolation, Fraud and Event Forgery |
-| Key Patterns | Event Stream, Partitioning, Deduplication, Window, Watermark, Stream / Batch Processing, Reconciliation |
+**The task:** 10,000 clicks per second. The chart may be a minute behind. The bill must be right.
 
-## Functional boundaries
+## Which minute does a click belong to?
 
-- Receive Impression, Click and Conversion Events.
-- Provides minute-level real-time metrics, historical reporting, and verifiable aggregations for billing.
-- Ad Serving, bidding and the full recommendation model are not included in the Basic version.
+Each click is an event in an [event stream](../../01-common-basic-system/11-message-queue-event-stream/README.md). A program reads them and counts for each ad and minute:
 
-## Service targets and sizing assumptions
-
-- Peak ingestion 5,000,000 Event/s; Raw Events accepted can be replayed during the retention period.
-- Make 95% of real-time metrics queryable within 2 minutes of event time. Publish versioned corrections when late data arrives.
-- Dashboard allows minute-level staleness; billing results must wait for the closing window and complete deduplication, Backfill, and Reconciliation.
-- Same `event_id` duplicate arrivals cannot be billed again; deletion, Consent and PII retention rules must be propagated to Raw and Derived Data.
-
-## End-to-end request flow
-
-1. Send each event with `event_id`, `event_time` and the dimensions needed for reporting.
-2. Validate identity, consent, schema, size and producer quota at ingestion.
-3. Partition by a stable key and persist accepted events before acknowledging them.
-4. Deduplicate and aggregate by event-time window. Publish provisional dashboard counts.
-5. Retain permitted raw events for replay. Process late arrivals and backfill affected windows with a new result version.
-6. Serve dashboard queries from the latest published aggregates and expose freshness.
-7. Close billing windows separately. Reconcile billable events and record auditable settlement entries so replay cannot charge twice.
-
-## Core topics
-
-- `event_id`, Event Time, Ingestion Time, Processing Time and Schema Version.
-- Partition Key, Ordering Boundary, Consumer Lag and Backpressure.
-- Deduplication and Idempotent Aggregate under At-least-once Delivery.
-- Tumbling / Sliding Window, Watermark, Allowed Lateness and Correction Event.
-- How to merge streaming results with batch backfills without causing artificial metric jumps or duplicate billing.
-- Raw Event Retention, PII, Consent, Delete Request, Fraud Detection and Tenant Isolation.
-
-## Essential data and ownership
-
-| Data | Roles | Typical Storage |
+| ad | minute | clicks |
 |---|---|---|
-| Raw Event | Replayable authoritative input | Event Stream + Object Storage |
-| Dedup State | Determine whether the Event has been processed | Stateful Stream Store |
-| Realtime Aggregate | Minute-level Derived Data | Key-value / Analytical Store |
-| Batch Aggregate | Calibration results after processing Late Event | Data Warehouse / Lakehouse |
-| Billing Record | Auditable settlement facts | Relational Ledger Store |
-| Schema / Consent Metadata | Validation and Governance Rules | Metadata Store |
+| shoes-7 | 17:02 | 310 |
+| shoes-7 | 17:03 | 295 |
 
-## Key trade-offs
+Ben clicks at 17:02:58. His train goes into a tunnel, and the event reaches us only at 17:04:10. Which minute does it belong to? To **17:02**, because that is when he clicked. So count by the time in the event, not by the time when it arrives.
 
-- Longer Allowed Lateness improves final accuracy, but delays closing and increases state capacity.
-- Exactly-once end-to-end commitments are usually expensive; more realistic are At-least-once, Stable Event ID, Idempotent Sink and Reconciliation.
-- High-dimensional real-time aggregation improves the query experience, but will cause State Explosion and High Cardinality costs.
-- Keeping Raw Events for a longer period of time facilitates recalculation and also increases cost, privacy and compliance risks.
+But then: when is 17:02 finished? One never knows it for sure. So the chart shows at once what is there, and the number for 17:02 may still grow for two minutes. At 17:05:00, it is finished. What comes even later is counted for the bill, but the chart does not change any more.
 
-## Interview questions
+## Count each click only once
 
-- Copies of one event arrive in three windows. How do you prevent duplicate billing?
-- Which report and Billing Period should be modified by the Conversion arriving two days later?
-- After a Stream Processor Bug persists for an hour, how can I backfill and safely replace the wrong results?
+The telephone gets no answer and sends the click again. Then the company would pay twice. So each click has a number that the telephone makes, and the program remembers the numbers of the last hour. A number that it already knows is not counted.
 
-## Design exercises in order
+If the *program* breaks and reads the last events again, the counts must not grow twice either. So it saves the counts and its place in the stream **together**, in one transaction.
 
-1. Event Contract, Ingestion, Partition and Raw Storage;
-2. Consumer, Deduplication, Window and Watermark;
-3. Serving Store, real-time query and High Cardinality;
-4. Batch Backfill, Result Version and Traffic Cutover;
-5. Billing, Fraud, Privacy, Reconciliation and Recovery.
+## Two ways to the number
+
+All events are also saved in cheap storage. In the night, a second program counts the whole day again: each click number once, with all late clicks and without the clicks of robots. **The bill uses this number.** The quick count is only for the chart. If the two are far apart, something is broken, and somebody gets a message.
+
+**What to remember:** count by the time of the click. The quick number is for looking, and the slow one is for paying.

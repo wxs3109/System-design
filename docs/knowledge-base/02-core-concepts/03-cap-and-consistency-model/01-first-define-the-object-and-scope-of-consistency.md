@@ -84,7 +84,7 @@ Publishing and deleting need different promises:
 
 The marker is called a **tombstone**. [Keep it](04-replication-quorum-and-conflict-handling.md#read-repair-anti-entropy-and-tombstones) until no late task and no old replica can bring the post back.
 
-Compare [Post deletion and unfollowing](../../06-case-design/02-specific-application-system/03-news-feed/03-read-the-extended-version-news-feed/03-caching-replicas-and-consistency.md#post-deletion-and-unfollowing) and [Derived indexes](../../06-case-design/02-specific-application-system/03-news-feed/04-asynchronous-index-version-news-feed/02-outbox-events-and-derived-indexes.md#derived-index).
+Compare [Post deletion and unfollowing](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#deleted-not-followed-any-more-and-just-followed) and [Derived indexes](../../06-case-design/02-specific-application-system/03-news-feed/01-news-feed-progressive-design-mainline.md#prepare-the-list-before-ben-asks).
 
 ## Consistency worksheet
 
