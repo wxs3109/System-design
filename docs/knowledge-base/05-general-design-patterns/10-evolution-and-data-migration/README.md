@@ -1,109 +1,67 @@
 # Evolution and Data Migration
 
-Suppose a catalog must move to a new database. If the copy fits a maintenance window, pause writes, copy the data, verify it and switch. Online migration saves downtime but introduces two versions, replication lag and the need to account for every write during cutover and rollback.
+A parcel company has 300 million parcels in an old database and wants to move them to a new one.
 
-## Choosing the migration boundary
+**First ask: can we just stop?** Switch everything off, copy, compare, and start with the new database. If all of this takes 40 minutes and the company may stop for an hour at night, do exactly this. It is by far the simplest and safest way.
 
-Use online migration when the copy exceeds permitted downtime, writes cannot stop for the whole copy, or the replacement needs a gradual rollout. Choose a stable unit such as a tenant, region or key range. Two requests for the same object must agree on its write authority, even during a percentage rollout.
-
-For each unit, identify one authoritative writer at a time. Preserve historical records in scope and every subsequent committed change, including deletions and permission revocations. A successful API response means the current authority has committed the write, not that the target has caught up.
-
-## Components and migration state
-
-| Component | Responsibilities |
-|---|---|
-| Source and target | Accept authoritative writes only under the current ownership rules |
-| Backfill workers | Copy a consistent snapshot in resumable, rate-limited partitions |
-| Change capture | Retain and deliver committed changes across the snapshot boundary |
-| Migration controller | Persist scope, owner, phase, checkpoints, errors, validation results and routing epoch |
-| Validator | Compare records and business invariants; block an unsafe transition |
-| Router | Follow the approved assignment and attach the routing epoch |
-
-A watermark identifies a precise processing boundary, such as the last contiguous source log position applied per partition. A percentage complete cannot tell a restarted worker which changes remain.
+Here, the copy takes 14 hours. The company cannot stop for so long. So the data must move while people work with it.
 
 ## Copying history without losing live changes
 
-1. **Expand.** Make both versions understand compatible APIs, events and [schemas](../../03-data-and-storage/09-schema-evolution-and-data-life-cycle/README.md). Keep the source authoritative.
-2. **Capture a boundary.** Arrange change retention before scanning. Record a snapshot and matching log positions so no committed change falls into a gap.
-3. **Backfill.** Copy by stable key. Persist partition checkpoints and failed keys. Make the copy safe to pause and retry.
-4. **Catch up.** Apply inserts, updates, deletions and access changes since the snapshot. Track lag and ensure the source retains the log long enough.
+1. Start to keep a **list of all changes** in the old database. Say we are at change 5,000.
+2. **Copy** all 300 million parcels, piece by piece. This takes 14 hours.
+3. **Apply** all changes since 5,000 to the new database.
+4. Go on applying. From now on, the new database is only seconds behind.
 
-### Preventing stale writes and resurrection
+**Why does the list come first?** During the 14 hours, people change thousands of parcels. A parcel that is copied in the first hour and delivered in the third would be wrong in the new database. The list knows about it.
 
-A worker reads version 7, then a live change deletes the record at version 8. If the target physically removes the row and forgets its version, the delayed copy can recreate it.
+After each piece, note how far you are. If the copy stops after 9 hours, it goes on from there.
 
-Propagate and retain a **tombstone or deletion version** until no older backfill, replay, retry or restored copy can reintroduce the value. Apply a full record only if its source version is newer, using an atomic condition. Replaying an identical version is a no-op. Investigate conflicting values at the same version. For incremental deltas, preserve order and repair gaps rather than discarding required earlier operations.
+**Why not let the program write into both databases?** It looks simpler. But one of the two writes can fail, and then the databases differ, and nobody knows which one is right. It is better if one writes and the other follows.
 
-### Why two independent writes are fragile
+### The deleted parcel that comes back
 
-Without a shared transaction, one write can commit while the other times out. Prefer one authoritative commit plus recoverable change capture. If temporary dual writes are unavoidable, define which commit determines success, where repair intent is stored, how retries are deduplicated and which side wins a conflict. Bound the rollout and reconcile both copies.
+The list gets very long in 14 hours. So many teams apply the changes already during the copy. Then this can happen:
+
+| Time | What happens |
+|---|---|
+| 10:00 | The copy program reads parcel 77 from the old database. This is version 7 |
+| 10:01 | A customer has parcel 77 deleted. This is version 8. The list deletes it in the new database, too |
+| 10:02 | The copy program writes parcel 77, version 7, into the new database |
+
+The parcel is back, although the customer wanted it deleted. So the new database keeps a small note: "77 is deleted, version 8". And it takes a parcel only if its version is **higher** than the one it knows. Version 7 is refused.
 
 ## Verifying data and behavior before cutover
 
-Tie every comparison to a snapshot and applied change positions. Equal row counts can hide both missing keys and extra rows.
+Both databases have 300 million parcels. So is everything right? No. If one parcel is missing and another is there twice, the number is the same.
 
-- **Coverage:** check all partitions, key sets and unresolved exceptions.
-- **Records:** compare versions, checksums and deletion status.
-- **Relationships:** test references, uniqueness, monetary totals, tenant isolation and access rules. Sampling alone cannot establish critical invariants.
-- **Behavior:** compare representative queries, ordering, pagination, authorization and errors.
+Compare in three ways:
 
-### Shadow reads versus fallback
+- **Piece by piece.** Cut the data into pieces of 100,000 parcels and calculate a checksum for each piece on both sides. If two are different, look into this piece.
+- **By meaning.** Is the sum of all open fees the same, for each country?
+- **With real questions.** Send 1% of the real reads to the new database as well. The customer still gets the *old* answer, but you write down each difference. This is called a **shadow read**.
 
-A shadow read returns the original result and compares it with a side-effect-free request to the target. Cap shadow load, preserve authorization and audit boundaries, and normalize nondeterministic fields. Distinguish different observation times from logic errors.
+After one day, the shadow reads show 40 differences in 3 million. 38 of them are parcels that were changed a second earlier, so the new database was just behind. But in 2 of them, the delivery time is wrong by one hour. The new program reads the time zone in another way. No checksum could show this, because the *data* was the same.
 
-A dual read may serve the target result and fall back to the source. Only do this if the source is still valid for that request. A missing target record may represent a deletion, not a migration gap. Measure fallback frequency and set an exit date so it cannot conceal missing data.
+Do not go on until you can explain every kind of difference.
 
 ## Transferring write authority and rolling back
 
-Start with a canary tenant. Verify coverage, lag, latency, capacity and error thresholds, and confirm that operators can pause the rollout. Shift eligible reads first if their freshness contract allows it.
+Do not switch the whole company at once. Begin with one small country, for example Malta:
 
-1. Fence the old writer for the selected tenant and drain in-flight writes. Record the final committed boundary.
-2. Catch up through that boundary and verify all critical invariants. Low average lag is not enough.
-3. Assign the target a new epoch and route writes to it. Enforce epochs at the write boundary so stale routers cannot keep writing to the source.
-4. Observe the tenant before expanding. Keep the old system compatible and provisioned throughout the rollback window.
+1. The old database stops accepting changes for Malta. This lasts a few seconds.
+2. Wait until Malta's last change has arrived in the new database. Compare Malta once more.
+3. From now on, Malta writes into the new database. The old one goes on refusing.
+4. Watch it for a week. Then take the next country.
 
-**Rollback after new writes is a second handoff.** Reverse-synchronize new commits to the old system, or freeze writes and copy the missing changes. In either case, fence and drain the new writer, reconcile through its final commit and verify the old system **before** restoring its authority under a fresh epoch. If the old schema cannot represent the new writes, pause and repair forward rather than switching back blindly.
+At any moment, only **one** database may write for Malta. That is the most important rule of the whole move.
 
-## Recovering from interrupted migration
+### The way back
 
-| Failure | Recovery | Evidence |
-|---|---|---|
-| Interrupted backfill | Resume from partition checkpoints | Complete key coverage |
-| Growing change backlog | Throttle copies and expand consumers | Lag falls within retention limits |
-| Missing deletes | Replay tombstones and scan for discrepancies | Deleted data stays hidden |
-| Shadow mismatch | Isolate timing, schema or logic differences | Equivalent behavior at matching versions |
-| Partial rollout failure | Pause expansion and identify each tenant's writer | Routing epoch matches actual commits |
-| Late source write | Reject stale epochs and reconcile any accepted writes | No unexplained source commits |
-| Rollback requested | Synchronize and verify before restoring authority | Both sides agree through the final boundary |
+After three days, the new database is much too slow for Malta. "Then let us switch back!" But the old database knows nothing about these three days. All new parcels would be gone.
 
-Retire the old route, compatibility code and storage only after all callers have migrated, reconciliation has passed and the rollback window has closed. This final removal is the **contract** phase of expand-and-contract.
+So prepare the way back **before** you switch. From the moment of the switch, the changes flow in the other direction, from the new database to the old one. Then going back is the same small procedure: stop writing in the new one, wait until Malta's last change has arrived in the old one, and switch.
 
-## Incremental replacement and its costs
+This works only as long as the old database can store everything that the new one has. So wait with new features, such as a new kind of parcel, until you are sure that you will not go back.
 
-The strangler fig pattern replaces a system by routing one business capability at a time to a new implementation. First establish clear ownership. Bidirectional calls and duplicated business rules make it hard to prove that an old component can be removed.
-
-| Benefit | Cost |
-|---|---|
-| Shorter downtime | Operating two versions |
-| Real traffic comparisons | Shadow traffic and validation capacity |
-| Smaller failure scope | Per-tenant routing and durable migration state |
-| Reversible cutover | Standby capacity and reverse synchronization |
-
-### Example migrations
-
-- **Database:** backfill, catch up and cut over tenant by tenant.
-- **Search index:** rebuild from source, compare queries and switch the read alias.
-- **Monolith:** transfer one capability and its write ownership at a time.
-- **Objects:** copy immutable versions, verify checksums and update metadata references before cleanup.
-- **Tenant placement:** use a [cell migration](../09-cell-and-multi-region-topology/README.md#moving-a-tenant-between-cells) and check tenant-level integrity.
-
-## Interview checklist
-
-- [ ] Would a maintenance window suffice?
-- [ ] Which system owns each tenant's writes in each phase?
-- [ ] Can the copy restart without losing changes or resurrecting deleted data?
-- [ ] What evidence permits expansion, and which signals pause it?
-- [ ] How are writes made after cutover preserved during rollback?
-- [ ] When is it safe to retire the old path?
-
-[More design patterns](../README.md)
+And delete the old database only when the last country has moved, all comparisons are clean, and some weeks have passed.
