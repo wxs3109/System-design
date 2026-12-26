@@ -1,166 +1,92 @@
 # Distributed Cache
 
-A distributed cache stores reusable in-memory data on a set of independent nodes, allowing multiple application instances to share low-latency read results. It usually sits between a service and a slower authoritative data source.
+A sports shop shows a product page 10,000 times per second. For each page, the database works for 20 ms. It cannot do more than 3,000 per second.
+
+But most people look at the same few hundred shoes. The answer is the same each time, so why calculate it again? Keep it in memory, in a place that all servers can reach: a **distributed cache**. Reading from it takes about 1 ms.
 
 ```mermaid
-flowchart LR
-  C[Client] --> S[Service] --> K[Distributed Cache]
-  S -. miss or bypass .-> A[Authoritative store]
+flowchart TD
+  A[Shop server] -->|1. Is product 42 there?| C[Cache]
+  A -.->|2. Only if not| D[Database]
+  A -.->|3. Save it for the next one| C
 ```
 
-This section treats a cache as a component that can be purchased, deployed, and called, and discusses only its external contract. For application behavior, see [cache-aside](../../05-general-design-patterns/01-cache-read-path/README.md#from-direct-reads-to-cache-aside). The principles behind staleness, hot spots, and failure tradeoffs belong in [Core Concepts](../../02-core-concepts/README.md).
+If the cache has the answer, this is a **hit**. If not, it is a **miss**. With 95% hits, the database gets only 5% of 10,000, which is 500 per second.
 
-## When a distributed cache helps
+## When does a cache help?
 
-Signals that a distributed cache may be appropriate include:
+Ask three questions:
 
-- multiple service instances repeatedly read the same results;
-- the source database's read QPS, computation, or connection count is near a safe threshold;
-- generating a read result costs substantially more than one cache access;
-- the business tolerates a defined amount of staleness or can perform an authoritative read after a miss;
-- per-process local caches duplicate storage, or multiple instances need to share state.
+1. **Is the same thing read again and again?** A page that is read only once is never a hit.
+2. **May it be a little old?** A product text may be five minutes old. The number of shoes left, at the moment of paying, may not.
+3. **Is reading it slow or too much for the database?** If not, you only have one more thing that can break.
 
-A cache is not a default component. If data is rarely reused, reads are already cheap, every access must return the latest fact, or the database cannot sustain any fallback traffic during a failure, adding a cache may merely add another failure point.
+### What you can rely on
 
-## Minimal External Contract
+Treat the cache as a helper with a bad memory. It is fast, but it may **forget** anything at any time, and it may give you an **old** answer.
 
-From the caller's perspective, a regular cache provides at least these outcomes:
+So the truth stays in the database. If the cache lost everything tonight, the shop would be slow for some time, but no order would be gone.
 
-| Operation or result | What the caller can rely on | What it must not assume |
-|---|---|---|
-| GET key hit | Returns the bytes or value associated with the key | The value is the latest business fact |
-| GET key miss | The key is absent, expired, or evicted | The reason for the miss is distinguishable |
-| SET key value TTL | Stores the value and sets an expiration within product limits | The value will necessarily remain until the TTL ends |
-| DELETE key | The component accepted the deletion request | Every local cache and concurrent request immediately stops seeing the old value |
-| Conditional write or atomic command | One command executes atomically within its documented scope | Arbitrary multi-key or cross-shard operations are atomic |
+Redis, a common product, can also keep things that are *not* a copy, for example who is signed in. That is fine, but then "forget" means something else: a thousand people are signed out. Ask for each use what happens if it is lost.
 
-A call timeout differs from an explicit miss. A timeout means that the outcome is unknown. The application must not interpret it as “the key does not exist,” especially to skip a permission check or repeat a non-idempotent operation.
+## The key and the value
 
-## First Decide Whether It Is a Cache or Authoritative State
-
-Redis is used not only as a cache but also for sessions, rate-limit counters, locks, and short-lived work state. Using the same product does not make the data contracts identical.
-
-| Use | Meaning of loss | Design requirement |
-|---|---|---|
-| Product-detail cache | Can be rebuilt from the database | Allow misses and bound database fallback |
-| Session | A user may be signed out | Define durability, failover, and safe degradation |
-| Rate-limit counter | The system may under-limit or over-limit | Define fail-open or fail-closed behavior during failures |
-| Business balance or inventory | Facts may become permanently wrong | Usually should not be stored solely as ordinary cache data |
-
-Enabling persistence alone cannot determine whether the component can serve as an authoritative store. Also examine the meaning of an acknowledged write, possible data loss during replica failover, backup and recovery, concurrency constraints, and audit requirements. For authoritative-data boundaries, see [Authoritative Data and Derived Views](../../03-data-and-storage/05-source-of-truth-and-derived-view/README.md).
-
-## Key and Value Contract
-
-A maintainable key usually contains a business namespace, tenant or principal, object ID, and, when needed, a schema version.
+Each entry has a name, the **key**. A bad key gives wrong answers:
 
 ```text
-profile:v2:tenant-42:user-9001
-feed-head:v3:tenant-42:user-9001
+product:42            too little: in which language?
+product:v3:de:42      version 3, German, product 42
 ```
 
-Decide in advance:
+Everything that changes the answer belongs in the key. If the language is missing, a German customer gets the French text, just because a French customer came first.
 
-- whether the key includes tenant_id to prevent tenants from overwriting one another;
-- how case, null values, and special characters are normalized;
-- the value's serialization format, version, and maximum size;
-- whether “not found” may be negatively cached briefly and how short that TTL should be;
-- whether a new schema deployment reads old values compatibly or switches the key version;
-- whether a business object is stored as a complete object, a field projection, or only a list of IDs.
+The `v3` is for you. When a new version of your program adds a field to the entry, use `v4`. The old entries are not read any more, and they disappear by themselves.
 
-Do not depend on scanning every key for online business queries. A cache is generally suited to point lookups of known keys; design complex access patterns in [Data and Storage](../../03-data-and-storage/README.md) first.
+And things that are only for one person need this person in the key: `cart:user-7`. If you forget it, Ben sees Ana's cart.
 
-## TTL, Eviction, and Memory Limits
+## TTL, eviction and memory limits
 
-TTL specifies when a value should no longer be returned normally. Eviction means the component removes values early under memory pressure. They are not the same.
+An entry can disappear for two reasons.
 
-- A TTL that is too long may improve hit rate but lengthens the staleness window and deletion propagation.
-- A TTL that is too short refreshes data sooner but increases misses, database reads, and writes.
-- Many keys expiring together can create a concentrated database-fallback spike.
-- At the memory limit, the product may evict values, reject writes, or behave differently according to configuration.
-- A common eviction rule is **LRU** (least recently used): remove the value that has not been read for the longest time. It suits traffic where a few popular keys receive most reads.
-- “No expiration” does not mean “never lost”; eviction, restarts, and failover still apply.
+**Its time is over.** You save an entry with a **TTL** (time to live), for example 300 seconds. After that, it is gone, and the next reader takes a new one from the database.
 
-Choose a TTL within the freshness budget, allowing for source lag, delayed fills and any stale-on-error policy. Expiration alone does not bound time since the last authoritative update. Combining TTL jitter—adding a small random amount to expiration—with request coalescing and Cache-Aside belongs in [Cache Read Flows](../../05-general-design-patterns/01-cache-read-path/README.md).
+How long should it be? Look at both sides, for one product that is read 100 times per second. Each time it runs out, one server reads it again:
 
-## Limits Exposed by Clusters and Replicas
+| TTL | Database reads for it | How old can it be? |
+|---:|---|---|
+| 1 second | 1 per second, already 100 times fewer | 1 second |
+| 5 minutes | 1 in 5 minutes | 5 minutes |
+| 1 day | 1 per day | A day. The new price is not shown |
 
-A cache cluster typically distributes keys among nodes and uses replicas for availability. The application need not understand hash-slot migration or replication protocols, but it must know these external behaviors:
+So ask the business: "how old may the price on the page be?" Do not simply take the largest number. If the price must change at once, also delete the entry when you change the price. This is in [the cache read path](../../05-general-design-patterns/01-cache-read-path/README.md).
 
-- which logical partition owns a single-key operation;
-- whether multi-key operations, transactions, or scripts require co-located keys;
-- whether scaling and failover can produce timeouts, reconnections, or brief misses;
-- whether replica reads can return stale values;
-- whether a write acknowledged by the primary but not yet replicated can be lost after failover;
-- whether clients cache topology and how they refresh stale routes;
-- whether one hot key still concentrates load on one node.
+**The memory is full.** The cache then throws something out, even if its time is not over. This is called **eviction**. The most common rule is **LRU**, least recently used: throw out what nobody has read for the longest time.
 
-“The cluster scales horizontally” means total capacity or throughput can grow; it does not remove limits on a single key's capacity and QPS. For hot-spot principles, see [Partitioning, Sharding, and Hot-Spot Management](../../02-core-concepts/08-partition-sharding-and-hotspot/README.md).
+How much memory do you need? Not for all products. The shop has 2 million products, but 100,000 of them get nearly all the readers. With 2 KB each, that is only 200 MB. Take some more, because the cache also needs space for keys and lists. If you see many evictions *and* fewer hits, it is too small.
 
-## Capacity and Cost Considerations
+### One trap: all at the same time
 
-Selection must estimate more than the raw bytes of cached data:
-
-- peak GET/SET QPS and the read/write ratio;
-- active working set and the distributions of key and value sizes;
-- memory overhead from serialization, keys, data structures, and product metadata;
-- network throughput, cross-availability-zone traffic, and request charges;
-- client connection count, connection pools, and TLS cost;
-- per-key QPS for the top-K keys;
-- remaining safe capacity after one node or availability zone fails;
-- cache pre-warming speed after total loss or a deployment.
-
-Hit rate must be evaluated with source load. Even with a 99% hit rate, the 1% of misses can still create a cache stampede and overwhelm the downstream system if they concentrate on expensive queries or one hot key.
+At midnight, you fill the cache with 100,000 products, all with a TTL of one hour. At 1:00, all of them are gone in the same second, and the database gets everything. So add a random part: 60 minutes plus 0 to 10. Then they run out one by one.
 
 ## Cache failures and fallback limits
 
-| Failure | External behavior | What the application must decide in advance |
-|---|---|---|
-| Node or network unavailable | Timeout, connection failure, or some keys unavailable | Fail fast, use database fallback, or return a degraded value |
-| Failover | Reconnection, brief errors, recent-write loss, or stale reads | Acceptable data window and retry boundary |
-| Heavy eviction or expiration | Hit rate drops sharply and database QPS rises | Database-fallback concurrency limit and overload protection |
-| Hot key | Single-node latency and bandwidth rise | Request coalescing, local cache, or hot-key replication |
-| Memory exhausted | Writes fail or eviction surges | Alert threshold, scale-out, and degradation of noncritical data |
-| Stale client topology | Redirects, errors, or repeated retries | Client version, topology refresh, and retry budget |
+One day the cache does not answer. The simple idea is to read from the database. But look at the numbers:
 
-A cache failure must not trigger unbounded retries. Otherwise, a small number of failures amplifies both cache connections and database-fallback traffic.
+| | Requests per second | The database can do |
+|---|---:|---:|
+| Normal, 95% hits | 500 | 3,000 |
+| Cache is gone | **10,000** | 3,000 |
 
-## Common Product Forms
+The database would break as well, and then *nothing* works. The cache was not only fast. It was holding back a flood.
 
-| Form | Typical products | Differences to examine |
-|---|---|---|
-| Simple distributed key-value cache | Memcached | Simple GET/SET, multithreaded throughput, and fewer advanced data capabilities |
-| In-memory data-structure service | Redis / Valkey | Conditional commands, data structures, TTL, persistence, and cluster modes |
-| Cloud-managed cache | ElastiCache, Azure Managed Redis, Memorystore, and others | SLA, availability zones, upgrades, backups, quotas, networking, and cost |
+So decide before it happens:
 
-Specific guarantees depend on the product, version, and deployment mode. In an interview, “use managed Redis” should be followed by the exact contract relied upon, for example: “Here it is only a disposable cache; a timeout permits only bounded database fallback; 60 seconds of staleness is acceptable; and the design does not depend on cross-key atomicity.”
+- **Wait only a short time** for the cache, for example 50 ms. A slow cache is as bad as a dead one.
+- **Limit the reads from the database.** Let 2,000 per second through, not more.
+- **Have something simple for the others:** a page with fewer details, or "please try again in a minute".
 
-## Minimum Observability Metrics
+### One shoe that everybody wants
 
-- hit rate, broken down by business and tenant, with separate hit and miss latency;
-- GET/SET QPS, error rate, timeout rate, and P95/P99;
-- used memory, fragmentation, or the product's effective capacity threshold;
-- evictions, expired keys, and rejected writes;
-- connection count, network bandwidth, and server CPU;
-- top-K hot keys;
-- failover count and client reconnections;
-- downstream QPS and latency caused by misses.
+A cache usually has several machines, and each entry is on one of them. A famous player wears shoe 42, and now this one page gets 50,000 requests per second. All of them go to one machine, while nine others have nothing to do. More machines do not help, because shoe 42 is still on only one.
 
-## Remaining Application Responsibilities
-
-- Select which data can be cached and declare the allowed staleness window.
-- Design keys, value schemas, TTLs, and invalidation triggers.
-- Distinguish misses, timeouts, and explicit errors.
-- Limit source-fetch concurrency so a cache failure cannot overwhelm the source of truth.
-- Prevent cross-tenant key collisions and sensitive-data leaks.
-- Design safe paths for deletion, permission revocation, and schema upgrades.
-- Verify that cache loss can be recovered from the source of truth.
-
-## Interview Checklist
-
-- [ ] Explained why a shared cache is needed instead of only a database or local cache.
-- [ ] Stated whether cached values may be lost and where authoritative data resides.
-- [ ] Defined the key, value, TTL, and maximum object size.
-- [ ] Distinguished expiration, eviction, miss, timeout, and failure.
-- [ ] Estimated the working set, peak QPS, hot keys, and post-failure capacity.
-- [ ] Explained cluster-mode limits on multiple keys, stale reads, and failover.
-- [ ] Set an explicit limit and degradation policy for database fallback after total cache loss.
+The way out: let each shop server keep shoe 42 in its own memory for one second. With 40 servers, the cache gets only about 40 requests per second for it.

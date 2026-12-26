@@ -1,151 +1,83 @@
 # Workflow and Long-Running Task Platforms
 
-A workflow platform durably stores execution state that spans multiple steps, waits, retries, and process restarts. It suits long-running work such as order fulfillment, data imports, approvals, and media processing, but does not automatically create a cross-service transaction among multiple business systems.
+Ana wants to rent a flat through a website. After her click, many things must happen:
 
-## Choosing between a task queue, scheduler and workflow
+1. Check her documents, with another company. This takes minutes or hours.
+2. Send her the contract.
+3. **Wait for her signature, up to 7 days.**
+4. Take the deposit.
+5. Order the keys.
 
-Start with the simplest solution:
+If she does not sign in 7 days, the flat must become free again.
 
-| Requirement | Suitable starting point |
-|---|---|
-| Completes quickly within one request | Synchronous service call |
-| One background action that can be retried independently | Queue + worker |
-| Multiple steps, conditional branches, waits, or compensation | Workflow engine |
-| Many independent tasks triggered at fixed times | [Job Scheduler](../../06-case-design/01-common-basic-system/06-job-scheduler/README.md) |
+## When a queue is not enough
 
-A clear signal to introduce a workflow platform appears when step state has spread across database fields, scheduled scanners, and multiple queues, and it is difficult to answer “which step is executing now?”
+You can build this with a [queue](../06-task-queues-and-pub-sub/README.md). Each step puts the next one into a queue. A column in the database says "waiting for signature". A program looks every hour for contracts that are too old.
 
-## Position in the System
+After a year, the logic is in five programs, three queues and one hourly job. Then Ana calls: "What about my flat?" Nobody can say where her case is now.
 
-```mermaid
-flowchart TD
-  C[Client] --> A[API] --> WP[Workflow Platform] --> AW[Activity Worker] --> B[Business service]
-  WP --> D["State and timers"]
+A **workflow platform** keeps this in one place. You write the steps one after the other, as in a normal program:
+
+```text
+check_documents(ana)
+send_contract(ana)
+signed = wait_for_signature(up to 7 days)
+if not signed: release_flat(); stop
+take_deposit(ana)
+order_keys(ana)
 ```
 
-The platform stores process progress and schedules the next step; workers execute business activities. Business facts should remain owned by business services or authoritative databases. Workflow history should not become the authoritative data for orders, payments, or inventory.
+The platform remembers for each case which steps are done. The program can be restarted in the middle, and the case goes on where it was.
+
+| What you need | Take |
+|---|---|
+| The answer comes in a moment | A normal call |
+| One job in the background | A queue |
+| Many steps, long waits, "where is it now?" | A workflow platform |
+
+Well-known products are Temporal and AWS Step Functions.
 
 ## Workflow state, activities and timers
 
-- **Workflow instance / execution:** one process instance with a stable business ID.
-- **Step / state:** current process state or state-machine node.
-- **Activity / task:** an external business action performed by a worker.
-- **Timer / delay:** a durable wait that does not occupy an application thread.
-- **Signal / event:** a change delivered by an external system to a running process.
-- **Query / status:** a read of process progress.
-- **History / checkpoint:** durable records the platform needs to recover execution.
+How can a program wait for 7 days? No program really runs all that time. The platform writes a diary for each case:
 
-Products use different names and programming models, but a design must always answer: who stores process state, who performs side effects, how the same execution is identified, how long state is retained while waiting, and how old instances continue after a code upgrade.
+```text
+case ana-88
+1  check_documents   done, result: ok
+2  send_contract     done
+3  waiting for a signature, until 14 March, 12:00
+```
 
-## Success Semantics
+Now it stops, and nothing uses a processor. When Ana signs, the website sends the message "ana-88 is signed" to the platform. It wakes the case up, reads the diary, and goes on with step 4. If nobody signs, the clock wakes it on 14 March.
 
-In this design, the API returns `202 Accepted` and an `operation_id` only after the workflow platform has durably recorded the execution. The status code alone does not guarantee persistence or completion. The caller later obtains the final result through a status API, webhook, or event.
+So there are two parts. The **platform** keeps the diary and the clocks. Your own programs, the **workers**, do the real steps. One such step is called an **activity**.
 
-Expose distinct states:
+### A step can still run twice
 
-- Accepted: the platform durably recorded the execution.
-- Running/Waiting: processing continues or awaits an external condition.
-- Succeeded: every required step in the business definition completed.
-- Failed: automatic retries ended and business or human handling is required.
-- Cancelled: future scheduling stopped; external side effects that already occurred may not have been undone.
+The worker takes the deposit of €1,500 and crashes before it can say "done". In the diary, step 4 is open. So the platform tries it again, and Ana pays twice.
 
-The platform stores “what to do next,” but cannot automatically combine an activity and an arbitrary external database update into one atomic commit. If an activity times out or its worker crashes, the platform may schedule it again, so external side effects still need to be idempotent or reconcilable. See [Idempotency, Retries, and Deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md) for the principles.
+The platform cannot know better. It sees only that no answer came. This is the same as with a queue, and the medicine is the same: send a fixed number with the payment, for example `ana-88-deposit`. The bank sees the number for the second time and does not take the money again. See [idempotent APIs](../../02-core-concepts/06-idempotency-retry-and-deduplication/02-idempotent-api-and-external-side-effect.md).
 
-## Layers of Timeouts and Retries
+And say for each step what to do when it fails:
 
-At minimum, distinguish:
-
-| Time limit | What it constrains |
+| What went wrong | What to do |
 |---|---|
-| Overall workflow limit | Maximum duration of the entire business process |
-| Step/activity limit | How long one business action should run |
-| Queue/schedule-to-start limit | How long a task remains meaningful while queued |
-| Heartbeat limit | Maximum gap between liveness reports; track actual progress separately |
-| Retry backoff / maximum attempts | Automatic-recovery cadence and stopping condition |
+| The bank does not answer | Try again after 10 seconds, then 20, then 40 |
+| The card has expired | Do not try again. Ask Ana for another one |
+| The keys cannot be ordered, but the deposit is paid | Give the money back and release the flat |
 
-A timeout means that no definite result arrived in time; it does not mean that an external action did not occur. Classify errors for retries: throttling and temporary network failures may use backoff; invalid parameters and permission denials should usually fail immediately; persistent business conflicts may require human judgment. Do not independently retry the same action at every gateway, workflow, and SDK layer.
+The last line is not an "undo" button. You must write the step "give the money back" yourself. This is a [saga](../../02-core-concepts/09-concurrency-control-and-distributed-transactions/03-local-affairs-2pc-and-saga.md).
 
-## Waits, Callbacks, and Human-in-the-Loop Steps
+### What does the website say to Ana?
 
-When waiting for an external event, the workflow should sleep durably instead of holding a worker thread or polling frequently. External callbacks need a stable workflow ID, event ID, authentication, and rules for late events.
+It cannot wait for 7 days with an open page. It answers at once: "We have your request, number 88." With this number, she can always look: "waiting for your signature". Answer only *after* the platform has written the case down. Otherwise, you promise something that may be lost.
 
-Human approval especially requires definitions for:
+## Versioning and upgrades
 
-- wait duration and the default result on timeout;
-- who may approve and what audit trail is retained;
-- how duplicate submissions and withdrawal are handled;
-- whether a late approval is ignored after the process was cancelled or advanced;
-- whether platform retention covers the longest business wait.
+On 10 March, you want to add a step: after the signature, check the bank account. But 600 cases are in the middle, and some of them have the signature behind them.
 
-## Versioning and Upgrades
+A normal program is simply replaced. Here, the platform wakes up an old case and goes through its diary with the new program. The diary of one case says "signature, deposit". The new program expects "signature, bank check, deposit". The two do not fit together, and the case stops with an error.
 
-A workflow may run for days or months, so old instances remain active when new code is released. Determine which compatibility model the product uses: a versioned state machine, continued execution of the old definition, version branches in code, or migration to a new instance.
+The simplest way out: **old cases finish in the old version, and new cases start in the new one.** Keep the old version for as long as there are cases that use it. Here, that is a bit longer than 7 days. Then delete it.
 
-Avoid:
-
-- deleting steps that old instances still access;
-- changing step semantics while reusing the same version;
-- new workers that cannot parse old inputs or histories;
-- introducing nondeterministic behavior into workflow logic in a replay-based engine;
-- discovering only after deployment that old processes cannot be cancelled, compensated, or queried.
-
-Exact constraints depend on the product's programming model and should be validated in selection and upgrade exercises.
-
-## Capacity planning and configuration
-
-Selection and capacity planning should consider at least:
-
-- workflow and activity starts per second;
-- number of concurrently running, waiting, and timed instances;
-- step count, history size, and maximum lifetime per instance;
-- average and tail activity latency, retry amplification, and worker concurrency;
-- payload and result size; large objects should live in external storage and be passed by reference;
-- quotas for platform APIs, status queries, timers, signals, and history retention;
-- separate worker queues by tenant, workflow type, or activity.
-
-Worker concurrency is constrained not only by CPU but also by downstream database connections, third-party API quotas, and business ordering. Fast dispatch by the platform does not mean a downstream service can accept work safely.
-
-## Failure Behavior
-
-| Scenario | What the platform/caller observes | What the application must handle |
-|---|---|---|
-| Worker crashes | Activity is rescheduled after timeout | Side effects that occurred but were not recorded |
-| Activity returns an unknown outcome | Process enters failure or retry | Query external state, then decide whether to retry |
-| Platform briefly unavailable | Cannot start, signal, or query; existing executions recover according to product contract | Client timeout and unknown acceptance result |
-| Downstream keeps failing | Retries, increased delay, and eventual failure | Stopping condition, degradation, and human handling |
-| Poison workflow | One instance repeatedly fails or its history grows excessively | Isolation, fixed version, and redrive |
-| Incompatible worker deployment | Old instances fail at particular steps | Version routing and rollback |
-| Duplicate or late signal | A step may be triggered again or the event rejected | Event identity and state-machine validity |
-
-Observability must cover both platform and business: start/completion/failure rates, end-to-end age, queue and run time per step, retry reasons, worker saturation, stuck instances, and missing orders found through reconciliation against business state. A workflow showing success is still insufficient to prove that every external system is correct.
-
-## Common Products
-
-| Product form | Typical product | Characteristics and considerations |
-|---|---|---|
-| Durable execution platform | Temporal | Code-defined workflows, activities, timers, and signals; requires understanding determinism and version-upgrade constraints |
-| Cloud state machine | AWS Step Functions | Managed state machines and service integrations; examine transitions, execution types, history, and cost |
-| Cloud function orchestration | Azure Durable Functions | Integrates with Functions; examine orchestrator replay rules, storage, and hosting plan |
-
-Compare programming model, degree of management, execution and history-retention limits, long timers, signals/callbacks, versioning strategy, observability, private networking and compliance, throughput quotas, and billing units. Product syntax is not the focus of system design, but product limits directly alter the business contract.
-
-## What the Platform Does Not Do for the Application
-
-- It does not define the business state machine or valid transitions.
-- It does not give arbitrary external activities exactly-once side effects.
-- It does not automatically generate correct compensation actions.
-- It does not decide which errors are retryable or when to involve a human.
-- It does not replace an authoritative business database, reconciliation, or auditing.
-- It does not automatically solve cross-version compatibility or tenant fairness.
-
-For Saga business semantics, see [Local Transactions, 2PC, and Saga](../../02-core-concepts/09-concurrency-control-and-distributed-transactions/03-local-affairs-2pc-and-saga.md). Compare [Sagas and business workflows](../../05-general-design-patterns/06-saga-and-business-workflow/README.md) with [long-running task submission and execution](../../05-general-design-patterns/04-long-running-task-submission-and-execution/README.md).
-
-## Interview Checklist
-
-1. Why is Queue + worker no longer sufficient?
-2. Where do workflow state and authoritative business facts reside, respectively?
-3. What do 202 Accepted, activity success, and whole-business success each mean?
-4. If an activity times out after its side effect actually occurred, how does the system recover?
-5. How are waits, cancellation, late signals, and human intervention defined?
-6. How do long-running instances continue across code versions?
-7. How are platform and business data reconciled to find stuck or missing processes?
+So do not write workflows that live for ever. A case that ends after two weeks lets you clean up after two weeks.
