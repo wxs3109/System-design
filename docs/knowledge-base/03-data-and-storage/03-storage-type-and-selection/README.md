@@ -1,160 +1,54 @@
 # Choosing storage by access pattern
 
-Start with **data shape, access patterns and correctness requirements**. “SQL or NoSQL?” is too broad. A category does not tell you whether a particular store supports the required transactions, indexes or failure behavior.
+A website sells used bicycles. It has 500,000 ads of about 2 KB, and at the busiest hour 300 of them are opened per second. In an interview, somebody says: "For so much data we need NoSQL."
 
-## Requirements before products
-
-Use the [data inventory and access patterns](../01-data-inventory-source-of-truth-and-access-pattern/README.md) to document:
-
-| Dimension | What to establish |
-|---|---|
-| Role | Entity, event, blob or rebuildable view |
-| Reads | Point lookup, range, search, spatial query, traversal or aggregation |
-| Writes | Insert, replace, patch, conditional update or append |
-| Correctness | Uniqueness rules, atomic changes and concurrent writers |
-| Scale | Peak QPS, record size, growth, retained bytes and hot fraction |
-| Latency and freshness | How long callers can wait and how old results may be |
-| Lifecycle | Retention, export, deletion, archiving and rebuilding |
-| Operations | Skills, regions, compliance, quotas, cost and hosting |
-
-For example, a post needs lookup by ID and stable pagination by author, creation time and ID. The store must enforce uniqueness of creation requests and update content and visibility atomically. Compare candidates against those requirements.
-
-## Shortlisting storage types
-
-| Dominant requirement | Starting point | Check before choosing | Example products |
-|---|---|---|---|
-| Multi-row transactions and constraints | Relational database | Transaction scope and scaling limits | PostgreSQL, MySQL, SQL Server |
-| Lookup by complete key | Key-value store | Non-key access paths | DynamoDB, Azure Cosmos DB (selected APIs), Redis |
-| Bounded nested objects | Document store | Schema compatibility and size limits | MongoDB |
-| Ordered ranges under known keys | Wide-column store | Partition skew and ad hoc queries | Cassandra, ScyllaDB, Bigtable |
-| Keyword relevance | Search engine | Index lag and access checks | Elasticsearch, OpenSearch |
-| Frequent multi-hop traversal | Graph database | Traversal cost at high-degree nodes | Neo4j |
-| Measurements over time | Time-series store | Label cardinality and retention | InfluxDB, Prometheus, TimescaleDB |
-| Large immutable bytes | Object storage | Version and range semantics | Amazon S3, Azure Blob Storage, Google Cloud Storage |
-| Shared mounts and directories | File storage | File update and locking semantics | Amazon EFS, Azure Files |
-| Historical scans and aggregation | Analytical storage | Ingestion lag and resource isolation | Snowflake, BigQuery, Redshift, Fabric Warehouse |
-
-These examples are starting points. Guarantees vary by product, API and configuration.
+Do the numbers first. 500,000 × 2 KB = 1 GB. That fits into the memory of a laptop. 300 simple reads per second are easy for one ordinary database. Nothing here asks for anything special.
 
 ## Relational databases
 
-Start here when operations need unique keys, foreign keys, check constraints, joins or transactions across related rows. Booking is a good example: preventing two active reservations for the same seat matters more than the product label.
+So begin with a relational database, such as PostgreSQL or MySQL. It is the best first choice, because it can do three things that are hard to add later:
 
-An ordered index can support point lookups and bounded ranges. Large joins and transactions still cost resources, and every extra index adds storage and write work. A relational model does not imply one machine. Verify constraint and transaction scope across partitions, connection limits, online schema changes, failover behavior and recovery.
+- **Several changes together.** The bicycle is marked as sold and the order is saved, or neither.
+- **Rules.** One bicycle can have at most one paid order. The database refuses the second.
+- **New questions.** Next month, somebody wants all red bicycles below €200. You write a query and perhaps add an index. The tables stay as they are.
 
-## Key-value stores
+You need a reason to leave it. The reason is always a *question that it answers badly*:
 
-A complete key identifies a value. Sessions, configuration records and counters can fit this pattern if the store supports the required updates. Check whether a change rewrites the full value, whether conditional updates are atomic, and whether batches span a transaction. Large values can dominate network traffic.
+| The site needs | Why it is hard here | Kind of store | Examples |
+|---|---|---|---|
+| 5 million photos of 3 MB | 15 TB of bytes that nobody searches | Object storage | Amazon S3, Azure Blob Storage |
+| "Light gravel bike for children", best match first | Words in a text, sorted by how well they fit | Search engine | Elasticsearch, OpenSearch |
+| Sales per city over five years | Reads millions of rows for a few numbers | Analytical storage | BigQuery, Snowflake |
+| The login of each visitor, 50,000 times per second | One tiny lookup, very often | Key-value store | Redis, DynamoDB |
 
-Do not assume efficient joins, arbitrary filters or ad hoc aggregation. Non-key queries may need secondary indexes or derived views. A persistent cache is not automatically a source of truth: verify what survives acknowledgment, failure and recovery.
+In each row, look at the first column. The need comes first, and the kind of store follows from it.
 
-## Document stores
+## What the other kinds give and take
 
-A bounded document works well when related fields are usually read and written together. Catalog entries can have different optional attributes by category. Keep inventory, pricing and orders separate if their lifecycles or concurrency needs differ.
+Every other kind is very good at one thing, because it gave up another. Always know both.
 
-Flexible schemas still require compatibility rules. Unbounded arrays increase read cost and update contention. Verify field indexes, uniqueness and cross-document transaction support. See [embedding versus references](../02-data-model-primary-key-and-schema/03-data-organization-and-schema-contract.md#embedding-versus-references).
+**Key-value store.** You have the key, and you get the value. That is all, so it is fast and easy to spread over many machines. *The price:* for "all visitors from Berlin", it must read everything. Use it for logins, counters and shopping carts.
 
-## Wide-column stores
+**Document store,** such as MongoDB. One document holds everything about one thing, and each can have different fields. A bicycle has a frame size, a lamp has a brightness. *The price:* rules between documents are weaker or slower. And first check whether a JSON column in your relational database is enough.
 
-For sustained writes and predictable ranges, design the layout around a partition key and ordered fields. A typical query identifies one partition and reads a limited page in order. Check what happens to the busiest partition and whether new filters would require broad scans.
+**Wide-column store,** such as Cassandra. It takes very many writes on many machines, and reads one piece in order: "the last 50 messages of chat 7". *The price:* you choose the key for exactly this question. For another question, you store the data a second time in another order.
 
-Different query directions may require separate layouts. Name the authoritative record and define how to rebuild the others. Verify secondary indexes, aggregation, batching and atomicity rather than assuming they work across partitions. See [partitioning and hotspots](../../02-core-concepts/08-partition-sharding-and-hotspot/README.md).
+**Search engine.** It keeps a list for each word: "gravel" is in ads 12, 80 and 311. This is called an **inverted index**. *The price:* it is a copy, and it is a little late. Before you show an ad, check that it still exists.
 
-## Search engines
-
-An inverted index maps terms to documents. It can support tokenization, relevance ranking, filtering and log search. For post search:
-
-1. Commit the post to its authoritative database.
-2. Build or update a versioned search document from the committed change.
-3. Retrieve ranked candidate post IDs for a query.
-4. Check current visibility, deletion and permissions before returning results.
-
-Set a target for indexing delay and plan for mapping changes that require rebuilding. Search results do not authorize access or establish current inventory. See [derived read models](../../05-general-design-patterns/02-read-scaling-and-derived-read-model/README.md).
-
-## Graph databases
-
-Consider a graph database when frequent queries traverse several edges, filter paths or explain relationships, as in permission inheritance. “Who follows me?” and “Whom do I follow?” each require only one hop. Two ordered indexes may suffice. Infrequent historical traversals may fit an analytical workload instead.
-
-## Time-series stores
-
-Metrics and device telemetry often arrive as timestamped measurements. Typical queries filter by labels and time range, aggregate into windows and downsample older data. Verify label cardinality, late arrivals, query window limits and separate retention periods for raw and aggregate data. An order with a creation timestamp is not necessarily a time series: the access pattern decides.
-
-## Object storage versus file storage
-
-| Location | Video example |
-|---|---|
-| Metadata database | `video_id`, `owner_id`, `state`, `object_key`, `object_version`, `size`, `checksum` |
-| Object storage | Original video bytes and derived rendition files |
-
-Use [object storage](../06-large-object-and-object-storage/README.md) when clients transfer large objects by key or byte range. Keep queryable metadata in the database. If an application needs shared mounts, directories, random writes or file locking, evaluate file storage and verify the exact semantics.
-
-## Transactional and analytical storage
-
-Online transactions typically touch a few records per request. Reports may scan years of history but read only a few columns. A columnar warehouse or an analytical engine over lake data can skip irrelevant columns and aggregate the rest in batches.
-
-Keep unbounded analytical queries from competing with online requests for connections, CPU, and I/O. See [Online and Analytical Data](../07-online-data-and-analytical-data/) for what to copy. The [data pipeline](../../05-general-design-patterns/07-batch-and-streaming-data-pipeline/) can extract data and transform it before loading (ETL) or load it first and transform it in the target store (ELT).
+Two more kinds answer rarer questions. A **time-series store** keeps measurements, such as the temperature every ten seconds, and deletes old ones cheaply. A **graph database** follows many connections in a row: "friends of friends of friends". One step, "who follows me?", needs only an index.
 
 ## When to add another store
 
-1. Identify a frequent query the current store cannot support economically.
-2. Test a better index, bounded denormalization or an offline query first.
-3. Name the authoritative source and the owner of the new copy.
-4. Define freshness, deletion, rebuilding and verification requirements.
-5. Budget for deployment, monitoring and schema evolution.
+To find ads with the word "gravel", the site reads the text of all 500,000 ads. This takes four seconds. The target is half a second. Is it time for a search engine?
 
-For example, relevance-ranked full-text search may justify an index separate from the post database if the existing query path cannot meet the target.
+Not yet. First try what you already have. PostgreSQL can keep an index of words, too. With it, the same search takes 0.2 seconds. The problem is solved, and nobody has to run a second system.
 
-## Storage contract verification
+Two years later there are 20 million ads. People type "gravle" and expect to find "gravel". The best match should come first, in five languages. *Now* the database cannot reach the target, and you have measured it.
 
-| Verification items | Conclusions to record |
-|---|---|
-| API and query | Which keys, filtering, sorting, paging and batch operations are supported |
-| Atomic boundaries | Single record, single key range, or multi-record transaction |
-| Constraints | Unique keys, conditional updates, foreign keys, or application-side checking capabilities |
-| Index | Type, quantity, online build, size and write cost |
-| Data Limits | Maximum record size, request size, partition size, result count and retention period |
-| Visible Behavior | What the client sees during read-after-write, timeouts, and failovers |
-| Lifecycle | Time to live (TTL): how long before a record expires. Check when expired data is actually deleted, as well as backup, recovery, export, and data residency. |
-| Capacity costs | Peak read and write, storage, network and backend maintenance costs |
-| Operations | Scaling, upgrades, monitoring, quotas, SLAs and team responsibilities |
+A second store costs more than its bill. Before you add it, write three sentences:
 
-A CAP label cannot tell the caller what happens after a timeout or failover. Record the observable behavior of each operation.
+1. **Who is right?** The ads table. The search engine has a copy.
+2. **How late may it be?** A new ad can be found after one minute. A deleted ad is never shown.
+3. **What if it is lost?** We build it again from the ads table. Until then, people can browse by category.
 
-## Storage choices by case
-
-### News Feed
-
-| Data | Access Patterns | Common Starting Points |
-|---|---|---|
-| Post authoritative record | Lookup by ID, pagination by author, editing and deletion | Relational database or document store |
-| Follow relationship | One-hop ordered reading in both directions | Relational database or key-value store with forward and reverse indexes |
-| Timeline | Read the latest page by viewer and sort key | Key-value or wide-column layout |
-| Text search | Keywords and relevance | Derived search index |
-
-A single relational database can serve the first three paths initially. Split them only when measurements show a capacity or latency problem.
-
-### YouTube
-
-| Data | Access Patterns | Common Starting Points |
-|---|---|---|
-| Video metadata | Query by ID, owner, and status | Relational database or document store |
-| Original video and transcoded files | Large object upload, range reading, life cycle | Object storage |
-| Title and description search | Full text and relevance | Derived search index |
-| Playback events and reports | High-volume appends, historical aggregation | Event log and analytical storage |
-
-### Booking
-
-Start with a relational database when inventory and reservations require conditional updates, uniqueness and multi-row transactions. A search or spatial index can suggest hotels, but confirm price and availability with the authoritative services before booking.
-
-## Storage selection pitfalls
-
-Popularity does not establish a guarantee. Neither “relational databases cannot scale” nor “NoSQL needs no schema” is a valid shortcut. Compare the simplest viable design with the cost of adding a store, then test latency and throughput against representative data and skew.
-
-## Interview decision sequence
-
-1. Identify authoritative records and derived copies.
-2. List two to four important access patterns.
-3. Specify the required correctness guarantees.
-4. Choose the simplest storage type that meets them.
-5. Describe one limitation and the measurement that would justify a change.
-6. For another store, explain who owns each fact, how fresh the copy must be and how to rebuild it.
+In an interview, answer in the same form: the need, the simplest store that meets it, and its limit. "Orders go to PostgreSQL, because the bicycle and the order must change together. With 1 GB of ads and 300 reads per second, one machine is enough. If writes grow beyond one machine, I would split by seller."

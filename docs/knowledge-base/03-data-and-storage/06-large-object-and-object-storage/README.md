@@ -1,164 +1,102 @@
 # Large objects and object storage
 
-Images, videos, archives and model files have different access patterns from ordinary database rows. Store queryable metadata in a database and transfer large byte streams through object storage when their bandwidth, retention or scaling requirements differ.
+A language school lets its teachers upload videos. One video is 500 MB. There are 10,000 of them, so 5 TB. All the other data of the school, such as students and bookings, is 20 GB.
+
+Put the videos into the database, and it grows from 20 GB to about 5 TB. Every full backup copies all the videos again, although a video never changes. And while a student watches, the database sends bytes for minutes instead of answering queries.
+
+So split each video in two:
+
+| | The information *about* the video | The video itself |
+|---|---|---|
+| Contents | Title, teacher, length, state, address of the file | 500 MB of bytes |
+| Size | 1 KB | 500 MB |
+| You ask | "All videos of this teacher, newest first" | "Give me this file, bytes 90 to 100 million" |
+| Place | Database | Object storage |
+
+**Object storage,** such as Amazon S3, keeps files under a name, the **key**. It is cheap, it grows without your help, and it can send a part of a file. It does not know teachers or titles. So everything that you want to find by goes into the database.
 
 ## When a database blob makes sense
 
-Small, infrequent objects can be simpler to store as binary fields when their bytes must commit atomically with a business row. For a video platform, large streams would also consume database I/O, replication and backup capacity. Direct uploads and byte-range downloads can keep that traffic off application servers.
-
-## Metadata and content
-
-| Location | Contents | Typical operations |
-|---|---|---|
-| Metadata database | Owner, status, visibility, key, size, type, checksum and version | Lookup by ID, list by owner, check permissions |
-| Object storage | Source bytes, renditions, thumbnails and segments | Upload, fetch, read a range or delete a version |
-
-Persist the object key and version, not a temporary upload or playback URL.
-
-```text
-MediaAsset
-  asset_id
-  owner_id
-  object_key
-  content_type
-  size_bytes
-  checksum
-  state          // PENDING, READY, DELETING, DELETED
-  object_version
-  created_at
-```
-
-The metadata determines ownership and permitted use. Knowing a storage key does not grant permission to read the bytes.
+A signature under a contract is 5 KB, and it must be saved together with the contract, or not at all. Leave it in the database row. Two places are only worth it if the files are large or many.
 
 ## Object storage capabilities to verify
 
-| Capability | Design question |
-|---|---|
-| Key access | Can the caller retrieve the intended object version by key? |
-| Capacity and throughput | What are the request, bandwidth and size limits? |
-| Range reads | Can playback or a resumed download fetch only the bytes needed? |
-| Tags | Which attributes can be queried without a separate database? |
-| Versioning | How are older versions retained, billed and deleted? |
-| Lifecycle | How long does an archived object take to restore? |
-| Integrity | Which checksum covers the bytes? Do not assume an ETag is a content checksum. |
-| Signed URLs | Who authorizes issuance, what access is granted, when does it expire, and can access be revoked early? If so, how? |
+The videos should not pass through your application servers. 200 students who watch at 5 Mbit/s need 1 Gbit/s, and your servers would do nothing but carry bytes. So let the phone talk to the object storage directly:
 
-Also verify read, overwrite, listing and cross-region recovery behavior for the chosen configuration.
+1. The phone asks your server: "May I watch video 42?"
+2. The server checks the student's booking. Then it creates a **signed URL**: an address that works only for this file, and only for ten minutes.
+3. The phone loads the video from the object storage with this address.
+
+The same works for uploads. Your server decides *who may*, and the storage moves the bytes.
+
+A signed URL is like a key that you hand out. Whoever has it can use it until it expires. So keep the time short, and never save the URL in the database. Save the key of the file.
 
 ## Immutable object versions
 
-Write new content under a new key or version. Verify it, then conditionally switch the metadata reference. This keeps workers on a known input, avoids reusing stale cache entries when the version is part of the cache key, and permits rollback while the old bytes are retained.
+A teacher uploads a better version of video 42. It is tempting to write it over the old file. But the upload takes three minutes. What does a student see who is watching now? And if the new file is broken, the old one is gone.
 
-For example:
+So never overwrite. Give the new file a new key:
 
 ```text
-tenant/42/assets/9f3a/source/v1
-tenant/42/assets/9f3a/hls/720p/build-17/segment-00042.ts
+videos/42/v1.mp4
+videos/42/v2.mp4
 ```
 
-A tenant prefix helps organize objects but does not enforce access control. Check ownership and permissions against authoritative metadata.
+The database row says which one is valid. When `v2` is complete, change this one field from `v1` to `v2`. Students who have started keep `v1`, and new ones get `v2`. If something is wrong with it, change the field back.
 
 ## Upload completion versus publication
 
-An object upload and a database commit are usually separate operations. Model their boundary explicitly:
+An upload touches two systems, and no transaction covers both. So go through states:
 
-1. Create `PENDING` metadata and allocate a key for this upload.
-2. Upload the bytes and capture the exact version.
-3. Verify existence, size and checksum. For a playable asset, also verify the required renditions and manifest.
-4. Change `PENDING` to `READY` only if the metadata still refers to the expected version and publication is allowed.
-5. Serve only authorized requests for `READY` assets. A repeated completion request for the same version must not publish twice.
+1. Save a row with the state `PENDING` and the key of the future file.
+2. The phone uploads the file.
+3. The server checks that the file is there and has the right size and checksum.
+4. It sets the state to `READY`. Only `READY` videos are shown.
 
-A successful upload followed by a failed metadata update can leave unreferenced bytes. An incomplete upload can leave metadata without a usable object. Reconcile pending records and objects, retry recoverable work, and clean up only after checking for active uploads and live references. See [long-running task execution](../../05-general-design-patterns/04-long-running-task-submission-and-execution/README.md).
+Now look at the ways to fail. If the phone gives up in step 2, there is a `PENDING` row without a file. Nobody sees it. If the server stops before step 4, there is a file that nobody sees. Neither harms a student. A job that runs every night finds rows that have been `PENDING` for more than a day. It finishes them if the file is good, or else it deletes both.
 
-## Syncing large files: blocks, manifests and a change log
-
-An architect edits one 38 MB building model on an office PC and on a site laptop. Sending the whole file after every small edit wastes bandwidth, and a dropped connection starts the upload again. The laptop must also learn that something changed, even after a day without a network.
-
-### Blocks and a manifest
-
-Cut the file into blocks of a fixed size, here 8 MB. Name each block by a hash of its content (for example SHA-256), so the same bytes always have the same name. The 38 MB file has four full blocks and one of 6 MB.
-
-A file version is then a **manifest**: the ordered list of its block hashes.
-
-```text
-model.bin, version 3 = [h1, h2, h3, h4, h5]
-model.bin, version 4 = [h1, h2, h9, h4, h5]   // one edit inside the third block
-```
-
-Blocks are never changed, only added. Version 4 shares four blocks with version 3, so keeping old versions is cheap. The bytes live in object storage; the manifests, versions and owners live in the metadata database.
-
-### Upload only what is missing
-
-1. The PC sends the new manifest and asks which blocks the server lacks. Answer: `h9`.
-2. It uploads `h9` directly to object storage. The server checks that the bytes match the hash.
-3. It commits the manifest with the version it started from: "make this the next version if the current version is still 3".
-
-The upload is 8 MB instead of 38 MB. After a lost connection, the PC asks step 1 again and sends only the blocks still missing. Until step 3 commits, every other device keeps seeing version 3. A manifest may be committed only when all its blocks are present.
-
-Count a block as present only if this account already owns it or has just uploaded it. Otherwise, knowing a hash would be enough to get someone else's content.
-
-Fixed-size blocks have one weakness: inserting bytes near the start shifts everything after them, so nearly all later blocks change.
-
-### A change log lets a device catch up
-
-Comparing full file lists is slow and does not clearly show deletions. Instead, give each account (or shared folder) a log of changes with an increasing position. Write the log entry in the same transaction as the new version. That transaction also locks and increases the account's position counter, so entry 43 can never become visible before entry 42.
-
-| Position | Change |
-|---|---|
-| 41 | `model.bin` → version 3 |
-| 42 | `notes.txt` deleted |
-| 43 | `model.bin` → version 4 |
-
-The laptop saved position 41 before it went offline. It now asks for "everything after 41", receives 42 and 43, applies them in order, and only then saves 43. If it crashes halfway, it asks again from 41, so applying an entry twice must be harmless.
-
-A message such as "something changed" over an open connection makes this fast, but it is only a hint. A device also asks from its saved position when it reconnects and from time to time, so a lost hint delays the sync but loses nothing. If old log entries were removed and the position is too old, the device reads the full list once. The list must be one consistent snapshot, returned together with the log position it matches, say 57. The device then asks for everything after 57. If it read the list first and asked for the current position afterwards, a change made in between would be lost.
-
-### Two offline edits are a conflict
-
-Both devices have version 3 and both edit it offline. The PC commits first and creates version 4. The laptop then commits with base version 3 and is refused, as with any [optimistic version check](../../02-core-concepts/09-concurrency-control-and-distributed-transactions/02-optimistic-lock-pessimistic-lock-and-lease.md#optimistic-locking-with-versions-and-etags).
-
-The service cannot merge an arbitrary file. Do not pick a winner by device time either: clocks can be wrong, and one person's work would vanish silently. Save the laptop's edit as a second, clearly named file, and let the user decide.
-
-### Deleting blocks safely
-
-Several versions and files can use the same block, so deleting a file does not mean its blocks can go. Remove a block only when no kept version refers to it and no upload in progress needs it. A waiting period helps, and the commit must check again that its blocks still exist.
-
-### When not to use this
-
-For small files, or files that are written once and never edited, upload the whole object. Blocks, manifests and a log pay off when files are large, change a little at a time, and live on several devices.
+The other order would be worse: a row that says `READY` first, and then no file.
 
 ## Lifecycle and deletion
 
-Define retention periods for originals, derivatives, temporary parts and old versions. Specify which objects may be archived, how quickly they must be restored and when abandoned uploads can be collected.
+A teacher deletes video 42. Do it in two steps:
 
-Move an asset to `DELETING` to stop new publication and deny new access. Address already issued URLs and cached copies according to the revocation deadline. Track deletion of versions, derived files and cached copies. Mark `DELETED` when the defined cleanup checks pass, recording any legal holds or backup retention separately. Logical invisibility and physical erasure are different milestones.
+1. **At once:** set the state to `DELETING`. Nobody gets a new signed URL. The old ones end after ten minutes at the latest.
+2. **Later:** a job deletes `v1`, `v2`, the small preview pictures and the copies in the [CDN](../../04-Infrastructure-Components/05-cdn-and-edge-delivery/README.md). Then it sets the state to `DELETED`.
 
-## Case: YouTube-style video platform
+If you deleted the row first, you would lose the list of what to delete. Forgotten files stay, and you pay for them.
 
-For a [video streaming platform](../../06-case-design/02-specific-application-system/05-video-streaming/), distinguish these records:
+Old files can also become cheaper. Videos that nobody has watched for a year can move to a cheaper class of storage, where it may take hours to get them back. So first ask who would have to wait.
 
-| Data | Placement | Role |
-|---|---|---|
-| Video ID, author, title, visibility, processing status | Metadata database | Authoritative business record |
-| Original video | Object storage | Authoritative content object |
-| Renditions, manifests and thumbnails | Object storage | Rebuildable outputs |
-| Playback URL | Generated at runtime | Short-term access capability, not persistent identity |
-| Playback events | Event log or analytical store | Analytics input independent of metadata reads |
+## Syncing large files: blocks, manifests and a change log
 
-A verified source can be ready for transcoding before the video is ready for playback. Track the two states separately.
+An architect edits a building model of 38 MB on an office PC and on a laptop. Each small change would send 38 MB again. Three ideas make it better.
 
-## Related topics
+### Blocks and a manifest
 
-- [CDN and edge delivery](../../04-Infrastructure-Components/05-cdn-and-edge-delivery/README.md)
-- [Object storage system design](../../06-case-design/01-common-basic-system/05-object-storage/README.md)
+Cut the file into blocks of 8 MB, and name each block by a hash of its content. Equal content has an equal name. The file is then a list of names, the **manifest**:
 
-## Object storage checklist
+```text
+version 3 = [h1, h2, h3, h4, h5]
+version 4 = [h1, h2, h9, h4, h5]      one change, in the third block
+```
 
-- [ ] Justify where bytes and metadata live.
-- [ ] Persist a stable key and version rather than a temporary URL.
-- [ ] Verify the referenced version, size and checksum.
-- [ ] Define upload, publication and deletion transitions.
-- [ ] Detect orphan objects and dangling references.
-- [ ] For edited files synced across devices, commit a manifest against its base version and keep conflicts visible.
-- [ ] Set retention rules for originals, derivatives and temporary uploads.
-- [ ] Enforce authorization instead of relying on unguessable keys.
+The PC sends the new list and asks: "Which of these blocks do you not have?" The answer is `h9`. So it uploads 8 MB instead of 38. If the connection breaks, it asks again and sends only what is still missing. When all the blocks are there, the server makes the new list valid. Versions share blocks, so if you delete version 3, keep the four that version 4 still uses.
+
+### A change log lets a device catch up
+
+The laptop was off for a day. What has changed? Comparing all files would be slow. So the server keeps a numbered list of changes:
+
+| Position | Change |
+|---|---|
+| 41 | `model.bin` is now version 3 |
+| 42 | `notes.txt` was deleted |
+| 43 | `model.bin` is now version 4 |
+
+The laptop remembers that it has read up to 41. It asks for everything after 41, applies 42 and 43, and then remembers 43. This is the [cursor](../../02-core-concepts/10-time-ordering-and-unique-id/04-stable-ordering-and-cursor-pagination.md) that you know.
+
+### Two offline edits are a conflict
+
+Both devices start from version 3 and edit without a connection. The PC comes first and creates version 4. Then the laptop says: "Here is a new version, made from version 3." The server sees that version 3 is not the newest any more, and refuses.
+
+It cannot merge two building models. And if it simply took the later one, somebody's work would disappear without a word. So the laptop saves its edit as a second file, "model (laptop copy)", and the architect decides.

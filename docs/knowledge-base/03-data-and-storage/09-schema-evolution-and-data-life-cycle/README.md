@@ -1,121 +1,81 @@
 # Schema evolution and data lifecycle
 
-A safe change must work while old and new code coexist. Define how to migrate existing data, verify the result and retire obsolete representations without breaking recovery.
+A food delivery service stores the delivery fee as a number of euros: `fee = 3`. Now it wants fees such as €2.50. A developer changes the column to cents and multiplies everything by 100. It takes one minute, and the test was fine.
 
-## Field contracts
+But the service runs on 20 servers, and they get the new program one after another. For ten minutes, old and new servers work side by side. An old server reads `fee = 300` and asks a customer for 300 euros.
 
-Record each field's meaning, type, units, time zone, null semantics, default, writers, readers, sensitivity, retention rules and schema version. A default of `active` can incorrectly activate historical records whose status is unknown. A database default supplies a value, not its business meaning.
+Remember this about every change of a table: **for a while, the old program and the new program use the same data.** Both must understand it.
 
 ## Compatibility risks
 
-| Change | Risk | Safer approach |
-|---|---|---|
-| Add optional field | Old readers reject unknown fields or new readers encounter missing values | Test both directions and define absence explicitly. |
-| Add required field | Old writers omit it | Start optional, upgrade writers and backfill before enforcing. |
-| Rename field | Consumers use different names | Add the new field, support both, then retire the old one. |
-| Change type or unit | Old values are misinterpreted | Convert explicitly into a new field and reconcile. |
-| Delete field | A consumer still reads it | Verify that readers have migrated before stopping writes. |
-| Change an enumeration | Old code mishandles a new value | Preserve existing meanings and define safe handling of unknown values. |
-| Tighten uniqueness or references | Existing records violate the rule | Find and repair conflicts and prevent new ones before cutover. |
+Not every change is dangerous:
 
-A successful database schema change does not prove application compatibility. Include caches, search indexes, event consumers and offline jobs in the rollout plan.
+| Change | What the old program does | Safe? |
+|---|---|---|
+| Add a field that may be empty | Ignores it | Yes |
+| Add a field that must be filled | Does not fill it, and its insert fails | **No** |
+| Rename or delete a field | Looks for it and fails | **No** |
+| Change the meaning or the unit | Reads it wrongly, *without an error* | **No, and the worst** |
+
+So never change the meaning of a field. Add a new one with a new name, here `fee_cents`.
 
 ## Migration stages
 
-### Expand: add compatible structures
+The way from `fee` to `fee_cents` has small steps. After each one, everything works. And until the last one, you can go back:
 
-Add optional fields, tables or indexes without deleting the old structures. Verify old readers and writers still work.
+1. **Add** the field `fee_cents`. It is empty. Old programs do not notice.
+2. **Write both.** The new program writes `fee` and `fee_cents`. It still reads `fee`.
+3. **Fill in the old rows.** When *all* servers write both, a job sets `fee_cents = fee * 100` in every row where it is empty or does not match. This is called a **backfill**.
+4. **Check.** Is `fee_cents` filled everywhere, and is it always 100 times `fee`?
+5. **Read the new field.** Still write both. If something is wrong, go back to reading `fee`.
+6. **Stop writing the old field,** and some days later delete it.
 
-### Adopt: support both representations
+The first steps add, and only the last one removes. This is called **expand and contract**.
 
-Deploy code that understands both versions. If writers temporarily maintain both, name the authoritative value and define how partial failures are detected and repaired.
-
-### Backfill: convert existing records
-
-Process history in bounded batches. Save checkpoints, allow pausing and make retries idempotent. Keep up with changes made by active writers.
-
-### Verify: reconcile data and invariants
-
-Check coverage, individual fields, uniqueness, references, summaries and business invariants, not just row counts. Isolate records that cannot be converted and resolve discrepancies before switching.
-
-### Cut over: switch reads and write authority
-
-Switch reads only after the target meets the agreed checks. Track the change of write authority separately. Prevent stale writers from updating the old representation and compare results during the rollback window.
-
-### Contract: retire old structures
-
-After consumers have migrated and rollback no longer depends on the old format, stop compatibility writes. Remove obsolete fields, indexes and code in a later release. Keep the means to interpret retained backups and historical events.
+When may the first fee of €2.50 appear? Only after step 6. `fee` cannot hold it, so as long as anybody reads `fee`, it would be wrong.
 
 ## Protecting online updates during backfill
 
-A worker reads version 7 and computes a replacement. Before the worker finishes, a live request commits version 8. An unconditional write would overwrite newer data. Apply the conversion only if the expected source version still matches. On conflict, reread and recompute or skip an already migrated row.
+The job in step 3 must change 50 million rows while customers are ordering. Three rules:
 
-- **Idempotency:** identify work by record, source version and target format.
-- **Checkpoint:** persist a safe resume position and track changes after the initial snapshot.
-- **Rate limit:** reserve capacity for online traffic.
-- **Exceptions:** record failed conversions for repair and retry.
-- **Completion:** verify coverage and invariants, including writes that arrived during the scan.
-
-See [idempotency, retries and deduplication](../../02-core-concepts/06-idempotency-retry-and-deduplication/README.md) for replay semantics.
-
-## Invariants before and after cutover
-
-- Each item refers to a workspace in the same tenant.
-- Active reservations never exceed inventory.
-- Every ready asset references an existing, verified object version.
-- Old and new monetary amounts agree after unit conversion and the specified rounding rule.
-- Each business key identifies at most one active record.
-- Deleted objects remain inaccessible through search and feeds.
-
-Establish a baseline and repeat checks during and after migration. Sampling can expose errors but cannot prove that all permissions, tenant boundaries or amounts are correct. Use full checks or an equivalent reconciliation for critical guarantees.
+- **Small pieces.** Take 1,000 rows, save them, note how far you are, wait a moment, and take the next. One giant update could block other changes for a long time. At 5,000 rows per second, 50 million take about three hours. That is fine, because nobody is waiting.
+- **Safe to repeat.** If the job crashes, it starts again at the last note. Doing a piece twice must not hurt. `fee_cents = fee * 100` can run twice. `fee = fee * 100` cannot.
+- **Do not overwrite newer data.** The job reads a row with `fee = 3`. Before it writes, the shop changes the fee to 4. If the job now writes 300, it is wrong. So it says: "write 300 *if the fee is still 3*".
 
 ## Retention and deletion
 
-### Retention versus TTL
+Data also has an end. Decide for each kind of data how long it stays:
 
-Retention defines how long data must be kept. A time to live (TTL) is an expiration mechanism. Specify when the clock starts, when reads must stop, how legal holds work and whether sources, copies and backups expire separately. Verify actual cleanup timing rather than assuming physical removal at the instant of expiry.
+| Data | How long | Then |
+|---|---|---|
+| Position of the courier | 30 days | Delete |
+| Order | 1 year for the app, 10 years for the tax office | Move to cheap storage, then delete |
+| Shopping cart | 7 days without a change | Delete automatically |
+
+Many databases can delete automatically after a time. This is called **TTL**, time to live. It is often a little late. So if a code is valid for ten minutes, also check the time when you read it.
 
 ### Soft deletion, hard deletion and tombstones
 
-- **Soft deletion** marks a record, for example with `deleted_at`. Ordinary reads must enforce the marker. The retained bytes still exist.
-- **Hard deletion** removes the source record. Track references, object versions, indexes and analytical copies separately and preserve required cleanup evidence.
-- **A tombstone** records a deleted ID and version. Consumers must compare versions and reject stale updates so that a late event cannot recreate the object. Retain the marker through the replay and recovery window or provide an equivalent safeguard against older data.
+A restaurant deletes a dish. There are two ways:
 
-### Storage tiers
+- **Soft:** set `deleted_at = now`. The row stays, and every query must leave it out. You can undo it, and old orders can still show the name of the dish.
+- **Hard:** remove the row. It is gone, and it saves space.
 
-| Tier | Typical access | Design focus |
-|---|---|---|
-| Hot | Online requests for frequent reads | Low latency and sufficient capacity |
-| Warm | Occasional queries or recent history | Cost vs. query speed balance |
-| Cold | Rarely accessed | Recovery time and read charges |
-| Archive | Compliance retention; almost no online reads | Lowest cost, clear retrieval process |
+If a customer demands by law that their data be deleted, soft is not enough. And the copies count, too: the search index, the report store, the files.
 
-Before moving data, agree on retrieval latency, index availability and how callers learn that a restore has finished.
+There is one more trap. The dish is deleted, and then a late message arrives: "new price for this dish". A program that knows nothing of the deletion creates the dish again. So keep a small note, "dish 88 was deleted in version 5", for as long as old messages can still arrive. This note is a **tombstone**. You know it from [replication](../../02-core-concepts/03-cap-and-consistency-model/04-replication-quorum-and-conflict-handling.md#read-repair-anti-entropy-and-tombstones).
 
 ## Replicas, backups, derived data and archives
 
-| Data form | Main purpose | Recovery limits |
-|---|---|---|
-| Online replica | Serve reads or take over after a failure | Accidental changes may replicate immediately. |
-| Backup | Restore an earlier point in time | Requires a tested restore procedure and compatible readers. |
-| Derived data | Accelerate searches, feeds or reports | Rebuild from retained facts and versions, not the reverse. |
-| Archive | Preserve infrequently accessed history | Retrieval may be slow. Authority depends on the data contract. |
+On Tuesday at 15:00, somebody deletes the table of restaurants by mistake. You have four other copies. Which one helps?
 
-A replica is not an independent backup. A backup is not proof that recovery works. Specify backup expiration, restrictions on changing retained media and how to reapply deletions after restoring an old copy. See [failover and recovery objectives](../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/03-replication-failover-and-disaster-recovery.md).
+| Copy | Does it help? |
+|---|---|
+| **Replica** | No. It follows every change, so the table is gone there one second later |
+| **Search index** | Hardly. It has the names, but not the bank accounts |
+| **Archive** of old orders | No. It has other data |
+| **Backup** from last night | **Yes.** It shows an earlier moment |
 
-## Restoring an older schema
+A backup from last night knows nothing of Tuesday's changes. For these, you need the log of changes since then, too.
 
-1. Restore into an isolated environment and identify schema and event versions.
-2. Run the retained migration path to a supported format.
-3. Reapply deletions and permission revocations before reopening reads.
-4. Check business invariants and reconcile missing changes.
-5. Rebuild search indexes, caches and materialized views from verified data.
-
-## Migration and recovery checklist
-
-- [ ] Test old and new readers and writers against both formats.
-- [ ] Separate additive rollout from irreversible cleanup.
-- [ ] Make backfill retries safe and verify version checks, checkpoints and exception handling.
-- [ ] Reconcile coverage and invariants before and after cutover.
-- [ ] Define retention and deletion for sources, derived records, blobs and backups.
-- [ ] Test archive retrieval, tenant deletion and restoration from an older backup.
+One more thing is easy to forget. After the restore, customers who were deleted this morning are back. So delete them again before you open the system.
