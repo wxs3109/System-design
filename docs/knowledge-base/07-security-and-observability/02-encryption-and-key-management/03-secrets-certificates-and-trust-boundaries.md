@@ -1,110 +1,36 @@
-# Secrets, Certificates and Trust Boundaries
+# Passwords of programs
 
-## 1. What problem this solves
+The website of the doctor's office needs a password for its database. Where is it written?
 
-Every system has secrets: database passwords, third-party API keys, signing keys, TLS private keys, webhook secrets. They leak through source control, container images, environment dumps, CI logs, crash reports and screenshots. The design goal is: **fewer secrets, shorter lifetimes, narrower scope, and a rotation path that is exercised regularly**.
+## Not in the code
 
-## 2. The secret elimination ladder
+In many projects, it is in the code: `password = "sun123"`. Then everybody who can see the code has it, and so does everybody who ever copied it. If you delete the line, it is *still in the history* of Git. And if the project becomes public by mistake, programs find such a password within minutes.
 
-Prefer the highest rung available:
+There are better places. From good to best:
 
-1. **No static application secret** — workload identity: the platform attests the workload and the target trusts that identity (cloud managed identity, OIDC federation from CI to cloud, SPIFFE). Protect the resulting short-lived credentials.
-2. **Dynamic, short-lived secret** — a secrets manager mints a per-workload database credential valid for one hour (e.g. Vault dynamic secrets), revoked automatically.
-3. **Static secret in a secrets manager** — fetched at runtime by an authorized identity, rotated on schedule, access audited.
-4. **Secret in environment or config injected at deploy** — tolerable if sourced from a manager and not baked into images.
-5. **Secret in source code or image** — never.
+1. **A store for secrets.** The program gets the password from there when it starts. The store writes down who took which password, and you can change it in one place.
+2. **A password for one hour.** The store makes a new one for each program, and it ends by itself. A stolen one is soon worth nothing.
+3. **No password at all.** The cloud knows which program is running on which machine. So the program says "I am `letters`", and the platform confirms it. The database accepts this. Nobody has anything that could be stolen from a file.
 
-## 3. Secrets manager architecture
+Use number 3 where it is possible. Number 1 is for the passwords that others give you, for example the key of a payment company.
 
-```mermaid
-flowchart TB
-  subgraph Workload
-    A[App] -- reads file / SDK --> AG["Agent / CSI driver"]
-  end
-  AG -- workload identity --> SM[Secrets Manager]
-  SM -- envelope encrypted --> KMS[KMS]
-  SM -- audit --> LOG[(Audit log)]
-  ROT[Rotation function] --> SM
-  ROT --> DB[("Database: create new credential")]
-```
+But how does the program prove to the *store* who it is? Also with number 3. Otherwise you would need a password to get the password.
 
-Design points:
+**The passwords of your users are something else.** You never need to read them again, only to compare. So do not encrypt them. Save a slow **hash** of each one, for example with Argon2id, together with a random piece for each user (a salt). It cannot be calculated back.
 
-- Authentication to the secrets manager uses **workload identity** — otherwise you have a "secret zero" problem.
-- Fetch at **startup and on change**; cache in memory; tolerate the manager being briefly unavailable (serve only valid, unexpired cached values).
-- Do not put secrets in **environment variables** when avoidable: they are inherited by child processes and appear in crash dumps and `/proc`. Files on a memory-backed volume or SDK fetch are better.
-- **Per-environment, per-service** secrets. A shared "prod DB password" used by ten services cannot be rotated or attributed.
+## Changing a password while everything is running
 
-## 4. Zero-downtime rotation
+The database password must be changed. If you change it in the database first, all programs with the old one fail. If you change it in the programs first, they fail until the database knows the new one.
 
-Rotation fails when the consumer and the provider switch at different times. Use **two valid credentials** during overlap:
+So there must be a time in which **both are valid**:
 
-1. Start with credential A active.
-2. Create B at the provider while A remains valid.
-3. Publish B as current and mark A as previous.
-4. Reload consumers, including connection pools. Allow for cache and deployment delays.
-5. Check provider records for any remaining use of A.
-6. Revoke A and verify successful requests with B.
+1. The database accepts a second password. Both work.
+2. Give the new one to all programs, one after the other.
+3. Look: is anybody still using the old one?
+4. If nobody is, switch the old one off.
 
-The same pattern applies to JWT signing keys (JWKS with two keys), webhook signing secrets (send signatures with both), API Keys (multiple active keys per client), and TLS trust bundles (publish new CA before issuing from it).
+This is always the same pattern: first *both*, then change, then look, and only then take the old one away. You have seen it with the main key, and it is the same with certificates and with signing keys.
 
-Rotation that has never run is a rotation that will fail during an incident. Automate it and run it on a schedule so it is a routine path, not an emergency one.
+**And if a password has been stolen?** Then do not wait. Make a new one and *switch off the old one*, even if something breaks for a few minutes. Only after that look at what the thief did with it. Deleting the line from the code does not help, because the thief has it already.
 
-## 5. Certificates and PKI
-
-| Use | Issuer | Lifetime | Rotation |
-|---|---|---|---|
-| Public web endpoints | Public CA via ACME | Issuer policy | Automatic (cert-manager, managed LB certs) |
-| Internal mTLS | Private CA / mesh CA / SPIRE | Hours | Continuous, automatic |
-| Code / artifact signing | Dedicated signing keys in HSM, or keyless (Sigstore) | Varies | Key ceremony; transparency logs |
-| Client devices | Device CA | Months | Re-enrolment flow |
-
-- Keep the **root CA offline** or in an HSM; issue from intermediates so an intermediate can be revoked.
-- **Inventory** every certificate with owner and expiry; certificate expiry is a classic outage source.
-- Certificate Transparency logs let you detect mis-issuance for your domains; monitor them.
-
-## 6. Trust boundaries
-
-A trust boundary is any point where data or control crosses between components with different privilege. Draw them explicitly in a design (threat modelling, e.g. STRIDE):
-
-```mermaid
-flowchart TB
-  subgraph Internet[Untrusted]
-    U["Users / bots"]
-  end
-  subgraph Edge[Edge zone]
-    CDN["CDN / WAF"] --> GW[API Gateway]
-  end
-  subgraph App[Application zone]
-    S1[Services]
-  end
-  subgraph Data[Data zone]
-    DB[(Databases)]
-    KMS["KMS / Secrets"]
-  end
-  subgraph Ops[Operator zone]
-    OPS["Admin consoles, CI/CD"]
-  end
-  U --> CDN
-  GW --> S1
-  S1 --> DB
-  S1 --> KMS
-  OPS -. privileged .-> S1
-  OPS -. privileged .-> DB
-```
-
-At every arrow ask: is the caller authenticated, is input validated, is the channel encrypted, is the action authorized and audited? The operator zone and **CI/CD pipeline** are frequently the weakest boundary: a pipeline that can deploy to production can exfiltrate every secret. Protect it with OIDC federation (no static cloud keys), protected branches, required reviews, signed artifacts and provenance (SLSA).
-
-## 7. Leak response
-
-1. Detect: secret scanning in repos and CI, provider alerts (many vendors scan public GitHub for their key formats), anomaly on secret usage.
-2. Revoke/rotate immediately — assume it was used.
-3. Investigate usage through provider and audit logs.
-4. Remove from history only after rotation; history rewriting is not remediation.
-
-## 8. Failure modes
-
-- Secret manager outage at deploy time blocks all new pods → cache, regional replicas, startup grace.
-- Rotation job rotates the credential but a long-lived connection pool still uses the old one → re-establish connections or keep overlap long enough.
-- Same secret used across environments → staging compromise equals production compromise.
-- Secrets printed in error messages or debug logs → structured logging with redaction (see [Structured Logs, Correlation and Sampling](../04-logs-metrics-and-tracing/02-structured-logs-correlation-and-sampling.md#5-retention-cost-and-privacy)).
+**Certificates** also have an end date. One forgotten certificate, and at midnight nobody can get to the site any more. So let a program renew them, and let another one warn you 14 days before the end.

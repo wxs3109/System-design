@@ -1,101 +1,47 @@
-# Structured Logs, Correlation and Sampling
+# Logs: why did it happen?
 
-## 1. What problem this solves
+The metrics say: the payment service has errors since 19:12. Now you want to know what went wrong. The program has written it down. But the 60 machines write 30,000 lines per second.
 
-Free-text logs (`"Error processing order 123 for user bob"`) are cheap to write and expensive to use: you cannot filter, aggregate or join them reliably, and they leak data. At scale, logs become the largest observability cost. Structured, correlated and sampled logs keep the detail you need at a cost you can defend.
+## A line that can be found
 
-## 2. Structured logging
+This is how many programs write:
 
-Log key-value events, typically JSON, with a stable schema:
+```text
+Error while paying for Mia Berg, order 551, took 9 sec!!
+```
+
+A person can read it. But now try to find "all orders that took more than 5 seconds". This is hard, because each programmer writes the time in another way.
+
+So write **fields**:
 
 ```json
-{
-  "timestamp": "2026-12-13T08:15:02.113Z",
-  "severity": "ERROR",
-  "service.name": "checkout",
-  "service.version": "2026.12.13-4f2a",
-  "deployment.environment": "prod",
-  "cloud.region": "eu-west-1",
-  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
-  "span_id": "00f067aa0ba902b7",
-  "tenant.id": "t-7",
-  "event.name": "payment.authorization.failed",
-  "order.id": "o-991",
-  "payment.provider": "psp-a",
-  "error.type": "timeout",
-  "duration_ms": 3004,
-  "message": "payment authorization timed out"
-}
+{"time": "19:14:02.310", "level": "error", "service": "payment",
+ "event": "charge_failed", "order": 551, "took_ms": 9120,
+ "reason": "no_free_connection", "request": "a7f3"}
 ```
 
-Rules:
+Now you can ask: `event = charge_failed`, count by `reason`. The answer: 1,900 times `no_free_connection`, and 3 times something else. So you know where to look.
 
-- **Event name** is a stable identifier (`payment.authorization.failed`), not a sentence; the message is for humans.
-- Use **OpenTelemetry semantic conventions** for common fields (`service.name`, `http.request.method`, `http.response.status_code`, `error.type`) so tools and queries work across services.
-- **Resource attributes** (service, version, region, host/pod) are attached by the SDK, not hand-written.
-- **Severity means something**: ERROR = needs attention or indicates a failed operation; WARN = degraded but handled; INFO = significant business/lifecycle event; DEBUG = off in production by default, enable dynamically per service/tenant.
-- One event per meaningful thing, not one per function call.
+The most important field is the last one. When a request arrives at the first service, it gets a number, `a7f3`. Each service **passes it on** and writes it in each line. So a search for `a7f3` shows the whole story of one order, from all services in the right order:
 
-## 3. Correlation IDs and context
-
-```mermaid
-flowchart TB
-  C["Client<br/>request id r-1"] --> G["Gateway<br/>trace_id T"]
-  G --> A["Orders<br/>trace_id T, span a"]
-  A --> B["Payments<br/>trace_id T, span b"]
-  A -- message with traceparent --> Q[(Queue)]
-  Q --> W["Fulfilment worker<br/>trace_id T or link"]
+```text
+19:13:53.1  gateway   request a7f3 begins
+19:13:53.2  order     order 551 created
+19:13:53.2  payment   waiting for a connection
+19:14:02.3  payment   charge_failed, no_free_connection
 ```
 
-- Use the **W3C Trace Context** `trace_id` as the correlation ID everywhere; avoid a separate homemade `X-Request-ID` that drifts. If a client-supplied request ID exists, log it as an attribute too.
-- The logging library reads the active trace context automatically (OpenTelemetry log bridges), so every log line carries `trace_id` and `span_id` without developers passing them.
-- Return the trace ID to the client in error responses (`"trace_id"` in problem+json or a response header) so support tickets can be traced directly.
-- **Business IDs** (`order.id`, `tenant.id`) as attributes let you find everything about one order across services and days, beyond one trace.
+Show the number to the customer as well: "Something went wrong. Number a7f3." If Mia calls, you find her case at once.
 
-Propagation mechanics, including across queues, are covered in [Distributed Tracing and Context Propagation](03-distributed-tracing-and-context-propagation.md#3-context-propagation).
+What does not belong in a line: names, card numbers, passwords. See [having less](../02-encryption-and-key-management/04-data-classification-tokenization-and-masking.md#not-in-the-logs-and-not-for-ever).
 
-## 4. Sampling and volume control
+## Sampling and volume control
 
-| Technique | How | Use for |
-|---|---|---|
-| Level filtering | Drop DEBUG in prod | Baseline |
-| Head sampling | Keep x% of requests' logs, decided at start (consistent with trace sampling) | High-volume success paths |
-| Prioritize errors | Bypass routine sampling for WARN/ERROR but cap duplicates | Diagnosis |
-| Rate-limited logging | Max N identical events per second, with a "suppressed K" count | Error storms |
-| Tail-based decision | Buffer per trace, keep if slow or failed | Pairs with tail-sampled traces |
-| Aggregation into metrics | Convert repetitive logs into counters | "Request completed" lines |
-| Tiered storage | Hot (days, indexed) → warm → cold object storage (months, scan only) | Compliance and rare investigations |
+30,000 lines per second with 500 bytes each are 1.3 TB per day. This is often more expensive than the pizza service itself. And 99 of 100 lines say "everything is fine".
 
-Error storms are a failure mode in themselves: a downstream outage makes every request log a stack trace, multiplying log volume 100×, saturating the log agent, disk and network, and slowing the service. Rate-limit identical errors and make log shipping **non-blocking** with bounded buffers that drop (and count drops) rather than block application threads.
+- **Keep all errors**, and of the good requests only 1 of 100. Decide by the *request number* and not by the line. Then you have either the whole story of a request, or nothing. Half a story does not help.
+- **Say it in the line**: `"sampled": 100`. Then everybody knows that this line stands for 100. Otherwise somebody will count the lines and be wrong. (For counting, use the metrics.)
+- **Keep them for different times.** 7 days for quick searching, and 90 days in cheap storage.
+- **The same error a thousand times per second?** Write the first few, and then "and 58,000 more".
 
-This loss policy applies to diagnostics, not mandatory audit records. Persist required audit events durably with the action.
-
-## 5. Retention, cost and privacy
-
-| Data | Typical retention | Notes |
-|---|---|---|
-| Debug/application logs | 7–30 days hot | Most queries are within 48 h |
-| Access/request logs | 30–90 days | Security investigations |
-| Audit logs | 1–7 years | Separate store, append-only (see [Audit logs](../01-authentication-and-authorization/04-authorization-models-tenant-isolation-and-audit.md#6-audit-logs)) |
-| Metrics | 13 months downsampled | Year-over-year comparison |
-| Traces | 7–30 days | Sampled |
-
-Cost levers: drop unused fields, sample success paths, route by value (security-relevant logs to SIEM, debug logs to cheap storage), and **show each team its telemetry bill**.
-
-Treat logs as a potential store of personal data.
-
-- Never log credentials, Tokens, cookies, full card numbers, request bodies of sensitive endpoints.
-- Allowlist fields per event; redact in the SDK and again in the collector.
-- Log IDs, not names/emails; if needed, keyed-hash identifiers.
-- Apply data residency and deletion requirements to logs too; see [Data Classification, Tokenization and Masking](../02-encryption-and-key-management/04-data-classification-tokenization-and-masking.md#6-retention-and-deletion).
-- Log access itself is audited — logs are sensitive data.
-
-## 6. Failure modes
-
-| Failure | Effect | Mitigation |
-|---|---|---|
-| Synchronous log writes to remote backend | Backend slowness becomes app latency | Local async agent, bounded buffer, drop with counter |
-| Disk full from logs | Node crash | Rotation, size caps, volume limits |
-| Inconsistent field names (`userId`, `user_id`, `uid`) | Queries miss data | Shared schema, semantic conventions, lint |
-| Sampling drops the one request a customer reports | No evidence | Prioritize errors, tail sampling, dynamic per-tenant debug |
-| Clock skew between hosts | Misordered timelines | NTP/chrony monitoring; rely on trace span parent-child, not timestamps alone |
+And the log must never stop the program. If the log system is slow, throw lines away and count how many. A pizza is more important than a line about it.

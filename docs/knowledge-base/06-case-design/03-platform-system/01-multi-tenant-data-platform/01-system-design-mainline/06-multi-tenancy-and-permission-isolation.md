@@ -6,7 +6,7 @@
 
 Shared infrastructure must not expose another tenant's assets, data, roles, usage, logs or query results. Include `tenant_id` in tenant-scoped database keys and filters, cache keys, storage paths, messages, jobs and usage records. A global principal can have memberships in multiple tenants.
 
-Use restricted logs and traces for individual tenant investigations. Avoid unbounded [metric labels](../../../../07-security-and-observability/04-logs-metrics-and-tracing/01-signals-what-logs-metrics-and-traces-answer.md#2-metrics).
+Use restricted logs and traces for individual tenant investigations. Avoid unbounded [metric labels](../../../../07-security-and-observability/04-logs-metrics-and-tracing/01-signals-what-logs-metrics-and-traces-answer.md#metrics).
 
 ## Layers of permission
 

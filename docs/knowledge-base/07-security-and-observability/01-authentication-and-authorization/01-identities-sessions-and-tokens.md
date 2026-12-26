@@ -1,103 +1,63 @@
-# Identities, Sessions and Tokens
+# Sessions and tokens
 
-## 1. What problem this solves
+Mia logs in to her photo site with her password. One second later, she clicks on an album. This is a new request, and HTTP remembers nothing. How does the site know that it is still Mia? She cannot type her password on every click.
 
-HTTP is stateless, so each authenticated request needs a way to establish caller identity. The design question is not "cookie or JWT" in the abstract but: **where does the proof of identity live, how expensive is it to verify, and how quickly can it be taken away?**
+## A session on the server
 
-## 2. Principal types
+After the login, the server makes a long random number and saves it:
 
-| Principal | Proves itself with | Typical lifetime | Notes |
-|---|---|---|---|
-| Human user | Password + MFA, passkey (WebAuthn/FIDO2), federated IdP | Session hours–days | Phishing-resistant MFA (passkeys) is the current baseline for high-value accounts |
-| Device | Device certificate, attestation, device-bound Token | Months, rotated | IoT, mobile device binding |
-| Service / workload | mTLS certificate, platform workload identity | Minutes–hours | See [Service-to-Service Identity](03-service-to-service-identity-and-mtls.md) |
-| Third-party integration | OAuth client credentials, API Key | Key months; Token minutes | Scope it to one tenant |
-| Operator / support | Corporate SSO + just-in-time elevation | Minutes–hours | Must be audited separately |
+| session | user | valid until |
+|---|---|---|
+| `f83a…c1` | mia | tomorrow, 09:00 |
 
-Do not share one credential between distinct principals. A "service account" that humans also log in with makes audit and revocation meaningless.
+The browser gets the number as a **cookie** and sends it with every request. The server looks into the table: "`f83a…c1`, this is Mia."
 
-## 3. Server-side Session
+The number says nothing about Mia. It only has to be impossible to guess, so 128 random bits.
 
-```mermaid
-sequenceDiagram
-  participant B as Browser
-  participant A as App
-  participant S as Session Store
-  B->>A: POST /login (password + MFA)
-  A->>S: create session {user, tenant, mfa_at, expires}
-  A-->>B: Set-Cookie: sid=random#59; HttpOnly#59; Secure#59; SameSite=Lax
-  B->>A: GET /orders (Cookie sid)
-  A->>S: lookup sid
-  S-->>A: user, tenant
+**Logging out is easy.** Delete the row, and the number is worth nothing. If somebody has stolen Mia's phone, delete all of her rows.
+
+**The price** is one look into the table for every request. All servers must be able to reach it, so it often lies in Redis. With 20,000 requests per second, this is a normal load.
+
+Two settings of the cookie are important:
+
+- `HttpOnly`: a script in the page cannot read it. So a bad script cannot steal it.
+- `SameSite=Lax`: when another website sends a form (a `POST`) to our site, the cookie does not go with it. So nobody can delete Mia's album in her name. A normal link still brings the cookie, so a link must never delete anything.
+
+For a normal website, this is a good choice. Do not look for something more modern without a reason.
+
+## Self-contained tokens (JWT)
+
+Now the site has 40 services and not one. Each of them has to know who is asking. If each one looks into the session table, a single click makes 40 looks.
+
+Another way: the login service writes the answer into the token itself, and **signs** it.
+
+```text
+{ "sub": "mia", "aud": "photos", "exp": 09:10 }  + signature
 ```
 
-- The cookie holds only a random, high-entropy ID (≥128 bits). Everything else stays on the server.
-- **Revocation:** invalidate the record in the authoritative store. For logout on all devices, invalidate every session for that user. A fresh authoritative lookup sees the change after commit, but a replica or local cache may still accept the old session.
-- **Cost:** [external session storage](../../02-core-concepts/04-stateless-and-stateful-service/02-stateless-scaling-and-session-external.md#three-ways-to-manage-sessions) adds a lookup. A five-second local cache can add up to five seconds of stale access even with a consistent backing store. Bound the total delay and require fresh checks for sensitive actions.
-- **Cookies:** set `HttpOnly`, `Secure` and an appropriate `SameSite` policy. A `__Host-` cookie uses `Path=/` and no `Domain` attribute. Protect state-changing requests against CSRF.
-- Rotate the session ID on login and on privilege change (session fixation defence).
-- Two timeouts: **idle timeout** (e.g. 30 min) and **absolute timeout** (e.g. 12 h or 30 days with re-auth for sensitive actions).
+The login service signs with a private key that only it has. All others have the public key. With it, they can check that the text is real and unchanged, and they need no network for that. If Ben changes `mia` to `ben`, the signature does not fit any more.
 
-## 4. Self-contained Tokens (JWT)
+Each service checks three things: Is the **signature** right? Is the token made **for me** (`aud`)? Is it still **valid** (`exp`)?
 
-JWT is a format for claims. In this design the API accepts signed JWT access tokens with claims such as `iss`, `sub`, `aud`, `exp`, `iat`, `jti`, `client_id`, `scope`.
+One warning: signed does not mean secret. Everybody who has the token can read it. So no private things inside.
 
-Verification is local: check signature against the issuer's public key (fetched from a JWKS endpoint and cached), then check `iss`, `aud`, `exp` and any `nbf` constraint. No network call per request — this is why JWTs suit high-fan-out microservices.
+## Taking a token back
 
-Verification checklist for this signed-token design:
+Mia's phone is stolen at 09:02. She changes her password. But the thief has a token that is valid until 09:10. No service asks anywhere, so all of them accept it for eight more minutes.
 
-- Pin allowed algorithms (`RS256`, `ES256`, `EdDSA`); reject `alg: none` and never let the Token choose between symmetric and asymmetric verification.
-- Always check `aud`, so a Token minted for service A cannot be replayed to service B.
-- Keep claims small and non-sensitive: a signature alone does not hide claims. Never log tokens.
-- Use `kid` to support key rotation; the JWKS publishes old and new keys during overlap.
+This is the price of the token, and the solution is a mixture of both:
 
-### The revocation problem
+- The **access token** is valid for only 10 minutes. It is what the services check.
+- The **refresh token** is valid for 30 days. It is good for one thing only: to get a new access token from the login service. And the login service has it in a table, like a session.
 
-A locally verified token can remain usable until expiry unless a verifier checks revocation state. Compare these options:
+When Mia reports the theft, we delete the row of the refresh token. The thief can go on until 09:10, and then it is over.
 
-| Technique | Revocation latency | Cost |
+| | Session | Signed token + refresh token |
 |---|---|---|
-| Short access Token lifetime (5–15 min) + refresh Token | ≤ Token lifetime | Refresh traffic to the auth server |
-| Denylist of `jti` or `sub` checked at the gateway | Seconds (propagation) | A replicated set; must hold entries until their `exp` |
-| "Tokens issued before T are invalid" per user (`iat` < `revoked_at[sub]`) | Seconds | One small lookup per user, cacheable |
-| Opaque Token + introspection (RFC 7662) | Next fresh check plus propagation delay | A call per request unless cached, which adds staleness |
+| Each request | One look into a table | Only calculation |
+| Logging out | At once | After at most 10 minutes |
+| Good for | A website | Many services, mobile apps |
 
-The usual production answer: **short-lived JWT access Tokens + server-tracked refresh Tokens**. The refresh Token is the revocable, stateful part; it is rotated on every use and refresh-Token reuse detection revokes the whole family (reuse can also indicate a concurrent retry).
+If 10 minutes are too long, for example for sending money, that one service asks the login service again.
 
-### Stale claims
-
-Putting `roles` into a 1-hour JWT means a demoted admin stays admin for up to an hour. Put **identity** in the Token and look up **fast-changing permissions** at decision time, or keep the Token lifetime shorter than the acceptable permission-propagation delay.
-
-## 5. Sender-constrained Tokens
-
-A bearer Token works for anyone who holds it. Sender-constraining binds it to a key the client holds:
-
-- **mTLS-bound Tokens** (RFC 8705): the resource server checks the presented client certificate against the certificate binding of the access token.
-- **DPoP** (RFC 9449): the client signs a proof for each request. The resource server verifies the proof against the key bound to the access token.
-
-Use them where Token theft from logs, proxies or browser storage is a realistic threat (financial APIs, FAPI profiles).
-
-## 6. API Keys
-
-An API Key is a long-lived bearer secret. Make it survivable:
-
-- Generate ≥128 bits of randomness, show it once, **store only a hash** (like a password, but a fast hash such as SHA-256 is fine because the input is high-entropy).
-- Add a recognizable prefix (`sk_live_...`) so secret scanners can find leaked keys in repositories.
-- Scope by tenant, environment and permission; support multiple active keys per client so rotation does not need downtime.
-- Record `last_used_at` to find dead keys and to support safe revocation.
-- Prefer exchanging the key for a short-lived Token at the edge, so internal services never see the long-lived secret.
-
-## 7. Where Tokens are stored in a browser
-
-| Storage | XSS exposure | CSRF exposure | Recommendation |
-|---|---|---|---|
-| `HttpOnly` cookie | Not readable by script | Needs `SameSite` / CSRF Token | Preferred for first-party web |
-| `localStorage` | Readable by any injected script | Not automatically sent by the browser | Avoid for long-lived Tokens |
-| Server-side backend for frontend (BFF) | Browser scripts cannot read server-held tokens but can still send requests | Protect the session cookie against CSRF | First-party web apps |
-
-## 8. Failure modes
-
-- **Session store outage** logs everyone out or blocks all requests. Decide per path: allow only explicitly bounded cached reads and fail closed for payments.
-- **JWKS fetch failure** during key rotation: verifiers reject all Tokens signed with the new key. Cache keys, refresh on unknown `kid` with rate limit, publish new keys before signing with them.
-- **Clock skew** makes fresh Tokens "not yet valid". Allow a small leeway (≤60 s).
-- **Token in URL** leaks via Referer and access logs. Never put credentials in query strings.
+And do not write into the token what changes often. If it says `"role": "admin"`, Mia stays an admin until it ends.

@@ -1,79 +1,31 @@
-# Edge Defence: WAF, DDoS and Origin Protection
+# Too much traffic, on purpose
 
-## 1. What problem this solves
+Somebody does not like the dating app. He has 80,000 hacked cameras and routers, and all of them send traffic to it at the same moment. This is a **DDoS attack**. The aim is not to steal, but that nobody else gets through.
 
-A distributed denial-of-service attack can exceed any single data centre's capacity. A common defence is to absorb and filter traffic at a globally distributed edge (anycast CDN / DDoS scrubbing network) and make sure the origin is **not reachable any other way**.
+## Stop it far away
 
-## 2. Attack classes
+Our line to the internet can carry 10 Gbit per second. The attack has 300. So the line is full, and it does not matter how clever our servers are. **You cannot stop it at home.** It has to be stopped before the line.
 
-| Layer | Examples | Volume | Defence |
-|---|---|---|---|
-| L3/L4 volumetric | UDP floods, reflection/amplification (DNS, NTP, memcached, CLDAP) | Up to multi-Tbps | Anycast absorption, upstream scrubbing, drop non-service protocols |
-| L4 protocol / state exhaustion | SYN floods, connection floods | High packet rate | SYN cookies, stateless edge proxies, connection limits |
-| L7 application | HTTP floods, HTTP/2 Rapid Reset (CVE-2023-44487), expensive search queries, cache-busting query strings | Lower bandwidth, high cost per request | WAF/rate rules, bot scoring, caching, challenges, request cost limits |
-| Application logic | Slowloris, large uploads, regex DoS, GraphQL deep queries | Few requests | Timeouts, size limits, query cost analysis |
+So all traffic first goes to a large network that has much more room, for example a [CDN](../../04-Infrastructure-Components/05-cdn-and-edge-delivery/README.md). It takes the 300 Gbit, spread over hundreds of places, throws away what is clearly rubbish, and sends us the rest.
 
-## 3. Architecture
+There are two kinds, and they need different answers:
 
-```mermaid
-flowchart TB
-  A["Attack + real traffic"] --> AC["Anycast edge PoPs<br/>DDoS absorption"]
-  AC --> WAF["WAF + bot management<br/>rate rules"]
-  WAF --> CACHE[CDN cache]
-  F -->|authenticated cache miss| LB["Origin load balancer<br/>accepts only edge"]
-  LB --> APP[Application]
-  X[Direct requests] --> F[Origin access policy]
-  F -->|deny| B[Blocked]
-  CACHE -->|miss| F
-  CACHE -->|hit| H[Return cached response]
-```
+| | Much data | Expensive questions |
+|---|---|---|
+| Example | 300 Gbit of senseless packets | 2,000 times per second: "search all profiles for `a`" |
+| What gets full | The line | The database |
+| What helps | The large network | A limit, a cache, and a search that ends after 1 second |
 
-Key decisions:
+The second kind looks harmless on the chart: only 2,000 requests. But one of them costs as much as a thousand normal ones. So look for the expensive places yourself, before somebody else does it: large searches, reports, pages with "show 10,000 lines".
 
-- **Origin cloaking**: origin accepts traffic only from the edge — allowlisted edge IP ranges plus authenticated origin pulls (mTLS client cert from the CDN or a signed header). Otherwise attackers who discover the origin IP (old DNS records, email headers, certificate transparency) bypass everything.
-- **Cache as defence**: cacheable responses are served from PoPs at near-zero origin cost. Normalize cache keys only for parameters proven not to affect the response or its authorization. See [CDN and edge delivery](../../04-Infrastructure-Components/05-cdn-and-edge-delivery/README.md#cache-keys-are-central-to-correctness).
-- **Static stability under attack**: pre-provisioned capacity plus autoscaling with a cost cap; autoscaling into an L7 flood just moves the problem to your bill.
-- **DNS** must be on a resilient, anycast provider too; DNS is a common target. See [DNS and global traffic entry](../../04-Infrastructure-Components/01-dns-and-global-traffic-entry/README.md).
+Between them stands a **WAF** (web application firewall). It looks into the requests and refuses what looks like a known attack, for example a piece of SQL in a name field. It is a good extra. But it does not repair a mistake in your program.
 
-## 4. WAF
+## The back door
 
-A Web Application Firewall inspects HTTP requests against rules:
+The attacker finds the real address of our server in an old e-mail. Now he sends everything directly there, *around* the large network. All the protection is useless.
 
-- **Managed rule sets** (OWASP Core Rule Set, vendor rules) for injection, XSS, known CVEs. Useful as virtual patching while code is fixed.
-- **Custom rules**: geo, ASN, path, header, rate-based rules.
-- **Modes**: count/log → challenge → block. Roll out new rules in count mode and watch false positives.
-- A WAF is **not** a substitute for secure code (parameterized queries, output encoding). It is a coarse, bypassable filter that buys time.
+So our server may accept connections only **from this network**. All others get no answer at all. It is best if the server has no public address: then *it* opens the connection to the network, and nobody can come from outside.
 
-## 5. Application-level DoS controls
+And look at what else is reachable: the old test system, the mail server, the API for the mobile app. An attacker takes the door that is open.
 
-Even with an edge, each service should bound the cost any one request can impose:
-
-| Control | Example |
-|---|---|
-| Request size limits | Body ≤ 1 MB, headers ≤ 16 KB |
-| Timeouts | Header read timeout (Slowloris), total request deadline |
-| HTTP/2 limits | Max concurrent streams, reset-rate limits (Rapid Reset mitigation) |
-| Query cost | GraphQL depth/complexity limits, max page size, search query timeouts |
-| Expensive endpoint isolation | Separate pools/bulkheads for export, search, report generation |
-| Load shedding by priority | Drop anonymous/low-priority traffic first under overload |
-
-These connect directly to [Bulkhead, circuit breaker and graceful degradation](../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/02-bulkhead-circuit-breaker-and-graceful-degradation.md).
-
-## 6. Waiting rooms for legitimate surges
-
-Ticket releases and flash sales look like DDoS from real users. A **virtual waiting room** at the edge admits users at a controlled rate with signed admission tokens, protecting checkout and inventory while staying fair (FIFO or randomized lottery). See [Ticket booking](../../06-case-design/02-specific-application-system/08-ticket-booking/README.md).
-
-## 7. Attack-time runbook
-
-1. Confirm: is it attack or organic surge (marketing event, viral link)? Check referrers, geography, ASN mix, cache hit ratio.
-2. Identify the layer and the targeted endpoint.
-3. Turn on stricter modes: under-attack challenge mode, rate rules for the hot path, block offending ASNs/countries if business allows.
-4. Protect the origin: shed non-critical features, serve stale cache, raise cache TTLs.
-5. Communicate status; record timeline for the postmortem.
-
-## 8. Failure modes
-
-- Origin reachable directly → edge bypassed.
-- WAF rule false positive blocks checkout → always ship rules in count mode first, with per-rule block metrics.
-- Edge provider outage → single-vendor dependency; consider multi-CDN for top-tier services, with DNS failover tested.
-- Challenge pages break API clients and mobile apps → API traffic needs Token-based rules, not browser challenges.
+**What if they are real people?** A famous actor is on television and tells everybody about the app. This looks like an attack: thirty times as many requests, from everywhere. But you want these people! So do not block them. Show them simple pages from the cache, and if this is not enough, a [waiting room](../../06-case-design/02-specific-application-system/08-ticket-booking/01-ticket-booking-progressive-design-mainline.md#ten-million-people-at-once).

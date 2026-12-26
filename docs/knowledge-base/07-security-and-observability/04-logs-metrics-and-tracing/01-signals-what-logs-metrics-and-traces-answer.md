@@ -1,88 +1,33 @@
-# Signals: What Logs, Metrics and Traces Answer
+# Metrics: is something wrong?
 
-## 1. What problem this solves
+The pizza service has 12 services on 60 machines. Each one could give you 500 numbers. Which ones do you look at first?
 
-Teams often collect "everything" and still cannot answer basic questions during an incident, because each signal was added ad hoc. Start from the **questions**, then choose the signal.
+## Three numbers for each service
 
-| Question | Best signal |
-|---|---|
-| Is the user-facing journey healthy right now? | Metrics (SLI) |
-| Since when, and which region, version or tenant tier? | Metrics with bounded dimensions |
-| Which service or dependency in the path is slow? | Traces |
-| What exactly happened for request X / user Y? | Logs (and the trace) |
-| Which code is burning CPU? | Continuous profiles |
-| What changed? | Change events (deploys, flags, config) |
+Look at a service from outside, as a guest looks at a restaurant:
 
-## 2. Metrics
-
-A metric identifies a numeric time series by name and labels. For example, a checkout latency histogram has a bucket named `http_server_request_duration_seconds_bucket`:
-
-| Label | Example value |
-|---|---|
-| `service` | `checkout` |
-| `route` | `/v1/orders` |
-| `method` | `POST` |
-| `status_class` | `5xx` |
-| `region` | `eu-west` |
-| `le` | `0.5` (at most half a second) |
-
-Types (OpenTelemetry / Prometheus):
-
-- **Counter**: monotonically increasing (requests, errors, bytes). Query as rate.
-- **Gauge**: current value (queue depth, memory, connections).
-- **Histogram**: distribution of values in buckets; **combine compatible bucket counts across instances**, then estimate percentiles at query time. Prefer histograms over pre-computed percentiles (you cannot average p99s). Exponential/native histograms give high resolution at low cost.
-
-### Cardinality
-
-Each unique label combination is a separate series. `user_id` or `request_id` as a label creates millions of series and breaks the metrics backend and the bill. Rules:
-
-- Labels are **bounded enums**: route template (`/orders/{id}`, not `/orders/123`), status class, region, version, tenant tier.
-- Per-tenant metrics only if tenant count is bounded or for top-N tenants; otherwise use logs/traces or a high-cardinality analytics store.
-- Track active series count per service as a metric itself and enforce limits in the pipeline.
-
-## 3. RED, USE and the four golden signals
-
-| Method | For | Metrics |
+| | Question | For the order service at 19:20 |
 |---|---|---|
-| **RED** (Tom Wilkie) | Request-driven services | **R**ate, **E**rrors, **D**uration |
-| **USE** (Brendan Gregg) | Resources: CPU, disk, NIC, pools, queues | **U**tilization, **S**aturation, **E**rrors |
-| Four golden signals (Google SRE book) | User-facing systems | Latency, traffic, errors, saturation |
+| **Rate** | How many requests are coming? | 40 per second, as every Friday |
+| **Errors** | How many of them fail? | 8%, normally 0.1% |
+| **Duration** | How long do they take? | 9 seconds, normally 0.2 |
 
-RED can reveal user impact. USE helps locate the constrained resource. For example, a thread pool with growing queue wait time will hurt latency before utilization hits 100%.
+These three together are called **RED**. With them, you see quickly *that* something is wrong and *at which service* it begins. If the rate had fallen to 0, the problem would be in front of the service.
 
-Measure errors carefully: count failures as the **client** experiences them (timeouts, 5xx, and business failures returned as 200 with error body), and separate client errors (4xx) that are not your fault — but watch sudden 4xx spikes, which often mean a broken client release or an auth regression.
+For machines, disks and connections, you ask other questions: how **busy** is it, is there a **queue**, and are there **errors**? For example: 100 of 100 database connections are in use, and 340 requests are waiting for one. A queue is the clearest sign that something is too small.
 
-## 4. Business metrics
+And do not forget the number that the boss would ask for: **orders per minute**. It is sometimes the only one that shows a problem. If the button "Order" has disappeared from the page, no service has any error. All numbers are green, and nobody can order.
 
-Technical metrics can be green while the business is broken: the rate of orders placed drops to zero because a payment provider returns success with an empty body, or a feature flag hides the checkout button.
+## Metrics
 
-- Track **business KPIs as operational metrics**: orders/min, signups, payments succeeded, messages delivered, searches with zero results, playback starts.
-- Compare to the same time last week (seasonality) rather than static thresholds.
-- These are often the best **symptom** alerts (see [Alerting on Symptoms and Alert Fatigue](../06-alerting-and-incident-response/01-alerting-on-symptoms-and-alert-fatigue.md)).
+How is such a number made? There are three kinds:
 
-## 5. Logs and traces in brief
+- A **counter** only goes up: "orders since the start: 81,204". Read it every 10 seconds, take the difference and divide it by 10. This gives the orders per second.
+- A **gauge** goes up and down: "connections in use: 100".
+- A **histogram** counts in boxes: how many requests took less than 0.1 s, less than 0.5 s, less than 1 s, and so on.
 
-- **Logs**: discrete events with context. Structured JSON, levels, correlation IDs. Detailed in [Structured Logs, Correlation and Sampling](02-structured-logs-correlation-and-sampling.md).
-- **Traces**: a tree of spans for one request across services, with timing and attributes. Detailed in [Distributed Tracing and Context Propagation](03-distributed-tracing-and-context-propagation.md).
-- **Exemplars** link the two worlds: a histogram bucket stores a sample `trace_id`, so from a latency spike on a dashboard you jump straight to a slow trace.
-- **Wide events**: one rich structured event per request per service, with dozens of fields (user tier, feature flags, cache hit, DB time). Stored in a columnar store, they allow ad-hoc slicing by any dimension, bridging metrics and logs. This is the approach behind "observability 2.0" tools; it trades storage for query flexibility.
+Why a histogram for the duration, and not simply the average? Of 100 orders, 95 take 0.2 seconds, and 5 take 20 seconds. The average is 1.19 seconds. This does not describe *anybody*: nobody waited for 1.19 seconds. Better: "95 of 100 are done within 0.5 seconds, and the slowest take more than 10". You know this from [tail latency](../../02-core-concepts/02-latency-throughput-and-tail-latency/README.md).
 
-## 6. Choosing signals per component
+There is a second reason. With 6 machines, you want the number for all of them. Boxes can be **added**: 300 + 280 + … requests under 0.5 seconds. But you cannot calculate "the slowest 5% of all" from "the slowest 5% of each machine".
 
-| Component | Must have |
-|---|---|
-| API / service | RED per route; trace spans; request log or wide event |
-| Queue / stream consumer | Lag (messages and **age of oldest**), processing rate, error/DLQ rate |
-| Database | Query latency histogram, connections in use/waiting, replication lag, slow-query log |
-| Cache | Hit ratio, evictions, latency, memory |
-| Batch / workflow | Last success time, duration, records processed, freshness of output |
-| Client (web/mobile) | Real user monitoring: page load, Core Web Vitals, crash rate, app start time |
-
-Async systems need **age-based** metrics: a queue with low depth but a message stuck for an hour is a broken system that depth alone does not show.
-
-## 7. Failure modes
-
-- Averages hide tails: always histograms and percentiles (p50, p95, p99), plus max for small populations.
-- Metrics scraped from instances that are dying disappear exactly when needed; push critical failure counters from the caller side too (client-side metrics show what server-side cannot, e.g. connection refused).
-- Dashboards with 80 panels and no question they answer.
-- Unbounded label introduced in one deploy takes down the metrics backend for everyone → cardinality limits in the pipeline.
+Labels make it possible to look closer: errors *for each city*, *for each service*. But never use a label such as the customer or the order number. Each new value makes a new line, and [soon there are millions](../../06-case-design/01-common-basic-system/10-metrics-monitoring/01-metrics-monitoring-progressive-design-mainline.md#the-label-that-breaks-everything).

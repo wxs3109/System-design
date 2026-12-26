@@ -1,104 +1,62 @@
-# OAuth 2.0, OpenID Connect and PKCE
+# Letting another app in: OAuth
 
-## 1. What problem this solves
+Mia wants to print her holiday photos. The website of a print shop offers: "Get your photos directly from your album." The shop needs access to her photos. How?
 
-OAuth 2.0 (RFC 6749) is a **delegated authorization** protocol: a user lets a client application act on their behalf against a resource server, without giving the client their password. OpenID Connect (OIDC) adds an **authentication** layer on top: an ID Token that tells the client who the user is.
+## Not with her password
 
-Distinguish three token types by their intended recipient:
+The simple idea: Mia types her photo password into the print shop. This is bad in three ways. The shop could do *everything*, also delete her photos. It could do it *for ever*. And to take it back, Mia would have to change her password.
 
-- **Access Token** — for the resource server (API). Audience is the API.
-- **ID Token** — for the client. Proves the login event. Never send it to an API as an access Token.
-- **Refresh Token** — for the authorization server only. Gets new access Tokens.
-
-## 2. Roles
-
-| Role | Example |
-|---|---|
-| Resource owner | The end user |
-| Client | Web app, SPA, mobile app, CLI, backend job |
-| Authorization server (AS) | Your IdP (Entra ID, Okta, Keycloak, Auth0, in-house) |
-| Resource server (RS) | Your APIs |
-
-## 3. Choosing a flow
-
-| Client type | Flow | Why |
-|---|---|---|
-| Server-side web app (confidential) | Authorization Code + PKCE | The server authenticates during the code exchange and proves possession of the verifier |
-| SPA / mobile / desktop (public) | Authorization Code + PKCE | No client secret can be kept; PKCE binds code to the instance that started the flow |
-| Backend service, no user | Client Credentials | Machine identity, scoped to the service |
-| TV, CLI, IoT without browser | Device Authorization Grant (RFC 8628) | User approves on a second device |
-| Service calling downstream on behalf of a user | Token Exchange (RFC 8693) | Narrow audience and scope per hop |
-
-For new interactive clients, choose the authorization code flow rather than implicit or password grants. Use PKCE, registered redirect URIs and refresh token rotation or sender constraints where appropriate.
-
-## 4. Authorization Code + PKCE
-
-PKCE binds an authorization code to a verifier held by the initiating client. For each login, generate a fresh random `code_verifier` and derive `code_challenge` using `S256`. Keep the verifier out of the redirect.
-
-A malicious app registered for the same custom URL scheme could intercept the authorization code. The code could also leak through logs or a `Referer` header. PKCE prevents anyone who intercepts the code from redeeming it without the verifier.
-
-The authorization request includes `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, `code_challenge` and `code_challenge_method=S256`. For this OIDC example include `openid` in the scope and send a fresh `nonce`.
+What she wants to say is: "This shop may **read** my photos, **for one hour**." This is what OAuth is for. It goes like this:
 
 ```mermaid
 sequenceDiagram
-  participant U as Browser
-  participant C as Client
-  participant AS as Auth server
-  participant RS as API
-  C->>C: Save verifier, state and nonce
-  C->>U: Redirect to authorization endpoint
-  U->>AS: Sign in and consent
-  AS-->>U: Redirect with code and state
-  U->>C: Return code and state
-  C->>C: Validate state
-  C->>AS: Exchange code with verifier
-  AS->>AS: Recompute and compare challenge
-  AS-->>C: Return tokens
-  C->>C: Validate ID token
-  C->>RS: Send access token
+    participant M as Mia's browser
+    participant S as Print shop
+    participant A as Login of the photo site
+    M->>S: "Print my photos"
+    S->>M: Go to the login of your photo site
+    M->>A: Logs in there. "May the shop read your photos?" Yes
+    A->>M: Go back to the shop, with this code
+    M->>S: Here is the code
+    S->>A: The code, please give me a token
+    A->>S: Token: read photos, 1 hour
 ```
 
-The server compares the derived challenge, not a raw hash, with the challenge bound to the code. A confidential client also authenticates at the token endpoint. The response can include a refresh token. An OAuth-only flow does not imply an ID token.
+Mia types her password only on her own photo site. The shop gets a token that can read photos and nothing else. In her settings, she can remove the shop at any time.
 
-Other mandatory checks:
+"Read photos" is called a **scope**. It says what the *shop* may do. It does not give more than Mia has herself: with her "yes", the shop cannot read Ben's photos.
 
-- Validate the session-bound `state` on return and check the OIDC `nonce` in the ID token against the original login request.
-- **Exact redirect URI matching** — wildcard or prefix matching turns the AS into an open redirector that leaks codes.
-- Validate the ID Token: signature, `iss`, `aud` includes the client ID, `exp`, `nonce`.
+## Why a code first, and not the token?
 
-## 5. Scopes vs permissions
+The way back goes through Mia's browser. Addresses in a browser are seen in many places: in the history, in log files, and on a phone sometimes by another app. If the token were in the address, it could be stolen there.
 
-A scope (`orders:read`) limits what the **client** may do on the user's behalf. It does not grant anything the **user** cannot do. The effective permission is the intersection:
+So only a **code** goes this way. It works once and for about a minute. The shop's server gives it to the login directly, without the browser, and gets the token.
 
-**Allow only if** the user has the resource permission, the client has the required scope and tenant policy permits the action.
+But could a thief not use the stolen code? For this, there is one more small trick, called **PKCE**:
 
-A common bug is checking only the scope: "Token has `orders:read`, so return order 123" — without checking that order 123 belongs to this user's tenant. That is broken object-level authorization.
+1. Before it begins, the shop makes a secret random number, for example `k9…x2`. It sends only the *hash* of it along with the first step.
+2. When it brings the code, it must also show the number itself.
+3. The login calculates the hash and compares.
 
-## 6. Token Exchange across a call chain
+A thief has only the code. He has never seen the number, and it cannot be calculated from the hash. So the code is useless for him.
 
-```mermaid
-flowchart LR
-  U["User Token<br/>aud=gateway"] --> G[Gateway]
-  G -->|orders token| O[Orders Service]
-  O -->|payments token| P[Payments Service]
-```
+This is especially important for mobile apps and web pages. They cannot keep a fixed password of their own, because everybody can look into them.
 
-At each hop the caller asks the authorization server for a token restricted to the next API and required scopes. A delegation token can identify the acting service in `act`. Do not forward a gateway-only token to downstream services.
+In addition, the login sends the code only to an address that the shop has registered before. It must be exactly the same.
 
-## 7. Federation and enterprise SSO
+## Log in with Google
 
-B2B products may need to accept customers' own IdPs (OIDC or SAML 2.0), map external groups to internal roles, and provision users (SCIM, RFC 7644). Design implications:
+"Log in with Google" uses the same way, but asks for something else. The shop does not want Mia's photos from Google. It only wants to know: *who is she?*
 
-- The **tenant is resolved before login** (by domain, subdomain or explicit choice) so the right IdP is used.
-- Deprovisioning in the customer's IdP must reach you: SCIM delete, or short session lifetime plus re-check against the IdP.
-- Never trust an email claim from an IdP that does not own that domain; key identities by `(iss, sub)`.
+For this, **OpenID Connect** adds a second token:
 
-## 8. Failure modes
-
-| Failure | Effect | Mitigation |
+| Token | For whom | Says |
 |---|---|---|
-| AS outage | No new logins, no refresh | Long enough access Token lifetime to ride short outages; multi-region AS; existing sessions keep working |
-| Refresh Token stolen from device | Long-term account access | Rotation + reuse detection; sender-constrain with DPoP |
-| Open redirect on client | Code or Token leaks to attacker | Exact redirect URI match; no open redirects anywhere on the domain |
-| Mix-up across multiple AS | Code sent to wrong AS | `iss` parameter in authorization response (RFC 9207) |
-| Consent phishing | User grants broad scopes to malicious app | Admin consent policies, verified publishers, scope review |
+| Access token | The service with the data, here Google | "Whoever has this may read the name and e-mail address" |
+| ID token | The print shop | "This is Mia, she logged in at 09:00" |
+
+Do not mix them up. An access token says nothing safe about who is sitting at the computer.
+
+The shop saves Mia's *number* at Google, not her e-mail address. An address can change, and one day it may belong to somebody else.
+
+Companies like this very much. If Nordwind's employees log in to our site with the login of Nordwind, and somebody leaves, Nordwind closes one account. New logins to our site then stop as well.

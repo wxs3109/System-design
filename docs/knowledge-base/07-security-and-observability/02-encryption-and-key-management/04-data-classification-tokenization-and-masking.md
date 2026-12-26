@@ -1,73 +1,33 @@
-# Data Classification, Tokenization and Masking
+# Having less
 
-## 1. What problem this solves
+The doctor's office also has a small shop, and patients pay by card. Where are the card numbers?
 
-Encrypting the primary database is easy. Sensitive data, however, spreads: it is copied into logs, traces, caches, search indexes, event streams, analytics warehouses, ML features, support tools and third-party SaaS. Classification decides **which data needs which protection everywhere it flows**.
+## One number in nine places
 
-## 2. Classification levels
+Somebody looks for them, and finds the card number of one patient in nine places: in the order, in the invoice, in the backup, in the statistics, in the search, in a log, in an e-mail to the support, and in two test systems. All nine have to be protected. A thief needs only the weakest one.
 
-| Level | Examples | Baseline controls |
-|---|---|---|
-| Public | Marketing pages, public product catalogue | Integrity only |
-| Internal | Internal metrics, non-sensitive config | Authenticated access |
-| Confidential | Customer content, emails, order history | Tenant isolation, access logging, encryption at rest |
-| Restricted | Payment card data (PCI DSS), government IDs, health data, credentials, precise location | Field-level encryption or tokenization, need-to-know access, never in logs, strict retention |
+It is easier to have the number in **one** place. A small, strongly protected service saves it and gives back a substitute:
 
-Classify at the **schema**: annotate fields (`@pii`, `@restricted`) in API specs, protobuf options or data catalog tags. Tools (log redactors, warehouse loaders, DLP scanners) read these annotations so protection follows the field.
-
-## 3. Techniques
-
-| Technique | What it is | Reversible? | Use when |
-|---|---|---|---|
-| Field-level encryption | Encrypt the value with a DEK (envelope) | Yes, with key | Need the real value later, by few services |
-| Deterministic encryption | Same input → same ciphertext (AES-SIV) | Yes | Equality lookup on encrypted field; leaks equality |
-| **Tokenization** | Replace value with a random token; mapping in a vault | Yes, via vault | Card numbers, IDs; can reduce exposure |
-| Format-preserving encryption | Ciphertext has same format (NIST SP 800-38G FF1) | Yes | Legacy systems expecting a format |
-| Keyed hashing (HMAC) / pseudonymization | `HMAC(key, email)` | Not directly reversible | Joins in analytics without raw identity |
-| Masking | `**** **** **** 4242` for display | No | UI, support tools |
-| Redaction | Remove field entirely | No | Logs, traces, error reports |
-| Aggregation | Release statistics for groups | Not a guarantee of anonymity | Analytics with disclosure controls |
-
-Plain unsalted hashing of low-entropy data (phone numbers, emails) is **not** anonymization: it can be brute-forced. Use a keyed HMAC with the key managed like any other.
-
-## 4. Tokenization architecture
-
-```mermaid
-flowchart TB
-  C[Checkout client] -- card number --> TV[Token vault]
-  TV -- tok_8f2a --> C
-  C -- tok_8f2a --> ORD[Order service]
-  ORD --> DB[("Orders DB<br/>stores token only")]
-  ORD -- tok_8f2a --> PAY[Payment adapter]
-  PAY -- detokenize --> TV
-  TV -- card number --> PSP[Payment provider]
+```text
+4111 1111 1111 1234   →   tok_7f3a
 ```
 
-In this design the vault forwards card data to the payment provider. Orders, analytics and support see only tokens. Restrict vault access, audit it and plan for outages. Tokenization alone does not determine compliance scope. Optional design prompt: [Payment processing](../../06-case-design/02-specific-application-system/09-payment-processing/README.md).
+`tok_7f3a` is a **token**. It is a random name. It cannot be calculated back, because there is no key. Only the small service knows which number belongs to it.
 
-## 5. Keeping sensitive data out of observability
+The order, the invoice and the statistics save `tok_7f3a`. This is enough for them: the same card has the same token, so "how many orders with this card?" still works. If somebody steals the statistics, he has no card number.
 
-- **Allowlist, not denylist**, for log fields: log known-safe fields; unknown objects are not serialized wholesale.
-- Redaction in the logging library and again in the collection pipeline (OpenTelemetry Collector processors can drop or hash attributes).
-- Never log request/response bodies of authentication or payment endpoints.
-- Trace attributes: use IDs, not names or emails. OpenTelemetry semantic conventions avoid capturing headers by default; keep it that way for `Authorization` and `Cookie`.
-- See [Structured Logs, Correlation and Sampling](../04-logs-metrics-and-tracing/02-structured-logs-correlation-and-sampling.md#5-retention-cost-and-privacy).
+Only when money is taken, the small service uses the real number. Usually, the payment company does this for you. Then the real number never even comes to your servers, and that is the best solution.
 
-## 6. Retention and deletion
+For people, a **part** is often enough. The support sees `•••• 1234`. With that, one can ask the patient: "Is it the card that ends with 1234?"
 
-Define retention and deletion rules for each purpose, jurisdiction and contractual obligation. Account for any required holds.
+So for each field, ask first: *Do we need it at all? Does this program need the real value, or only something to compare, or only the last four digits?*
 
-- Retention per class and per store, enforced by TTL or lifecycle policies, not manual jobs.
-- A **deletion pipeline** that fans out a "delete user X" event to every store holding their data, with per-store acknowledgement and a reconciliation report.
-- Crypto-shredding for backups (per-tenant or per-user keys, see [Envelope Encryption, Key Hierarchy and Rotation](02-envelope-encryption-key-hierarchy-and-rotation.md#5-crypto-shredding)).
-- Data residency: restricted data pinned to regions; cross-region replication and analytics exports must respect it.
+## Not in the logs, and not for ever
 
-## 7. Failure modes
+Most data gets into the logs without anybody wanting it. A programmer writes `log("request failed", request)`, and the whole request is in the log, with the name, the illness and the password. The logs are copied to a different system, and half of the company can search in them.
 
-| Failure | Example | Mitigation |
-|---|---|---|
-| Shadow copies | Search index holds plaintext email | Classification-aware pipelines; DLP scans |
-| Over-broad support tools | Agents can view full card numbers | Masking by default, reveal with reason + audit |
-| Analytics joins re-identify users | Pseudonymized IDs + ZIP + birth date | Minimize quasi-identifiers; aggregation thresholds |
-| Deletion misses a store | Erased user still in recommendations features | Registry of stores per data class; deletion SLA monitoring |
-| Test data from production | Real PII in staging | Synthetic or masked datasets only |
+"Please be careful" does not help. So turn it around: the logging function writes only fields that are **on a list**, such as `order`, `status` and `time`. Everything else becomes `[removed]`. A new field is not in the log until somebody allows it.
+
+**And when does it go away?** A letter must perhaps be kept for ten years, a log for 30 days. Write it down for each kind of data, and let a program do the deleting.
+
+When a patient says "please delete my data", you have to find all copies. This is where it pays off to have few of them: the database, the search, the cache, the backups, the other companies that got it. For the backups, there is usually no single deleting. They go away by themselves after, say, 30 days, and you tell the patient so. (Or throw away the [key](02-envelope-encryption-key-hierarchy-and-rotation.md#changing-the-main-key).)
