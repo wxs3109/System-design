@@ -1,97 +1,41 @@
-# Envelope Encryption, Key Hierarchy and Rotation
+# A key for the keys
 
-## 1. What problem this solves
+The program encrypts each letter before it saves it. So where is the key? If it lies in the same database, the thief gets both. And what if you want to change it one day?
 
-Sending every byte through a key management service (KMS) or hardware security module (HSM) adds latency and quota pressure. You want the master key never to leave hardened storage. **Envelope encryption** resolves this: data is encrypted locally with a data key, and only the small data key is encrypted by the master key.
+## One key for everything is a bad idea
 
-## 2. How it works
+There are 10 million letters. If all of them have the same key, and it is stolen, all of them are open. If you want to change it, you have to load all 10 million letters, open them, and close them again.
 
-```mermaid
-sequenceDiagram
-  participant App
-  participant KMS
-  participant Store as Object / DB
-  App->>KMS: GenerateDataKey(KEK id, context={tenant:t-7})
-  KMS-->>App: DEK plaintext + DEK encrypted under KEK
-  App->>App: ciphertext = AES-GCM(DEK, data, AAD)
-  App->>Store: Store sealed data, wrapped DEK and key metadata
-  App->>App: wipe DEK plaintext (or cache briefly)
-  Note over App,Store: Read path
-  App->>Store: read record
-  Store-->>App: Record with wrapped DEK
-  App->>KMS: Decrypt(encrypted DEK, context={tenant:t-7})
-  KMS-->>App: DEK plaintext (if caller authorized)
-  App->>App: plaintext = AES-GCM-decrypt(DEK, ciphertext, AAD)
-```
+So do it in two steps:
 
-Store the nonce and authentication tag with the ciphertext, along with the wrapped DEK, KEK identifier and version, algorithm and the metadata needed to reconstruct the authenticated context.
+1. Each letter gets **its own key**, a new random one. With it, the letter is encrypted.
+2. This small key is itself encrypted, with a **main key**. The result is saved next to the letter.
 
-Terms:
-
-- **DEK** (Data Encryption Key): symmetric key that encrypts the data, one per object, file, row batch or tenant.
-- **KEK** (Key Encryption Key): wraps DEKs; lives in the KMS/HSM and never leaves it.
-- **Root key**: wraps KEKs inside the KMS, HSM-protected in this design.
-- **Encryption context / AAD**: non-secret data bound to the operation (`tenant`, `purpose`). KMS policy can require it, and it appears in the KMS audit log, so you can see *which tenant's* data was decrypted.
-
-## 3. Key hierarchy design
-
-```mermaid
-flowchart TB
-  R[Root key in HSM] --> K1["KEK: tenant t-7"]
-  R --> K2["KEK: tenant t-8"]
-  R --> K3["KEK: payments-pii"]
-  K1 --> D1["DEK per file / batch"]
-  K1 --> D2["DEK per file / batch"]
-  K3 --> D3[DEK per row group]
-```
-
-Granularity is a trade-off:
-
-| KEK scope | Benefit | Cost |
+| letter | encrypted text | its key, encrypted with the main key |
 |---|---|---|
-| One per service | Simple | Blast radius is everything; no per-tenant revoke |
-| **One per tenant** | Crypto-shredding per tenant, customer-managed keys (BYOK/HYOK), per-tenant audit | Many keys; KMS quotas; onboarding step |
-| One per data class | Separate access policy for PII vs non-PII | Must classify data correctly |
+| 501 | `9f2c…` | `a71e…` |
+| 502 | `03bb…` | `e58d…` |
 
-DEK granularity: per object (object stores do this), per file or block (databases), per tenant-day batch. Finer DEKs reduce what one leaked DEK exposes and reduce usage per key. Enforce nonce uniqueness separately.
+This is called **envelope encryption**. The small key lies in an envelope, and only the main key opens it.
 
-### DEK caching
+The **main key** never comes out of a special service, the key service (KMS). You cannot load it, not even as an administrator. You can only ask: "Please close this envelope for me", or "Please open it."
 
-Calling KMS on every read is too slow and too expensive at scale. Cache decrypted DEKs in memory with bounds: max age (minutes), max messages encrypted, max bytes. The cache bounds are a security parameter: cached keys may remain usable after the KMS denies new unwrap requests.
+To read letter 501, the program sends `a71e…` to the key service, gets the small key back, and opens the letter by itself. The letter, which may be large, never goes to the key service.
 
-## 4. Rotation
+Now somebody steals the whole database, with all backups. He has the letters and the envelopes, and he can open nothing. He would also have to be able to ask the key service. And there, each question is written down. If one program suddenly wants to open 100,000 envelopes, you see it.
 
-Rotation reasons: limit data under one key, limit the window of an undetected compromise, compliance (often annual), personnel change, and actual compromise.
+A practical point: the key service is a bit slow, and it costs money for each question. So a program may remember a small key for some minutes.
 
-| Rotation type | Mechanism | Re-encrypt data? |
-|---|---|---|
-| **KEK rotation (scheduled)** | KMS creates a new key version; new wraps use it; old versions stay to decrypt | No — only DEKs may be re-wrapped lazily |
-| **Re-wrap DEKs** | Decrypt encrypted DEK with old KEK version, encrypt with new; data untouched | No, cheap: only small blobs |
-| **DEK rotation** | New writes get new DEK | Old data only if required |
-| **Compromise of KEK or DEK** | New key, re-encrypt affected data, disable old version after migration | Yes, as a background migration |
+## Changing the main key
 
-Store the key ID and version with every ciphertext. A re-encryption job is a data migration: idempotent, resumable, throttled, verified — the same discipline as [Evolution and data migration](../../05-general-design-patterns/10-evolution-and-data-migration/README.md).
+Keys should be changed from time to time, for example once a year. Now it is easy.
 
-For routine rotation, inventory backups and replicas as well as live data before retiring an old key version. Restore-test the migration and use a deletion waiting period.
+The key service makes main key number 2. New envelopes are closed with number 2. The old ones have a note "number 1", and number 1 can still *open*. So nothing has to be done at once.
 
-## 5. Crypto-shredding
+If you want to get rid of number 1, open each envelope and close it again with number 2. That is 10 million times 32 bytes, and not 10 million letters. The letters themselves are not touched.
 
-Destroying a tenant-specific KEK can make retained ciphertext unreadable only if all copies of that key, alternative wraps and plaintext DEKs become unusable. Account for backups, escrow, caches and customer-held keys. Delete plaintext copies in logs, indexes and exports separately. Disabling a key reversibly is not erasure.
+But be careful: **if you delete number 1 too early, everything that still has an envelope with number 1 is lost for ever.** So first count: how many are left?
 
-## 6. Customer-managed keys (BYOK / HYOK)
+This danger can also be useful. A doctor's office leaves the website, and all its data must be deleted, also in the backups of the last year. It is hard to take single letters out of a hundred old backups. But if each office has *its own* main key, delete this one key. All its letters, in all backups, are noise from then on.
 
-Enterprise customers may require the KEK in **their** KMS account. Your service calls their key for every DEK unwrap. Consequences to design for:
-
-- The customer can revoke access at any time → your service must surface a clear "key unavailable" state, not corrupt data or loop on retries.
-- Their KMS availability and latency become part of your SLO; DEK caching hides short blips.
-- Per-tenant key latency differences must not starve other tenants' workers (bulkheads).
-
-## 7. Failure modes
-
-| Failure | Effect | Mitigation |
-|---|---|---|
-| KMS regional outage | Reads of uncached DEKs fail | Serve only authorized cached reads, use an approved recovery endpoint or return a clear error |
-| KMS throttling during cold start or failover | Thundering herd of Decrypt calls | Cache warmup, jittered retries, per-tenant DEK reuse |
-| Lost key version | Permanent data loss | Deletion waiting period, key-usage scans before disabling |
-| Encryption context mismatch after refactor | Decrypt fails for old data | Treat context as schema; version it |
-| Plaintext DEK logged | Total compromise of that data | Never log key material; redact in SDK wrappers |
+It only works if no plain text is left somewhere else, for example in a search index or in a log.

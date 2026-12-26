@@ -1,100 +1,46 @@
-# Distributed Tracing and Context Propagation
+# Traces: where is the time?
 
-## 1. What problem this solves
+Mia presses "Order", and it takes 9 seconds. Behind this button, 6 services are working. Each one says: "It is not me."
 
-A single user request may touch a gateway, ten services, three databases, a cache and a queue. When it is slow or fails, per-service metrics show that "several things look a bit slow". A **trace** reconstructs the causal tree of that one request with timings, answering: where did the time go, which call failed first, and what was on the critical path?
+## The way of one request
 
-## 2. Model
-
-- **Trace**: all work for one logical operation, identified by a 16-byte `trace_id`.
-- **Span**: one unit of work (an inbound request, an outbound call, a DB query) with `span_id`, `parent_span_id`, start/end time, status, attributes and events.
-- **Span kind**: `SERVER`, `CLIENT`, `PRODUCER`, `CONSUMER`, `INTERNAL`.
-- **Span links**: relate spans across traces (e.g. a batch consumer processing messages from many traces).
-
-```mermaid
-gantt
-  dateFormat x
-  axisFormat %L ms
-  section gateway
-  GET /checkout           :0, 420
-  section orders
-  POST /orders            :10, 400
-  SELECT cart (db)        :20, 60
-  section pricing
-  GET /price              :65, 120
-  section payments
-  POST /charge            :130, 390
-  PSP request (psp-a)     :140, 380
-```
-
-The provider request occupies 240 ms of the 420 ms journey. It is the longest leaf span and accounts for most of the 260 ms `POST /charge` call. The cart lookup and pricing are also serial here, so speeding them up can help, but the available savings are smaller.
-
-## 3. Context propagation
-
-Trace context must cross every process boundary. The standard is **W3C Trace Context** (W3C Recommendation):
+A **trace** shows it as a picture. Each line is a piece of work, called a **span**:
 
 ```text
-traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
-tracestate: vendor=example
+order b8e4                       0 s                              9.3 s
+gateway                          ├────────────────────────────────┤
+  order service                  ├────────────────────────────────┤
+    check address                ├┤ 0.05 s
+    calculate price               ├┤ 0.08 s
+    payment service                ├──────────────────────────────┤ 9.1 s
+      wait for a connection        ├─────────────────────────────┤  9.0 s
+      ask the bank                                                ├┤ 0.1 s
 ```
 
-The fields in `traceparent` are the version, 16-byte trace ID, 8-byte parent span ID and flags. `tracestate` is optional.
+One look is enough. The bank is quick, and the payment service itself waits for a connection for 9 seconds.
 
-**W3C Baggage** carries application key-values (`tenant.id=t-7, feature.flag=new-checkout`) to downstream services, which can add them to their own telemetry. Baggage may propagate across service boundaries: keep it small, never put secrets or PII in it, and strip it at the trust boundary for inbound external requests (clients can forge it).
+You also see other things in such a picture. Address and price are made one *after* the other. They do not need each other, so they could run at the same time. Or you see 40 small, equal lines below each other: the program asks the database once for each pizza, and not once for all.
 
-### Across protocols
+So a trace shows **where** the time goes. It does not say why. For that, you go to the logs, with the same number.
 
-| Boundary | How |
-|---|---|
-| HTTP / gRPC | `traceparent` header / metadata, injected by instrumentation |
-| Message queue / stream | `traceparent` in message headers/attributes; consumer starts a `CONSUMER` span with the producer as parent or link |
-| Batch processing | Consumer span with **links** to each message's context (one span cannot have many parents) |
-| Scheduled jobs | New trace per run; link to the scheduling trace if any |
-| Database | Optional SQL comment (`/*traceparent='...'*/`, sqlcommenter) to correlate slow-query logs |
-| Workflow engines | Persist context with workflow state so resumed steps continue the trace or link to it |
+## How the number gets along
 
-Propagation breaks silently: one hand-written HTTP client or a thread pool that does not carry context splits the trace. Use auto-instrumentation and context-aware executors, and test that a request through the full path yields connected spans or explicit trace links.
+It works only if each service passes the number on. It is in a line of the request:
 
-Async causality has a subtlety: a message consumed hours later should usually be a **new trace linked** to the producer, not a child that makes the original trace last hours. See also [Message idempotency, deduplication and out-of-order](../../02-core-concepts/06-idempotency-retry-and-deduplication/03-message-idempotency-deduplication-and-out-of-order.md) for why redelivered messages produce multiple consumer spans for one producer span.
+```text
+traceparent: 00-<number of the trace>-<number of the calling span>-01
+```
 
-## 4. OpenTelemetry
+Each service reads it, begins its own span, writes down "my parent is …", and puts its *own* number in when it calls the next one. This is how the tree in the picture is made. There is a standard for it, and ready libraries (OpenTelemetry) do it for the usual web frameworks and databases.
 
-OpenTelemetry (CNCF) is a vendor-neutral framework for traces, metrics and logs:
+It typically breaks in one place: **the queue**. The order service puts "tell the kitchen" into a queue and is finished. Two minutes later, another program takes it. If the number is not *in the message*, the trace ends at the queue, and nobody knows to whom the work of the kitchen belongs. So put it into the message, too.
 
-- **API + SDK** per language; **auto-instrumentation** for common frameworks and clients.
-- **OTLP** wire protocol to send telemetry.
-- **Semantic conventions** for attribute names (HTTP, database, messaging, RPC, cloud, Kubernetes, GenAI).
-- **Collector**: receives, processes (batch, filter, redact, sample, enrich) and exports to any backend.
+## Which traces do you keep?
 
-Instrument with OpenTelemetry and keep the backend swappable; vendor lock-in then lives only in dashboards and queries.
+Not all of them, there are too many. But which ones?
 
-## 5. Sampling
+**Decide at the beginning:** 1 of 100, chosen by chance. This is simple and cheap. But at the beginning, nobody knows which one will be slow. Only 1 of 1,000 orders fails, so you will have thrown away 99 of 100 of the interesting ones.
 
-Tracing every request in a high-volume system is costly. Options:
+**Decide at the end:** collect all pieces for half a minute, and then look: was there an error, or did it take more than 2 seconds? Keep it. All others: 1 of 100. This gives you exactly what you want. The price is a system that holds all pieces for half a minute, and all pieces of one trace have to come to the same machine.
 
-| Strategy | Decision point | Pros | Cons |
-|---|---|---|---|
-| Head-based probabilistic | At root span; `sampled` flag propagated | Cheap, consistent across services | Misses rare errors and slow outliers |
-| Parent-based | Follow upstream decision | Complete traces | Inherits upstream mistakes |
-| Rate-limited / per-route | Fixed traces per second per route | Rare routes still covered | More configuration |
-| **Tail-based** | At a collector after a decision window | Prioritize received error and slow traces, sample routine successes | Collector must buffer all spans of a trace (route by `trace_id`), memory cost, decision delay |
-
-A tail sampler cannot recover spans dropped by a head sampler. If rare failures matter, send all candidate spans to the tail tier, route by `trace_id`, and budget for buffering, late spans and overload. With head sampling, retention percentages apply only to received traces. Compute SLOs from unsampled event counters, not a biased trace sample.
-
-## 6. What to put in spans
-
-- Standard attributes via semantic conventions (`http.route`, `db.system`, `messaging.destination.name`).
-- Business context: `tenant.id`, tier, feature flags, cache hit/miss, retry attempt number.
-- Status: set `ERROR` with `error.type`; record exceptions as span events.
-- **Not**: request bodies, SQL with literal values (use parameterized forms), secrets, PII.
-
-## 7. Failure modes
-
-| Failure | Effect | Mitigation |
-|---|---|---|
-| Broken propagation (custom client, async executor) | Fragmented traces | Auto-instrumentation, propagation tests |
-| Head sampling at 1% | The failing request is never traced | Tail sampling, error-biased sampling |
-| Exporting synchronously | Tracing backend outage slows app | Batch async export, bounded queue, drop on overflow |
-| Untrusted inbound `traceparent` / baggage | Attackers force sampling (cost) or inject data | Restart or validate context at the edge |
-| Span explosion (span per loop iteration) | Cost, unreadable traces | Span per boundary; events for inner steps |
-| Clock skew | Child appears before parent | Trust structure; skew adjustment in backend |
+Begin with the first one. Take the second one when you notice that the traces you need are missing.

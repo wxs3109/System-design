@@ -1,95 +1,40 @@
-# On-call, Incident Response and Runbooks
+# Three in the morning
 
-## 1. What problem this solves
+It is 03:05. The website for the customers of the freezer company shows errors, one out of three requests. Omar is awake, more or less. What does he do first?
 
-Incidents are chaotic: many people join, everyone debugs in parallel, nobody updates customers, two engineers roll back different things at once. A lightweight, practised **incident management** structure (inspired by the Incident Command System, as described in the Google SRE book and PagerDuty's public incident response guide) keeps response coordinated.
+## First put it right, then understand it
 
-## 2. On-call structure
+Most programmers want to know *why*. It is interesting, and it can take two hours. In these two hours, the customers cannot work.
 
-- **Primary and secondary** on-call per service or service group; follow-the-sun rotations across time zones where possible to avoid night pages.
-- **Escalation policy**: unacknowledged page escalates to secondary after N minutes, then to the manager / incident commander pool.
-- **Handoff** at rotation change: open incidents, ongoing risks, noisy alerts to fix.
-- **Sustainable load**: on-call compensated, measured (pages, hours), with the expectation that on-call engineers spend non-incident time on reliability and toil reduction.
-- **Access readiness**: on-call engineers have tested access to dashboards, logs, deploy/rollback tooling and break-glass production access (with audit, see [Audit logs](../01-authentication-and-authorization/04-authorization-models-tenant-isolation-and-audit.md#6-audit-logs)).
+So first ask: **what gets the customers working again the fastest?** The cause can wait until tomorrow. There are not many possibilities, and they work without knowing the cause:
 
-## 3. Severity levels
-
-| Severity | Definition (example) | Response |
-|---|---|---|
-| SEV1 | Critical journey down or data loss/security breach for many users | Page immediately, incident commander, exec + customer comms, status page |
-| SEV2 | Major degradation, significant subset of users or a region | Page, incident commander, status page if customer-visible |
-| SEV3 | Minor impact, workaround exists | Business hours, ticket |
-| SEV4 | No user impact, potential risk | Ticket |
-
-Declare early and downgrade later; an under-declared incident lacks coordination. Severity is based on **user impact**, not on how interesting the cause is.
-
-## 4. Roles
-
-```mermaid
-flowchart TB
-  IC[Incident commander] --> OPS[Operations lead]
-  IC --> COMMS[Communications lead]
-  IC --> SCRIBE[Scribe]
-  IC --> SME[Subject matter experts]
-```
-
-- The **incident commander** does not debug; they keep the overview, assign tasks, make decisions (e.g. "we roll back now"), and run regular checkpoints.
-- The **operations lead** directs mitigation with subject matter experts. The **scribe** records the timeline and decisions. The **communications lead** updates customers and stakeholders.
-- **One channel** per incident (chat room + bridge), named and linked from the alert.
-- **Status cadence**: internal update every 15–30 min, external status page update with impact and next update time — even if "still investigating".
-- Changes during the incident are **announced** in the channel before execution, to avoid conflicting actions.
-
-## 5. Mitigate first
-
-Mitigation options, roughly fastest to slowest:
-
-| Mitigation | When |
+| What | When |
 |---|---|
-| Roll back the last deploy / config / flag | Impact started after a change (the most common cause) |
-| Disable feature flag / kill switch | New feature path misbehaving |
-| Shift traffic away (drain region/cell, failover) | Localized failure |
-| Shed load / enable degraded mode | Overload, dependency down ([Bulkhead, circuit breaker and graceful degradation](../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/02-bulkhead-circuit-breaker-and-graceful-degradation.md)) |
-| Scale up | Capacity exhaustion with healthy dependencies |
-| Block abusive traffic | Attack ([Edge Defence](../03-abuse-prevention-and-rate-limiting/03-edge-defence-waf-ddos-and-origin-protection.md)) |
-| Restore from backup / replay | Data corruption ([Replication, failover and disaster recovery](../../02-core-concepts/07-fault-tolerance-graceful-degradation-and-disaster-recovery/03-replication-failover-and-disaster-recovery.md)) |
-| Hotfix | Only when nothing above is possible |
+| **Go back to the old version** | There was a new version, or a changed setting, in the last hours. This is the case most often, so ask it first |
+| **Switch a part off** | Only one function is broken, such as the export. Without it, the rest works |
+| **Go to another place** | One data center has a problem, and the other one is fine |
+| **Add machines, or let fewer people in** | There are too many requests |
 
-Design implication: **these levers must exist before the incident**. Rollback must be fast and safe (backward-compatible schema changes, see [Evolution and data migration](../../05-general-design-patterns/10-evolution-and-data-migration/README.md#transferring-write-authority-and-rolling-back)); flags and traffic shifting must be tested; degraded modes must be implemented.
+At 02:50, there was a new version. Omar goes back to the old one. At 03:20, everything is fine. Before that, he quickly saves the logs, because he will need them tomorrow.
 
-Before destructive mitigation (restart, failover), capture cheap evidence: a sanitized trace sample and recent configuration changes — but do not delay mitigation of a SEV1 for it.
+**Is it really over?** "The new version is gone" is not a proof. Look at the same number that made the phone ring: the errors are at 0.1% again, and have been for 15 minutes. And look at what was left lying around. Perhaps 40,000 messages are waiting in a queue, and they all come at once now.
 
-## 6. Recovery verification
+**When does Omar call somebody else?** If he has no idea after 15 minutes. Or if it is large. Say this clearly in advance, because nobody likes to wake up others.
 
-An incident is not over when the fix is deployed; it is over when the **SLI** is back to normal:
+## Who does what
 
-- Watch the same symptom metric that paged; confirm across regions/tenants.
-- Check backlogs: queues draining, retries not causing a second spike, caches warming.
-- Check data: reconciliation for writes during the incident, DLQ replay, duplicate side effects ([DLQ, replay, reconciliation and verification](../../02-core-concepts/06-idempotency-retry-and-deduplication/04-dlq-replay-reconciliation-and-verification.md)).
-- Undo temporary mitigations deliberately (re-enable features, restore traffic) with monitoring.
+At 11:00 the next day, something bigger happens. Nothing works for any customer. After five minutes, there are 14 people in the call. All of them are looking at the same chart, two are restarting the same server, and nobody has told the customers anything.
 
-## 7. Runbooks
+So three roles are given out at once, even if there are only three people:
 
-A runbook turns an alert into tested actions. For example, `CheckoutBudgetBurnFast` means customers may be unable to complete checkout in the affected region.
+- **One leads.** She does not repair anything herself. She asks: "What do we know? Who does what? When do we talk again?" Nobody changes anything without telling her.
+- **Some repair.**
+- **One writes.** To the customers, every 30 minutes, also if there is nothing new: "We are working on it. The next message is at 12:00."
 
-### First five minutes
+How large is it? Agree on it beforehand, in simple words. *Level 1:* most customers cannot work, so all of this happens, also at night. *Level 2:* a part does not work, so somebody looks at it at once. *Level 3:* annoying, so tomorrow.
 
-1. Open the journey dashboard. Identify affected regions, the failing checkout step and recent changes.
-2. If a release correlates with impact and rollback is safe, revert it or disable the feature flag.
-3. Check payment provider errors. Before switching providers, reconcile ambiguous charges and verify duplicate protection.
-4. For a regional outage, confirm spare capacity and data readiness before shifting traffic.
+And for the things that happen again and again, there is a page with instructions, a **runbook**. It is in the alarm itself, as a link. It is written for somebody who is tired and does not know the system:
 
-### Escalation and verification
+> **Queue is too long.** 1. Open this chart. 2. Is the line of the "readers" at 0? Then press *restart* here. 3. After 5 minutes, the queue must get shorter. 4. If not, call Ida.
 
-- Escalate provider failures to payments on-call and connection pool saturation to database on-call.
-- For this example, verify checkout success above 99.9% for 15 minutes, a draining backlog and clean payment reconciliation.
-- Link the runbook and dashboards from the alert. Name the owner, record the last drill and review the instructions after each use.
-
-## 8. Failure modes
-
-| Failure | Effect | Mitigation |
-|---|---|---|
-| No incident commander | Parallel uncoordinated changes | Declare incident, assign IC early |
-| Debugging before mitigating | Prolonged impact | Rollback-first culture |
-| Rollback unsafe (one-way migration) | No fast mitigation | Expand/contract migrations |
-| Silent status page | Customer trust loss, support flood | Comms role, update cadence |
-| Hero culture | One person knows everything, burnout | Runbooks, rotations, shadowing |
+If a step always is the same, let a program do it. Then nobody has to wake up.
