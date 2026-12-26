@@ -1,94 +1,65 @@
 # Online and analytical data
 
-An order confirmation and a monthly revenue report use related facts but need different access paths. **Keep transactions fast and predictable while allowing analytical queries to scan and aggregate history.**
+It is Monday, nine o'clock. The boss of an online shop opens the report "Sales per city and month, last three years". At the same moment, customers complain that they cannot pay. What do the two have to do with each other?
+
+Both use the same database. The report reads 60 million orders. It takes the disk, the memory and the processor for four minutes. The payment needs only three rows, but it must wait in line.
 
 ## OLTP and OLAP workloads
 
-| Dimension | Online transaction processing (OLTP) | Online analytical processing (OLAP) |
-|---|---|---|
-| Operations | Create an order, update a post, read a profile | Summarize revenue, analyze a funnel, compute features |
-| Data per request | A few rows or one bounded aggregate | Many rows or historical partitions, often selected columns |
-| Latency target | Typically milliseconds to a few seconds | Seconds to minutes or longer, depending on the use case |
-| Concurrency | Many short requests | Often fewer, more resource-intensive queries |
-| Writes | Small transactions | Bulk loads, streamed appends or periodic merges |
-| Correctness | Current state and transaction invariants | Complete inputs, consistent definitions and explicit time windows |
+The two kinds of work have names, and they are different in every way:
 
-A large report can compete with checkouts for CPU, memory, I/O and connections on the primary database. The effect may appear in transaction tail latency before average throughput changes.
+| | Online work (**OLTP**) | Analytical work (**OLAP**) |
+|---|---|---|
+| Example | Pay order 501 | Sales per city, three years |
+| Rows read | 3 | 60 million |
+| How often | 1,000 times per second | 20 times a day |
+| Who waits | A customer, for a tenth of a second | An employee, for four minutes |
+| How fresh | Now | Yesterday evening is fine |
+
+The last row is the way out. If yesterday's data is good enough, the report does not need the live database at all.
 
 ## Row versus column storage
 
-Row-oriented storage groups a record's fields, often reducing work for a point lookup or short update. Columnar storage groups values of a field, allowing a report to scan and compress just the columns it needs. Neither layout guarantees performance without suitable partitioning, indexes and workload measurements.
+An order has 30 fields: customer, address, city, date, amount and so on. The database keeps the fields of one order together. This is **row storage**. To pay order 501, it reads one place and has everything.
 
-## Warehouse, data lake and lakehouse
+The report needs only three of the 30 fields: city, date and amount. But it must read all 30, because they lie together. With 600 bytes per order, 60 million orders are 36 GB.
 
-| Form | Good fit | Trade-off | Examples |
-|---|---|---|---|
-| Data warehouse | Governed tables and repeatable reporting | Loading and modeling take work, especially as formats change. | Snowflake, BigQuery, Redshift, Fabric Warehouse |
-| Data lake | Retaining raw files in multiple formats | Files alone provide neither transactional updates nor query governance. | Files on S3, ADLS or GCS |
-| Lakehouse | Managed tables, versions and queries over object storage | Guarantees depend on the table format, engine and catalog working together. | Delta Lake, Apache Iceberg, Fabric Lakehouse |
+**Column storage** keeps all the cities together, all the dates together, and all the amounts together. Now the report reads only three columns. At 20 bytes for the three, that is 1.2 GB, 30 times less. And a column compresses well, because "Berlin, Berlin, Berlin" repeats.
 
-Compare query concurrency, data volume, freshness, update patterns, governance and cost before choosing.
-
-## Which data is authoritative?
-
-- **Current state:** the order service owns order status and the post service owns visibility.
-- **Business events:** records such as `OrderPaid` and `VideoPlayed` describe occurrences. Specify the producer, event identity and schema version.
-- **Analytical models:** daily activity, revenue summaries and recommendation features usually derive from retained inputs.
-
-The contract determines authority, not the storage platform. An approved settlement ledger may be authoritative while its monthly statements remain derived.
-
-## Measurable freshness targets
-
-Record event time and ingestion time separately. Set a deadline for query visibility, a lateness window and a correction policy. Define how backfills replace or deduplicate a partition, which batch a dashboard displays and when source corrections and deletions must appear.
-
-For example, target 99% of paid orders on the operations dashboard within five minutes of payment and 99.9% within thirty minutes. Close the financial report the next day and publish versioned revisions for later arrivals. These targets are more useful than “real time.”
+The price: *one* new order has fields for 30 different places. So a column store likes to write many rows in one go. That is good for reports, and bad for a checkout.
 
 ## Isolating the transaction path
 
+So give the reports a store of their own:
+
 ```mermaid
 flowchart TD
-  A[Client] -->|1 Submit| B[Order service]
-  B -->|2 Commit| C[Primary database]
-  B -->|3 Confirm| A
-  C -.->|Committed changes| D[Analytics store]
-  E[Report] -->|Scan history| D
+  A[Customer] -->|pays| B[Order database]
+  B -.->|copy, a little later| C[Analytical store]
+  D[Report] -->|reads| C
 ```
 
-Confirm the transaction after its durable commit, without waiting for report ingestion. A [batch or streaming pipeline](../../05-general-design-patterns/07-batch-and-streaming-data-pipeline/README.md) delivers committed changes independently.
+The customer never waits for the copy. If the analytical store is down, people can still pay, and only the report is late.
 
-- Define versioned event semantics. A row change alone may not explain the business action.
-- Organize analytical data by common predicates such as tenant and date.
-- Carry authorization, personal data protections, retention and deletion requirements into every copy.
-- Treat results sent back to the online service as versioned inputs with expiration rules.
+How much do you have to build? Begin small:
 
-## When to separate analytics infrastructure
+1. **One heavy report per day:** run it at night, or on a [replica](../../05-general-design-patterns/02-read-scaling-and-derived-read-model/README.md) of the database.
+2. **The same sums again and again:** keep a small table with the sales per day and city.
+3. **Many people, many different questions, years of history:** a real analytical store with columns.
 
-For small, bounded reports, try a summary table, scheduled export or read replica first. Consider separate analytical storage and compute when scans harm transaction latency, history exceeds economical online retention, several sources must be joined, or reporting needs independent scaling and deployment.
+The third is often called a **data warehouse**: tables in a fixed form, ready for questions. Examples are BigQuery and Snowflake.
 
-## Case: multi-tenant data platform
+## Which data is authoritative?
 
-The [multi-tenant data platform](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/README.md) separates three workloads:
+The dashboard says that the customer's order is "paid". The order database says "refunded". The order database is right. The dashboard shows a copy from last night.
 
-| Workload | Data | Typical operations |
-|---|---|---|
-| Control plane | Tenants, workspaces, items, operations, permissions, capacity settings | Short transactions, lists and status changes |
-| User data plane | Files, tables, snapshots and commit metadata | Large reads, writes and computation |
-| Operational analytics | Usage, audit events, job metrics and reports | Historical scans, aggregation and capacity trends |
+So use the copy to *understand*, and the source to *act*. "How many refunds did we have last month?" can come from the copy. "May I send this parcel?" must ask the source.
 
-A daily usage report can inform capacity planning. It is too stale to authorize access or atomically reserve quota. Use the authoritative policy and quota records for those decisions.
+## Measurable freshness targets
 
-## OLTP/OLAP pitfalls and review
+"The report should be real-time." Do not write this down. Ask instead what somebody does with the number. For the shop:
 
-A file collection is not automatically a queryable data platform. A stream is not automatically fresh or complete. Decide whether the problem is query latency, data freshness or inconsistent definitions before adding infrastructure. Agree on the meaning of metrics such as `active_user` and `revenue` and the time window each uses.
+- **Sales today, on the screen in the office:** 99% of the orders appear within five minutes.
+- **The monthly report for the tax office:** it is closed on the third day of the next month. If an order from last month arrives later, there is a corrected second version.
 
-- [ ] Separate transaction latency targets from report freshness targets.
-- [ ] Verify that transactions can complete during an analytics outage.
-- [ ] Identify authoritative records, events and derived results.
-- [ ] Define late arrivals, corrections, backfills and deduplication.
-- [ ] Check resource isolation under a large report scan.
-- [ ] Propagate tenant boundaries, permissions, retention and deletion requirements.
-- [ ] Justify the [storage choice](../03-storage-type-and-selection/README.md#transactional-and-analytical-storage) against the workload.
-
-### Related topics
-
-See [event streaming platforms](../../04-Infrastructure-Components/07-event-streaming-platforms/README.md) for stream contracts and [data pipelines](../../05-general-design-patterns/07-batch-and-streaming-data-pipeline/README.md) for change capture, checkpoints and backfills.
+The second point shows a trap. An order is paid on 31 January at 23:59, but it reaches the analytical store on 1 February. To which month does it belong? To January, because that is when it was paid. So sort the orders by the time of the payment, not by the time of their arrival. And wait a little before you close a month.

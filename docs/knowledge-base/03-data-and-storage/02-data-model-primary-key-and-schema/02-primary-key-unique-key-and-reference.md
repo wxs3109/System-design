@@ -1,122 +1,53 @@
 # Primary keys, unique keys and references
 
-A primary key identifies a record. A business uniqueness constraint prevents two records from representing the same business fact. A reference connects records through stable keys.
+A language school uses the email address to identify its students. Then Ana gets a new address. Her old one stands in her student record, in 40 course bookings and in 25 invoices. That is 66 places to change. If you forget one, that booking or invoice belongs to nobody.
 
 ## Choosing a stable primary key
 
-Choose a key that is unique within its namespace, stable over the object's lifetime and safe to reference from APIs and events.
+The **primary key** names one record for its whole life. So it must never change, and it must never be given to another record. An email address fails twice: Ana can change it, and her old company can give it to a new employee. Phone numbers and user names have the same problem.
 
-### Natural Key
+So give each student a number without a meaning: `student_id = 8812`. All bookings and invoices point to 8812. If the address changes, you change one place.
 
-The natural key comes from the business, such as a catalog number. The advantage is that it has direct meaning, but the risk is that the business rules may change.
+Such a number can be made in three ways:
 
-Email, username, and mobile phone number are generally not suitable as User primary keys because they will change, be reused, or require privacy processing.
-
-### Surrogate Key
-
-Surrogate keys do not carry business meaning:
-
-| Selection | Common properties | Things to note |
+| Way | Good | Watch out |
 |---|---|---|
-| Database auto-increment ID | Compact and simple to generate for a single database | Independent writers need coordination. Sequential IDs may reveal volume. |
-| Random UUID | Nodes can generate IDs independently | Larger keys and random inserts can reduce index locality |
-| Time-ordered IDs | Can be generated across nodes with approximate time order | Need to understand clocks, collision boundaries, and information exposure |
+| The database counts: 1, 2, 3 | Small and simple | Outsiders can guess how many students sign up |
+| Random | Every server can make one alone | Longer, and new entries land all over the index |
+| Time first, then random | Every server can make one alone, and new ones land together | Shows roughly when it was made |
 
-See [Time, Sequence and Unique ID](../../02-core-concepts/10-time-ordering-and-unique-id/) for generation and sorting semantics.
-
-### Composite Primary Key
-
-Relationships and scoped objects often use composite keys:
-
-```text
-Follow PRIMARY KEY (follower_id, followee_id)
-WorkspaceItem PRIMARY KEY (tenant_id, item_id)
-```
-
-Here `item_id` is unique within a tenant. If IDs are only unique within a workspace, include `workspace_id` in the key and in references. Wider keys may increase index and reference sizes.
+More about them is in [distributed unique IDs](../../02-core-concepts/10-time-ordering-and-unique-id/03-distributed-unique-id.md).
 
 ## Business uniqueness beyond the primary key
 
+Ana taps "Book" for the course A1. Nothing seems to happen, so she taps again. Now there are two bookings, 901 and 902. Both have a unique primary key, and she pays twice.
+
+The primary key did its work. It does not know that both rows mean *the same thing*. You must say what "the same" is:
+
 ```sql
-CREATE TABLE posts (
-    post_id          BIGINT PRIMARY KEY,
-    author_id        BIGINT NOT NULL,
-    idempotency_key  VARCHAR(64) NOT NULL,
-    content          TEXT NOT NULL,
-    created_at       TIMESTAMPTZ NOT NULL,
-    deleted_at       TIMESTAMPTZ,
-    state            VARCHAR(32) NOT NULL,
-    visibility       VARCHAR(32) NOT NULL,
-    UNIQUE (author_id, idempotency_key)
+CREATE TABLE bookings (
+    booking_id   BIGINT PRIMARY KEY,
+    student_id   BIGINT NOT NULL,
+    course_id    BIGINT NOT NULL,
+    price_cents  INT NOT NULL,
+    UNIQUE (student_id, course_id)
 );
 ```
 
-`post_id` identifies a post. The unique pair `(author_id, idempotency_key)` prevents a second insert for the same operation. On a retry, verify that the payload matches and return the original result. Reject reuse of a key for a different request.
+The second insert fails, and the program shows booking 901.
 
-| Stable ID | Business Unique Key | Meaning |
-|---|---|---|
-| `user_id` | Normalized `username` | Username cannot be repeated |
-| `payment_id` | `(provider, provider_payment_id)` | The same external payment can only correspond to one record |
-| `item_id` | `(tenant_id, workspace_id, normalized_name)` | Unique name within Workspace |
-| `reservation_id` | At most one active reservation per `(show_id, seat_id)` | Preventing overbooking of seats |
+Could the program simply look first whether there is a booking? No. Two requests at the same moment both look, both find nothing, and both insert. The database checks and writes in one step.
 
-The reservation example might require a conditional unique constraint or a conditional update of an authoritative inventory record. For specific concurrency protection, see [Concurrency Control and Distributed Transactions](../../02-core-concepts/09-concurrency-control-and-distributed-transactions/).
+### Unique, but within what?
+
+The school has branches in Berlin and Paris. Each wants a course named "A1 Monday". With `UNIQUE (name)`, Paris gets an error because of a course in Berlin. With `UNIQUE (branch_id, name)`, each branch has its own names. So always ask: unique *within what*? If many companies share one system, the answer usually contains the [company](../08-multi-tenant-data-layout/README.md).
 
 ## References and historical snapshots
 
-`Post.author_id` refers to `User.user_id`. In a tenant-scoped system, an operation references an item by `(tenant_id, item_id)`. A display name is a poor reference because it may change.
+The booking points to the course with `course_id`. Why does it also have a price? The course has one.
 
-Preserve a historical snapshot when the old value matters: the price paid, the invoice address or the definition version an operation executed. A copied display name on a feed entry has a different purpose. It may need to follow profile edits and deletions. Keep the author ID and specify the refresh policy.
+Ana booked for €200. Next month, the course costs €250. If her invoice reads the price from the course, it suddenly says €250. So the booking keeps the price of that day, and nobody ever updates it. This is a **snapshot**.
 
-## Tenant-scoped keys
+The name of the teacher is different. If the teacher changes, Ana wants to see the new one. So the page follows the reference and reads it from the course.
 
-Scope records, uniqueness checks, reads, audit events, deletion jobs and object mappings to the authorized tenant. A claim in a login token alone does not enforce that scope.
-
-For example, the item name `Report` may appear in two workspaces of the same tenant, but not twice in one workspace. Apply the naming rules (such as case folding for case-insensitive names) before checking uniqueness:
-
-```sql
-UNIQUE (tenant_id, workspace_id, normalized_name)
-```
-
-Background tasks and events should also carry verified tenant context to avoid cross-tenant operations based on an item ID alone. See [Multi-tenant data layout](../08-multi-tenant-data-layout/) for the complete layout.
-
-## Key choices by case
-
-### News Feed
-
-```text
-Post: PRIMARY KEY (post_id)
-Post: UNIQUE (author_id, idempotency_key)
-Follow: PRIMARY KEY (follower_id, followee_id)
-```
-
-The post primary key identifies the record. The author and idempotency key prevent duplicate posts. The follow primary key prevents duplicate active relationships.
-
-### Payment
-
-```text
-Payment: PRIMARY KEY (payment_id)
-Payment: UNIQUE (provider, provider_payment_id)
-```
-
-Creating a new internal ID with each retry does not prevent the same external payment from being processed twice.
-
-### Multi-tenant platform
-
-```text
-Item(tenant_id, workspace_id, item_id, ...)
-Operation(tenant_id, item_id, operation_id, definition_version, ...)
-```
-
-The operation stores the tenant, stable item ID and definition version it used, so a later rename or edit does not change the meaning of a past run.
-
-## Key design checklist
-
-- [ ] Verify that primary keys remain stable after creation.
-- [ ] Enforce business uniqueness separately from surrogate identity.
-- [ ] Use stable IDs rather than display names in references.
-- [ ] Label historical snapshots and distinguish them from refreshable copies.
-- [ ] Include the appropriate tenant scope in constraints and access paths.
-- [ ] Check whether exposed IDs reveal timing or business volume.
-
-[Data modeling overview](README.md)
+One question decides: **if the original changes, should this change, too?** If yes, keep a reference. If no, keep a snapshot.

@@ -1,89 +1,40 @@
 # Objects, relationships and aggregate boundaries
 
-Distinguish objects with independent identities from values that belong to another object. Some relationships also carry business state.
+A flower shop delivers. Mia orders 10 tulips for €15 and a vase for €20, together €35. The flowers go to her mother. This is order 501.
 
-## Entities and stable identity
+Which records does the shop need? There are many nouns here: customer, order, tulips, vase, address, price. Not each of them is a record of its own.
 
-If an object needs to be individually referenced, updated, audited, or deleted, it should generally have a stable ID:
+## What gets its own ID?
 
-```text
-Post(post_id, author_id, content, state, created_at)
-Video(video_id, owner_id, state, source_object_key)
-Reservation(reservation_id, user_id, show_id, state, expires_at)
-```
+Ask one question: **will anybody talk about this thing alone, later?**
 
-Names and titles change and are not a substitute for stable IDs.
+| Thing | Alone? | So it is |
+|---|---|---|
+| Order 501 | Yes. "Where is order 501?" | A record with its own ID |
+| Mia | Yes. She has other orders, too | A record with its own ID |
+| "10 tulips, €15" | No, only as a part of order 501 | A line inside the order |
+| €35 | No. One €35 is as good as another | A plain value |
 
-## Value objects
+A name is not an ID. There can be two Mias, and one of them may change her name.
 
-A value object belongs to another object and needs no independent identity:
-
-```text
-Money(amount, currency)
-ImageVariant(width, height, object_key)
-Address(city, region, postal_code, ...)
-```
-
-An image variant may become an entity if it later requires independent retries, audits, authorizations, and lifecycles. Boundaries depend on business operations, not type names.
+The answer depends on the business. Suppose that the shop starts to deliver the tulips today and the vase tomorrow. Now people ask "Where is the vase?", and each line has its own state. So the line gets its own ID.
 
 ## Relationships with their own state
 
-The following relationship is more than just two IDs:
+Mia follows the list "spring flowers". You could store the IDs of all her lists in her customer record. But then she turns off the emails for *one* list. Where do you save that? Not on Mia, and not on the list. It belongs to the connection between them:
 
 ```text
-Follow(follower_id, followee_id, created_at)
+Subscription(customer_id, list_id, since, emails_on)
 ```
 
-A relationship may record pending or blocked status, how it started and notification preferences. At this point it should be modeled explicitly rather than stored as a list of IDs on the user.
+As soon as a relationship has data of its own, such as a date or a state, make it a record.
 
 ## Aggregate boundaries and atomicity
 
-An aggregate groups records that must preserve an invariant together. It is different from a SQL aggregation such as `SUM`.
+Mia adds a second vase for €20. Two things change: there is a new line, and the total goes from €35 to €55. If the program stops in between, the order has three lines worth €55 and says "€35". The shop loses €20.
 
-- **Order**
-  - `order_id`: stable identifier
-  - `customer_id`: reference to the customer
-  - `state`: current order status
-  - `total_amount`: sum of line amounts in this example
-  - `OrderLine[]`: the order's line items
+The order and its lines are bound by a rule: *the total is the sum of the lines*. Records that must fit together after every change form an **aggregate**. Save changes to them in one transaction.
 
-If the total must equal the sum of line amounts after every change, commit the affected lines and total in one atomic transaction. The customer has a separate lifecycle and may be referenced by many orders. Changing customer details should not rewrite order history.
+Mia is not part of it. If she gets a new phone number, no rule of order 501 is touched. The order only points to her with `customer_id`.
 
-Orders can still save a snapshot of the address and display name when the order was placed, because historical transactions need to reproduce the facts at that time. This is intentionally redundant.
-
-## Bounded aggregates
-
-Embedding every post, follower and notification in a user record creates unbounded growth. Small updates contend on one large record, and independent pagination and retention become difficult. Reading data together is not enough to justify embedding. Ask which invariants require atomic updates and how large the collection can grow.
-
-## Three cases
-
-### News Feed
-
-- User and Post have independent life cycles and are referenced by ID;
-- Follow itself expresses the current relationship and start time;
-- User does not embed the Post list because the list is unbounded and requires paging;
-- FeedItem is a read view and does not share the authoritative life cycle with Post.
-
-### Ticket Booking
-
-- Seat inventory identifies a seat within a show;
-- A reservation has its own status and expiration time;
-- Payment has a provider-issued payment ID and an independent life cycle;
-- Reference the payment separately from seat inventory.
-
-### Multi-tenant data platform
-
-- Item is an object saved by the user; Operation represents one requested run;
-- Attempt is an actual execution of Operation;
-- A retry may create a new attempt but must reuse the original operation ID;
-- After the Item is updated, the old Operation must still be able to indicate the definition version it executes.
-
-## Aggregate checklist
-
-- [ ] Assign a stable ID and lifecycle to each entity.
-- [ ] Model relationship attributes explicitly.
-- [ ] Place each invariant within an atomic transaction boundary the store supports.
-- [ ] Keep unbounded collections out of the parent record.
-- [ ] Distinguish historical snapshots from current authoritative facts.
-
-[Data modeling overview](README.md)
+Keep an aggregate as small as its rule allows. Suppose that a hotel and *all* its orders were one aggregate, locked for each change. Then two employees who order at the same time would have to wait for each other, although no rule connects their two orders.

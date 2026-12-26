@@ -1,86 +1,59 @@
 # Sources of truth and derived views
 
-When a database, cache, timeline and search index disagree, **which copy resolves the conflict?** Define who can change each fact and how to recover every copy.
+A shop site has a page "Best-selling books this week". To show it, the database reads the week's 2 million order lines, counts them per book, and sorts. That takes six seconds, and 500 people per second open the page.
 
-## Data roles and recovery
+The answer is nearly the same for all of them. So calculate it once, and keep the result: a small table with 100 books. Now each visitor reads 100 rows.
 
-| Data role | Purpose | How it changes | Recovery | Example |
-|---|---|---|---|---|
-| Source of truth | Own the business fact | Only through the owning service | Restore protected data | Post, order status |
-| Derived view | Optimize a query | Recompute from facts | Snapshot and replay | Author timeline |
-| Search index | Retrieve ranked matches | Index committed changes | Reindex source records | Post search |
-| Read cache | Reduce latency | Refresh from a source | Discard and refill | Feed first page |
+This table is a **derived view**: data that is calculated from other data so that a question is quick to answer. The order lines are the **source of truth**.
 
-Durability and authority are independent. A persistent timeline can still be a derived view. Do not edit the post independently in a derived view, search index or read cache.
+The view is right only for a moment. A new order comes in, and the table is already a little old. This is the deal that you make with every derived view: **reads get faster, and in return you have a second copy that can be late or wrong.**
+
+One test tells you which is which. Delete the table of best sellers: you can calculate it again. Delete the order lines: nobody can bring them back.
 
 ## When to build a derived view
 
-A frequent query may require a costly join, aggregation, reversed relationship lookup or specialized search. First measure whether a normal index in the source database meets the target. If not, compare faster reads with additional writes, storage, stale results and repair work. An asynchronous view is appropriate only if the freshness contract allows lag or a fallback handles it.
+Not for every slow question. Try the cheap things first:
+
+1. **An index.** "The last 20 orders of Mia" needs only an [index](../04-index-and-query-path/README.md). No copy, no delay.
+2. **A short-lived cache.** If it is enough to keep the result for a minute, a [cache](../../04-Infrastructure-Components/04-distributed-cache/README.md) can do that.
+3. **A derived view,** if the calculation is too heavy for both, or if the question needs another kind of store, such as a search engine.
+
+The best sellers need the third. No index makes two million rows small. And with a cache, somebody would still wait six seconds each time it runs out.
 
 ## Derived view contract
 
-| Decision | Question |
+Before you build it, answer four questions. Here for the best sellers:
+
+| Question | Answer |
 |---|---|
-| Authority | Which records resolve conflicting versions? |
-| Query | Which read does the view accelerate? |
-| Key | How are results grouped, ordered and paginated? |
-| Contents | Does the view store IDs, display fields or both? |
-| Freshness | How long can updates lag? Must authors see their own writes? |
-| Access | When must deletions and revocations take effect? |
-| Rebuild | Which snapshot, version and change stream are required? |
-| Verification | How are missing, duplicate, stale or misordered entries detected? |
+| **From what is it calculated?** | The paid order lines of the last seven days |
+| **How late may it be?** | Ten minutes |
+| **What must never be late?** | A book that was taken off sale must not be shown. So the page checks this for its 100 books each time |
+| **How do we build it again?** | Read the order lines of seven days. Takes six seconds |
 
-A new recommendation may appear seconds late. That does not imply a revoked user may keep reading it. Enforce the access policy when assembling the response, even while physical cleanup is pending.
-
-## Feed entry fields
-
-```text
-FeedItem(viewer_id, rank_time, post_id, author_id, source_version)
-```
-
-Group by viewer and sort by `(rank_time, post_id)` for a chronological view. Use `source_version` to detect older post updates. Fetching text from the authoritative post adds a lookup but avoids keeping many text copies synchronized. Copying titles and author names saves reads at the cost of propagating edits, deletions and permission changes. A ranking score cannot override post visibility or follow status.
+The third question is the one that people forget. Late *numbers* are harmless. A late *ban* is not. So the page does not trust the view for it. It asks the source.
 
 ## Case: News Feed
 
-In [News Feed](../../06-case-design/02-specific-application-system/03-news-feed/):
+The home page of a [news feed](../../06-case-design/02-specific-application-system/03-news-feed/README.md) shows the newest posts of all the people whom you follow. If Ben follows 300 people, the page needs the newest posts of 300 authors, merged by time. That is a lot of work for one click.
 
-| Data | Role | Reason |
-|---|---|---|
-| `Post`, `Follow` | Source of Truth | Determine whether the post exists and whether the user follows the author |
-| Author Timeline | Derived View | Quickly read Post ID by author and time |
-| Following / Followers | Forward and reverse indexes | Find followed authors for reads and followers for write fan-out |
-| FeedItem | Derived View | Calculate the home page candidates for ordinary users in advance |
-| Feed Cache | Cache | Serve the first page faster |
+So each reader gets a prepared list:
 
-A missing timeline entry does not prove that the original post was deleted. Rebuild the timeline from posts, relationships and the relevant ranking inputs. Conversely, a stale entry for a deleted post must not make it visible.
+```text
+FeedItem(reader_id, created_at, post_id)
+```
 
-## Case: Multi-tenant data platform
+When Ana posts something, her post's ID is added to the lists of her followers. Ben's page now reads one list.
 
-In the [multi-tenant platform](../../06-case-design/03-platform-system/01-multi-tenant-data-platform/01-system-design-mainline/04-what-exactly-is-stored-in-item.md), use the catalog to resolve item identity and the authoritative definition version. Search results, lineage graphs and rankings are derived views.
-
-Include `tenant_id` and the relevant source version in each derived entry. Filter by tenant and enforce current permissions. A search match alone does not establish access.
+Notice what is *not* in the list: the text. The page takes 20 IDs from the list and reads the 20 posts from the source. This has two advantages. If Ana corrects a typing error, no list must change. And if she deletes the post, it is gone from every page at once, although its ID is still in 5,000 lists. The left-over IDs can be cleaned up later.
 
 ## Derived-view monitoring
 
-- Measure commit-to-query delay, not just time to consume an event.
-- Compare sampled source records with expected entries and versions. Count missing, duplicate, stale and misordered results.
-- Track rebuild progress, failed partitions and estimated completion time.
-- Measure deletion and revocation propagation independently of ordinary update lag.
-- Check fallback traffic, success rate and load on the authoritative service.
+The program that fills the lists has a mistake: it skips posts without text, which have only a photo. It reports no error, and its queue is empty. Everything looks healthy. But some posts never appear.
 
-A consumer can have zero broker lag while silently skipping records. Reconcile business results, not just message offsets.
+So do not ask only "is the program running?" Compare the *result* with the source:
 
-## Related topics
+- **Is something missing?** Every hour, take 1,000 posts that are at least ten minutes old, and one follower of each. Are they in the lists? If 30 are not, 3% are missing.
+- **How late is it?** Measure from the moment of the post until it can be read in a list. An empty queue does not tell you this.
 
-- [Reliable delivery and idempotent consumption](../../02-core-concepts/05-synchronous-asynchronous-and-event-driven-architecture/03-reliable-delivery-success-boundary-and-consistency.md)
-- [Distributed caches](../../04-Infrastructure-Components/04-distributed-cache/README.md)
-- [Reliable event publishing](../../05-general-design-patterns/03-reliable-event-publishing-path/README.md) and [derived read models](../../05-general-design-patterns/02-read-scaling-and-derived-read-model/README.md)
-
-## Derived view checklist
-
-- [ ] Label each copy with its authority and purpose.
-- [ ] Identify the query each view serves.
-- [ ] Set separate deadlines for freshness and access revocation.
-- [ ] Define deletion, permission and schema version handling.
-- [ ] Identify the source version and replay point for recovery.
-- [ ] Reconcile actual results against source records.
+If the lists are wrong, repair the program and then build them again from the posts and the followers. That is the good thing about derived data: a mistake in it is never final.
